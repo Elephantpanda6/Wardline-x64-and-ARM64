@@ -1,0 +1,425 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 3600 2400" width="3600" height="2400">
+  <defs>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#E2E8F0" stroke-width="0.8"/>
+    </pattern>
+    <marker id="arrow-blue" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="9" markerHeight="9" orient="auto-start-reverse"><path d="M 1 1 L 11 6 L 1 11 z" fill="#2563EB"/></marker>
+    <marker id="arrow-indigo" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="9" markerHeight="9" orient="auto-start-reverse"><path d="M 1 1 L 11 6 L 1 11 z" fill="#6D28D9"/></marker>
+    <marker id="arrow-teal" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="9" markerHeight="9" orient="auto-start-reverse"><path d="M 1 1 L 11 6 L 1 11 z" fill="#059669"/></marker>
+    <marker id="arrow-amber" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="9" markerHeight="9" orient="auto-start-reverse"><path d="M 1 1 L 11 6 L 1 11 z" fill="#D97706"/></marker>
+    <marker id="arrow-red" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="9" markerHeight="9" orient="auto-start-reverse"><path d="M 1 1 L 11 6 L 1 11 z" fill="#DC2626"/></marker>
+    <marker id="arrow-slate" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="9" markerHeight="9" orient="auto-start-reverse"><path d="M 1 1 L 11 6 L 1 11 z" fill="#475569"/></marker>
+  </defs>
+  <rect x="0" y="0" width="3600" height="2400" fill="#F8FAFC"/>
+  <rect x="0" y="0" width="3600" height="2400" fill="url(#grid)" opacity="0.45"/>
+  <rect x="14" y="14" width="3572" height="2372" rx="18" fill="none" stroke="#0F172A" stroke-width="4"/>
+  <rect x="28" y="28" width="3544" height="126" rx="14" fill="#0F172A" stroke="#1E293B" stroke-width="2"/>
+  <text x="58" y="82" font-size="34" font-weight="800" fill="#FFFFFF" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif" letter-spacing="0.5px">WARDLINE  //  ARM64 MULTI-OS ZERO-TRUST SYSTEM ARCHITECTURE</text>
+  <text x="60" y="120" font-size="19" font-weight="500" fill="#94A3B8" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">Multi-OS Kernel Containment (Windows / Linux / macOS / FreeBSD), Brokered Workspace, Locked Vault &amp; SSRF-Pinned Egress</text>
+  <rect x="2120" y="44" width="335" height="94" rx="10" fill="#1E293B" stroke="#38BDF8" stroke-width="1.8"/>
+  <text x="2138" y="74" font-size="13" font-weight="700" fill="#38BDF8" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">RUST TARGETS</text>
+  <text x="2138" y="110" font-size="17" font-weight="700" fill="#F8FAFC" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">aarch64-{win,linux,mac,bsd}</text>
+  <rect x="2473" y="44" width="335" height="94" rx="10" fill="#1E293B" stroke="#38BDF8" stroke-width="1.8"/>
+  <text x="2491" y="74" font-size="13" font-weight="700" fill="#38BDF8" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">BINARY PREFLIGHT</text>
+  <text x="2491" y="110" font-size="17" font-weight="700" fill="#F8FAFC" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">PE / ELF / Mach-O (BTI/PAC)</text>
+  <rect x="2826" y="44" width="335" height="94" rx="10" fill="#1E293B" stroke="#38BDF8" stroke-width="1.8"/>
+  <text x="2844" y="74" font-size="13" font-weight="700" fill="#38BDF8" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">ZIG KERNEL LIB</text>
+  <text x="2844" y="110" font-size="17" font-weight="700" fill="#F8FAFC" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">wardline_engine_arm64</text>
+  <rect x="3179" y="44" width="335" height="94" rx="10" fill="#1E293B" stroke="#38BDF8" stroke-width="1.8"/>
+  <text x="3197" y="74" font-size="13" font-weight="700" fill="#38BDF8" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">HW TELEMETRY</text>
+  <text x="3197" y="110" font-size="17" font-weight="700" fill="#F8FAFC" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">PAC/BTI/MTE/SVE + ACG</text>
+  <rect x="48" y="180" width="770" height="1060" rx="16" fill="#EFF6FF" stroke="#2563EB" stroke-width="3.5"/>
+  <rect x="48" y="180" width="770" height="54" rx="14" fill="#1D4ED8" stroke="#2563EB" stroke-width="2"/>
+  <rect x="50" y="214" width="766" height="22" rx="0" fill="#1D4ED8" stroke="none" stroke-width="2"/>
+  <text x="70" y="216" font-size="21" font-weight="700" fill="#FFFFFF" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">ZONE 1: CALLER &amp; ADAPTER PLANE</text>
+  <text x="798" y="215" font-size="15" font-weight="600" fill="#E2E8F0" text-anchor="end" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">UNPRIVILEGED EDGE</text>
+  <rect x="74" y="256" width="718" height="250" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="2"/>
+  <rect x="74" y="256" width="8" height="250" rx="4" fill="#2563EB" stroke="none" stroke-width="2"/>
+  <text x="94" y="287" font-size="18" font-weight="700" fill="#0F172A" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">1A. AI Hosts, Language SDKs &amp; Operator CLI</text>
+  <rect x="613.5" y="267" width="164.5" height="28" rx="14" fill="#1D4ED8" stroke="none" stroke-width="2"/>
+  <text x="695.75" y="286" font-size="12.5" font-weight="700" fill="#FFFFFF" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">UNTRUSTED INPUT</text>
+  <line x1="90" y1="302" x2="776" y2="302" stroke="#E2E8F0" stroke-width="1.5"/>
+  <text x="94" y="329" font-size="16.0" font-weight="700" fill="#0F172A" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">MCP Hosts (Claude Desktop, Cursor, IDE Agents)</text>
+  <text x="94" y="356" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  stdio JSON-RPC 2.0  (protocolVersion: &quot;2024-11-05&quot;)</text>
+  <text x="94" y="383" font-size="16.0" font-weight="700" fill="#0F172A" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">Thin SDKs (Zero local crypto or host privileges)</text>
+  <text x="94" y="410" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  Python / TS / Go / Rust (forbid(unsafe) + exit 3)</text>
+  <text x="94" y="437" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  clients/{python, ts, go/wardline, rust/wardline-client}</text>
+  <text x="94" y="464" font-size="16.0" font-weight="700" fill="#0F172A" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">Operator &amp; Admin CLI:  wardline (.exe)</text>
+  <text x="94" y="491" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  run|check-net|policy|cert|vault|audit|panic|image|mcp|demo</text>
+  <rect x="74" y="548" width="718" height="320" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="2"/>
+  <rect x="74" y="548" width="8" height="320" rx="4" fill="#2563EB" stroke="none" stroke-width="2"/>
+  <text x="94" y="579" font-size="18" font-weight="700" fill="#0F172A" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">1B. MCP Bridge, Wrap Proxy &amp; Guard Encoder</text>
+  <rect x="623.0" y="559" width="155.0" height="28" rx="14" fill="#047857" stroke="none" stroke-width="2"/>
+  <text x="700.5" y="578" font-size="12.5" font-weight="700" fill="#FFFFFF" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">forbid(unsafe)</text>
+  <line x1="90" y1="594" x2="776" y2="594" stroke="#E2E8F0" stroke-width="1.5"/>
+  <text x="94" y="621" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">wardline-mcp (1 MiB RPC cap, wrap, servers, --learn TOML)</text>
+  <text x="94" y="648" font-size="15.5" font-weight="500" fill="#475569" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">Strict JSON-RPC 2.0 (ID bounds + silent notifications):</text>
+  <text x="94" y="675" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  1. wardline_exec       -&gt; GuardRequest::RunTool</text>
+  <text x="94" y="702" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  2. wardline_fetch      -&gt; GuardRequest::HttpFetch</text>
+  <text x="94" y="729" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  3. wardline_fs_read    -&gt; GuardRequest::BrokerFileRead</text>
+  <text x="94" y="756" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  4. wardline_fs_write   -&gt; GuardRequest::BrokerFileWrite</text>
+  <text x="94" y="783" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  5. wardline_learn      -&gt; GuardRequest::CapabilityLearn</text>
+  <text x="94" y="810" font-size="15.5" font-weight="500" fill="#475569" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">Attaches optional WardCertChain (CBOR) + approval_id.</text>
+  <text x="94" y="837" font-size="14.5" font-weight="700" fill="#047857" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">Invariant: Zero vault keys, sockets, or child handles.</text>
+  <rect x="74" y="910" width="718" height="304" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="2"/>
+  <rect x="74" y="910" width="8" height="304" rx="4" fill="#2563EB" stroke="none" stroke-width="2"/>
+  <text x="94" y="941" font-size="18" font-weight="700" fill="#0F172A" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">1C. Hardened Cross-OS IPC Boundary (Pipe / UDS)</text>
+  <rect x="642.0" y="921" width="136.0" height="28" rx="14" fill="#0F172A" stroke="none" stroke-width="2"/>
+  <text x="710.0" y="940" font-size="12.5" font-weight="700" fill="#FFFFFF" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">IPC BOUNDARY</text>
+  <line x1="90" y1="956" x2="776" y2="956" stroke="#E2E8F0" stroke-width="1.5"/>
+  <text x="94" y="983" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">Win: \\.\pipe\wardline_guard | Unix: wardline_guard.sock</text>
+  <text x="94" y="1010" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">Framing:  [u32 LE byte_len &lt;= 16 MiB][UTF-8 JSON Frame]</text>
+  <text x="94" y="1037" font-size="16.0" font-weight="700" fill="#0F172A" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">Transport Hardening (Win32 Named Pipe / POSIX UDS):</text>
+  <text x="94" y="1064" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  FIRST_PIPE_INSTANCE | OVERLAPPED | Unix 0600 bind</text>
+  <text x="94" y="1091" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  PIPE_TYPE_BYTE | REJECT_REMOTE | SO_PEERCRED UID gate</text>
+  <text x="94" y="1118" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  Win SDDL: D:P(A;OICI;GA;;;{UserSID})(A;OICI;GA;;;SY)</text>
+  <text x="94" y="1145" font-size="16.0" font-weight="700" fill="#0F172A" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">Process Hardening (Protected DACL / Non-Dumpable):</text>
+  <text x="94" y="1172" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  Win: PROTECTED_DACL_SECURITY_INFO | Linux: PR_SET_DUMPABLE=0</text>
+  <polyline points="433,506 433,548" fill="none" stroke="#2563EB" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow-blue)"/>
+  <rect x="349.9" y="511" width="166.2" height="24" rx="6" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.6"/>
+  <text x="433" y="528" font-size="12.5" font-weight="700" fill="#2563EB" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">stdio / SDK calls</text>
+  <polyline points="433,868 433,910" fill="none" stroke="#2563EB" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow-blue)"/>
+  <rect x="349.9" y="873" width="166.2" height="24" rx="6" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.6"/>
+  <text x="433" y="890" font-size="12.5" font-weight="700" fill="#2563EB" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">GuardRequest JSON</text>
+  <rect x="48" y="1280" width="770" height="476" rx="16" fill="#F1F5F9" stroke="#475569" stroke-width="3.5"/>
+  <rect x="48" y="1280" width="770" height="54" rx="14" fill="#334155" stroke="#475569" stroke-width="2"/>
+  <rect x="50" y="1314" width="766" height="22" rx="0" fill="#334155" stroke="none" stroke-width="2"/>
+  <text x="70" y="1316" font-size="21" font-weight="700" fill="#FFFFFF" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">SECURITY INVARIANTS &amp; GUARANTEES</text>
+  <text x="798" y="1315" font-size="15" font-weight="600" fill="#E2E8F0" text-anchor="end" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">CONTRACT</text>
+  <rect x="74" y="1356" width="718" height="374" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="2"/>
+  <rect x="74" y="1356" width="8" height="374" rx="4" fill="#475569" stroke="none" stroke-width="2"/>
+  <text x="94" y="1387" font-size="18" font-weight="700" fill="#0F172A" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">Non-Negotiable System Properties</text>
+  <rect x="642.0" y="1367" width="136.0" height="28" rx="14" fill="#334155" stroke="none" stroke-width="2"/>
+  <text x="710.0" y="1386" font-size="12.5" font-weight="700" fill="#FFFFFF" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">7 INVARIANTS</text>
+  <line x1="90" y1="1402" x2="776" y2="1402" stroke="#E2E8F0" stroke-width="1.5"/>
+  <text x="94" y="1429" font-size="16.0" font-weight="700" fill="#0F172A" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">1. Default-Deny, [operator_forbid] &amp; Rotation (I1):</text>
+  <text x="94" y="1455" font-size="15.5" font-weight="500" fill="#475569" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">   Secret custody, file intake, key rotate &amp; chunk scrub.</text>
+  <text x="94" y="1481" font-size="16.0" font-weight="700" fill="#0F172A" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">2. Fail-Closed Isolation Tiers (I2):</text>
+  <text x="94" y="1507" font-size="15.5" font-weight="500" fill="#475569" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">   L0/L1/L1.5/L2 never silently downgrade to weaker tiers.</text>
+  <text x="94" y="1533" font-size="16.0" font-weight="700" fill="#0F172A" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">3. Recursive Argv + Reparse/Symlink Shield (I3):</text>
+  <text x="94" y="1559" font-size="15.5" font-weight="500" fill="#475569" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">   Unwraps env/sudo/nice; blocks LOLBins, -c/-e, SSRF &amp; 7 fuzzers.</text>
+  <text x="94" y="1585" font-size="16.0" font-weight="700" fill="#0F172A" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">4. Delegation Lineage Subtree CRL &amp; Budgets (I4/I6):</text>
+  <text x="94" y="1611" font-size="15.5" font-weight="500" fill="#475569" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">   MAX_DEPTH=8 lineage CRL, RFC 9110 &amp; redb egress budgets.</text>
+  <text x="94" y="1637" font-size="16.0" font-weight="700" fill="#0F172A" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">5. Replay-Proof HITL &amp; Setup-&gt;Run Gate (I7):</text>
+  <text x="94" y="1663" font-size="15.5" font-weight="500" fill="#475569" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">   1x BLAKE3 tickets (exit 3) + 1-way session progression.</text>
+  <text x="94" y="1689" font-size="16.0" font-weight="700" fill="#0F172A" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">6. Intent-Outcome + Merkle + Panic Freeze (I5):</text>
+  <text x="94" y="1715" font-size="15.5" font-weight="500" fill="#475569" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">   BLAKE3 Merkle proofs, Ed25519 seals &amp; .tainted lockout.</text>
+  <rect x="922" y="180" width="1720" height="1576" rx="16" fill="#F5F3FF" stroke="#6D28D9" stroke-width="3.5"/>
+  <rect x="922" y="180" width="1720" height="54" rx="14" fill="#5B21B6" stroke="#6D28D9" stroke-width="2"/>
+  <rect x="924" y="214" width="1716" height="22" rx="0" fill="#5B21B6" stroke="none" stroke-width="2"/>
+  <text x="944" y="216" font-size="21" font-weight="700" fill="#FFFFFF" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">ZONE 2: TRUSTED COMPUTING BASE (TCB)  —  wardline-guard.exe  (12 forbid(unsafe) + platform/FFI)</text>
+  <text x="2622" y="215" font-size="15" font-weight="600" fill="#E2E8F0" text-anchor="end" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">ISOLATED BROKER &amp; POLICY DAEMON</text>
+  <rect x="950" y="256" width="526" height="328" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="2"/>
+  <rect x="950" y="256" width="8" height="328" rx="4" fill="#6D28D9" stroke="none" stroke-width="2"/>
+  <text x="970" y="287" font-size="18" font-weight="700" fill="#0F172A" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">1. Cert Authority &amp; Scope Check</text>
+  <rect x="1370" y="267" width="92" height="28" rx="14" fill="#5B21B6" stroke="none" stroke-width="2"/>
+  <text x="1416.0" y="286" font-size="12.5" font-weight="700" fill="#FFFFFF" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">STEP 1</text>
+  <line x1="966" y1="302" x2="1460" y2="302" stroke="#E2E8F0" stroke-width="1.5"/>
+  <text x="970" y="329" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">wardline-cert (forbid(unsafe_code))</text>
+  <text x="970" y="356" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">Ed25519 + lineage subtree (MAX_DEPTH=8)</text>
+  <text x="970" y="383" font-size="15.5" font-weight="500" fill="#475569" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">Canonical CBOR payload signature check</text>
+  <text x="970" y="410" font-size="15.5" font-weight="500" fill="#475569" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">CRL check: crl.redb + JSON RevocationList</text>
+  <text x="970" y="437" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">validate_monotonic_attenuation():</text>
+  <text x="970" y="464" font-size="15.5" font-weight="500" fill="#475569" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">  Child cert caps MUST NOT exceed parent</text>
+  <text x="970" y="491" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">cert_scope_allows():</text>
+  <text x="970" y="518" font-size="15.5" font-weight="500" fill="#475569" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">  fs-read | fs-write | fs-delete | exec</text>
+  <text x="970" y="545" font-size="15.5" font-weight="500" fill="#475569" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">  net:host[:/path] | vault:grant_id</text>
+  <rect x="1514" y="256" width="552" height="328" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="2"/>
+  <rect x="1514" y="256" width="8" height="328" rx="4" fill="#6D28D9" stroke="none" stroke-width="2"/>
+  <text x="1534" y="287" font-size="18" font-weight="700" fill="#0F172A" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">2. Policy, Argv Shield &amp; Path</text>
+  <rect x="1960" y="267" width="92" height="28" rx="14" fill="#5B21B6" stroke="none" stroke-width="2"/>
+  <text x="2006.0" y="286" font-size="12.5" font-weight="700" fill="#FFFFFF" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">STEP 2</text>
+  <line x1="1530" y1="302" x2="2050" y2="302" stroke="#E2E8F0" stroke-width="1.5"/>
+  <text x="1534" y="329" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">evaluate_action_explained() + SessionState</text>
+  <text x="1534" y="356" font-size="15.5" font-weight="500" fill="#475569" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">Immutable [operator_forbid] + remediation</text>
+  <text x="1534" y="383" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">argv_shield: 8-deep unwrap, blocks env -S</text>
+  <text x="1534" y="410" font-size="15.5" font-weight="500" fill="#475569" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">  25 Win + 34 Unix LOLBins, -c/-e/-m &amp; awk</text>
+  <text x="1534" y="437" font-size="15.5" font-weight="500" fill="#475569" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">  Version matcher (py3.12) + allow_binaries</text>
+  <text x="1534" y="464" font-size="15.5" font-weight="500" fill="#475569" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">  Setup-&gt;Run 1-way + SessionCopy workspace</text>
+  <text x="1534" y="491" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">19 Win + 14 Unix Script Exts Blocked (.bat .sh)</text>
+  <text x="1534" y="518" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">path.rs: rejects \\?\ \\.\ \??\ ADS : &amp; .. traversal</text>
+  <text x="1534" y="545" font-size="14.5" font-weight="700" fill="#047857" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">Deterministic ALLOW | NEED_APPROVAL | DENY</text>
+  <rect x="2104" y="256" width="512" height="328" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="2"/>
+  <rect x="2104" y="256" width="8" height="328" rx="4" fill="#6D28D9" stroke="none" stroke-width="2"/>
+  <text x="2124" y="287" font-size="18" font-weight="700" fill="#0F172A" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">3. Digest-Bound HITL Approval</text>
+  <rect x="2510" y="267" width="92" height="28" rx="14" fill="#5B21B6" stroke="none" stroke-width="2"/>
+  <text x="2556.0" y="286" font-size="12.5" font-weight="700" fill="#FFFFFF" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">STEP 3</text>
+  <line x1="2120" y1="302" x2="2600" y2="302" stroke="#E2E8F0" stroke-width="1.5"/>
+  <text x="2124" y="329" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">wardline-approval (redb transactional DB)</text>
+  <text x="2124" y="356" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">store: .wardline/approvals.redb</text>
+  <text x="2124" y="383" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">compute_action_digest():</text>
+  <text x="2124" y="410" font-size="15.5" font-weight="500" fill="#475569" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">  BLAKE3(&quot;wardline.approval.v1\0&quot; || action)</text>
+  <text x="2124" y="437" font-size="15.5" font-weight="500" fill="#475569" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">Ticket lifecycle:</text>
+  <text x="2124" y="464" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  Pending -&gt; Approved -&gt; Consumed (1x)</text>
+  <text x="2124" y="491" font-size="14.5" font-weight="700" fill="#DC2626" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  Denied  | Expired  (fail closed)</text>
+  <text x="2124" y="518" font-size="15.5" font-weight="500" fill="#475569" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">Mutation / high-risk action returns:</text>
+  <text x="2124" y="545" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  GuardResponse::ApprovalRequired(ticket)</text>
+  <polyline points="1476,420 1514,420" fill="none" stroke="#6D28D9" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow-indigo)"/>
+  <polyline points="2066,420 2104,420" fill="none" stroke="#6D28D9" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow-indigo)"/>
+  <rect x="950" y="638" width="526" height="362" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="2"/>
+  <rect x="950" y="638" width="8" height="362" rx="4" fill="#D97706" stroke="none" stroke-width="2"/>
+  <text x="970" y="669" font-size="18" font-weight="700" fill="#0F172A" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">4A. Process Sandbox Dispatcher</text>
+  <rect x="1316.5" y="649" width="145.5" height="28" rx="14" fill="#B45309" stroke="none" stroke-width="2"/>
+  <text x="1389.25" y="668" font-size="12.5" font-weight="700" fill="#FFFFFF" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">EXEC DISPATCH</text>
+  <line x1="966" y1="684" x2="1460" y2="684" stroke="#E2E8F0" stroke-width="1.5"/>
+  <text x="970" y="711" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">daemon.rs::handle_run_tool()</text>
+  <text x="970" y="738" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">build_child_env(): env_clear() + allowlist</text>
+  <text x="970" y="765" font-size="15.5" font-weight="500" fill="#475569" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">Strips inherited host tokens &amp; env vars</text>
+  <text x="970" y="792" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">binary.rs::validate_binary_policy():</text>
+  <text x="970" y="819" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  PE (0xAA64/A641/8664), ELF64 (BTI/PAC/CET), Mach-O</text>
+  <text x="970" y="846" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  platform.rs: Laptop | Server | EdgeSBC | Workstation</text>
+  <text x="970" y="873" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">Vault secrets injected ONLY into granted child</text>
+  <text x="970" y="900" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">select_backend_for_tier(): L0|L1|L1.5|L2 -&gt; C-ABI v2</text>
+  <text x="970" y="927" font-size="14.5" font-weight="700" fill="#047857" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">gVisor / Firecracker / HCS / VZ + guest-agent</text>
+  <rect x="1514" y="638" width="552" height="362" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="2"/>
+  <rect x="1514" y="638" width="8" height="362" rx="4" fill="#6D28D9" stroke="none" stroke-width="2"/>
+  <text x="1534" y="669" font-size="18" font-weight="700" fill="#0F172A" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">4B. Reparse/Symlink-Safe File Broker</text>
+  <rect x="1925.5" y="649" width="126.5" height="28" rx="14" fill="#5B21B6" stroke="none" stroke-width="2"/>
+  <text x="1988.75" y="668" font-size="12.5" font-weight="700" fill="#FFFFFF" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">FS BROKER</text>
+  <line x1="1530" y1="684" x2="2050" y2="684" stroke="#E2E8F0" stroke-width="1.5"/>
+  <text x="1534" y="711" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">file_broker.rs (Host FS Gateway, 16 MiB cap)</text>
+  <text x="1534" y="738" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">BrokerFileRead / BrokerFileWrite</text>
+  <text x="1534" y="765" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">verify_no_reparse_or_symlink_from_root():</text>
+  <text x="1534" y="792" font-size="15.5" font-weight="500" fill="#475569" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">  Walks EVERY segment from base_dir (Win + Unix)</text>
+  <text x="1534" y="819" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  Win: OPEN_REPARSE_POINT | Unix: O_NOFOLLOW</text>
+  <text x="1534" y="846" font-size="14.5" font-weight="700" fill="#DC2626" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  Blocks REPARSE_POINT, junctions &amp; symlinks</text>
+  <text x="1534" y="873" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">GetFinalPathNameByHandleW / canonicalize():</text>
+  <text x="1534" y="900" font-size="15.5" font-weight="500" fill="#475569" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">  Verifies canonical path stays inside base_dir</text>
+  <text x="1534" y="927" font-size="14.5" font-weight="700" fill="#047857" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">Writes require consumed BLAKE3 ticket digest</text>
+  <rect x="2104" y="638" width="512" height="362" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="2"/>
+  <rect x="2104" y="638" width="8" height="362" rx="4" fill="#059669" stroke="none" stroke-width="2"/>
+  <text x="2124" y="669" font-size="18" font-weight="700" fill="#0F172A" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">4C. Protected Vault &amp; Locked Memory</text>
+  <rect x="2466.0" y="649" width="136.0" height="28" rx="14" fill="#047857" stroke="none" stroke-width="2"/>
+  <text x="2534.0" y="668" font-size="12.5" font-weight="700" fill="#FFFFFF" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">CUSTODY CORE</text>
+  <line x1="2120" y1="684" x2="2600" y2="684" stroke="#E2E8F0" stroke-width="1.5"/>
+  <text x="2124" y="711" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">wardline-vault (VaultStore + SecretBytes)</text>
+  <text x="2124" y="738" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">Master key: vault/vault.key</text>
+  <text x="2124" y="765" font-size="15.5" font-weight="500" fill="#475569" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">  Win: DPAPI CryptProtect | Unix: 0700/0600 WLV1</text>
+  <text x="2124" y="792" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  Entropy: &quot;wardline.vault.master.v1&quot;</text>
+  <text x="2124" y="819" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">Entries: vault/vault.enc (ChaCha20Poly1305)</text>
+  <text x="2124" y="846" font-size="15.5" font-weight="500" fill="#475569" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">  AAD: &quot;wardline.vault.entry.v1\0&quot; || grant_id</text>
+  <text x="2124" y="873" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">SecretBytes RAM Protection:</text>
+  <text x="2124" y="900" font-size="15.5" font-weight="500" fill="#475569" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">  VirtualLock() / mlock() -&gt; Zeroize on drop</text>
+  <text x="2124" y="927" font-size="14.5" font-weight="700" fill="#DC2626" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">NEVER handed verbatim to MCP or AI Client</text>
+  <polyline points="1213,584 1213,638" fill="none" stroke="#6D28D9" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow-indigo)"/>
+  <polyline points="1790,584 1790,638" fill="none" stroke="#6D28D9" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow-indigo)"/>
+  <polyline points="2360,584 2360,638" fill="none" stroke="#6D28D9" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow-indigo)"/>
+  <polyline points="2240,1000 2240,1030 1320,1030 1320,1000" fill="none" stroke="#059669" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="8,5" marker-end="url(#arrow-teal)"/>
+  <rect x="1684.0" y="1014" width="192.0" height="24" rx="6" fill="#FFFFFF" stroke="#059669" stroke-width="1.6"/>
+  <text x="1780" y="1031" font-size="12.5" font-weight="700" fill="#059669" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">Scoped Secret Inject</text>
+  <rect x="1016" y="1108" width="810" height="282" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="2"/>
+  <rect x="1016" y="1108" width="8" height="282" rx="4" fill="#059669" stroke="none" stroke-width="2"/>
+  <text x="1036" y="1139" font-size="18" font-weight="700" fill="#0F172A" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">5. Streaming Cross-Chunk Secret Scrubber  (Anti-Exfil)</text>
+  <rect x="1666.5" y="1119" width="145.5" height="28" rx="14" fill="#047857" stroke="none" stroke-width="2"/>
+  <text x="1739.25" y="1138" font-size="12.5" font-weight="700" fill="#FFFFFF" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">STEP 5: SCRUB</text>
+  <line x1="1032" y1="1154" x2="1810" y2="1154" stroke="#E2E8F0" stroke-width="1.5"/>
+  <text x="1036" y="1181" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">wardline-vault::StreamingScrubber  (#![forbid(unsafe_code)])</text>
+  <text x="1036" y="1212" font-size="15.5" font-weight="500" fill="#475569" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">Rolling boundary matcher detects granted secrets split across</text>
+  <text x="1036" y="1243" font-size="15.5" font-weight="500" fill="#475569" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">arbitrary stdout/stderr pipe reads or HTTP response chunks.</text>
+  <text x="1036" y="1274" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">Replaces secret spans with: [WARDLINE_REDACTED:&lt;grant_id&gt;]</text>
+  <text x="1036" y="1305" font-size="14.5" font-weight="700" fill="#047857" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">Zero secret material survives serialization over Named Pipe.</text>
+  <rect x="1918" y="1108" width="698" height="282" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="2"/>
+  <rect x="1918" y="1108" width="8" height="282" rx="4" fill="#475569" stroke="none" stroke-width="2"/>
+  <text x="1938" y="1139" font-size="18" font-weight="700" fill="#0F172A" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">6. Cryptographic Audit WAL  (wardline-log)</text>
+  <rect x="2456.5" y="1119" width="145.5" height="28" rx="14" fill="#334155" stroke="none" stroke-width="2"/>
+  <text x="2529.25" y="1138" font-size="12.5" font-weight="700" fill="#FFFFFF" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">STEP 6: AUDIT</text>
+  <line x1="1934" y1="1154" x2="2600" y2="1154" stroke="#E2E8F0" stroke-width="1.5"/>
+  <text x="1938" y="1181" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">WLG1 CBOR  |  Intent-&gt;Outcome  |  Events / Stats / Export</text>
+  <text x="1938" y="1212" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">Chain + MerkleTree: BLAKE3 proofs &amp; Signed Checkpoints</text>
+  <text x="1938" y="1243" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">Seal + PanicFreeze: Ed25519 + irreversible .tainted lock</text>
+  <text x="1938" y="1274" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">Locks: wardline-platform LockFileEx | flock(LOCK_EX)</text>
+  <text x="1938" y="1305" font-size="14.5" font-weight="700" fill="#047857" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">Vault Custody: --value-file + rotate_master_key() atomic.</text>
+  <polyline points="1650,1000 1650,1108" fill="none" stroke="#6D28D9" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow-indigo)"/>
+  <polyline points="1826,1248 1918,1248" fill="none" stroke="#475569" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow-slate)"/>
+  <rect x="1833.0" y="1206" width="78" height="24" rx="6" fill="#FFFFFF" stroke="#475569" stroke-width="1.6"/>
+  <text x="1872" y="1223" font-size="12.5" font-weight="700" fill="#475569" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">Audit</text>
+  <rect x="1016" y="1438" width="1480" height="292" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="2"/>
+  <rect x="1016" y="1438" width="8" height="292" rx="4" fill="#2563EB" stroke="none" stroke-width="2"/>
+  <text x="1036" y="1469" font-size="18" font-weight="700" fill="#0F172A" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">7. Response Multiplexer &amp; IPC Return Boundary</text>
+  <rect x="2336.5" y="1449" width="145.5" height="28" rx="14" fill="#1D4ED8" stroke="none" stroke-width="2"/>
+  <text x="2409.25" y="1468" font-size="12.5" font-weight="700" fill="#FFFFFF" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">STEP 7: REPLY</text>
+  <line x1="1032" y1="1484" x2="2480" y2="1484" stroke="#E2E8F0" stroke-width="1.5"/>
+  <text x="1036" y="1511" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">GuardResponse variants serialized over Named Pipe / Unix Domain Socket:</text>
+  <text x="1036" y="1542" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  • GuardResponse::Ok               -&gt; Scrubbed stdout/stderr, HTTP status/body, FS data, exit_code</text>
+  <text x="1036" y="1573" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  • GuardResponse::ApprovalRequired -&gt; Deterministic ticket_id + BLAKE3 action_digest for HITL</text>
+  <text x="1036" y="1604" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  • GuardResponse::Denied           -&gt; Policy rule, LOLBin, reparse/symlink, SSRF, or ISA reason</text>
+  <text x="1036" y="1635" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  • GuardResponse::Error            -&gt; Typed Win32 / POSIX fault code (zero secret leak)</text>
+  <text x="1036" y="1666" font-size="14.5" font-weight="700" fill="#047857" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">Cleanup verified on drop: AppContainer / NetNS torn down, FS ACEs revoked, SecretBytes zeroized.</text>
+  <polyline points="1420,1390 1420,1438" fill="none" stroke="#6D28D9" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow-indigo)"/>
+  <polyline points="792,1020 852,1020 852,380 950,380" fill="none" stroke="#2563EB" stroke-width="4.0" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow-blue)"/>
+  <rect x="829.9" y="644" width="80.19999999999999" height="24" rx="6" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.6"/>
+  <text x="870" y="661" font-size="12.5" font-weight="700" fill="#2563EB" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">IPC Req</text>
+  <polyline points="1016,1584 888,1584 888,1140 792,1140" fill="none" stroke="#059669" stroke-width="3.8" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="10,5" marker-end="url(#arrow-teal)"/>
+  <rect x="821.3" y="1334" width="97.39999999999999" height="24" rx="6" fill="#FFFFFF" stroke="#059669" stroke-width="1.6"/>
+  <text x="870" y="1351" font-size="12.5" font-weight="700" fill="#059669" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">IPC Reply</text>
+  <rect x="2762" y="180" width="790" height="1060" rx="16" fill="#ECFDF5" stroke="#059669" stroke-width="3.5"/>
+  <rect x="2762" y="180" width="790" height="54" rx="14" fill="#047857" stroke="#059669" stroke-width="2"/>
+  <rect x="2764" y="214" width="786" height="22" rx="0" fill="#047857" stroke="none" stroke-width="2"/>
+  <text x="2784" y="216" font-size="21" font-weight="700" fill="#FFFFFF" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">ZONE 3: ANTI-SSRF NETWORK EGRESS</text>
+  <text x="3532" y="215" font-size="15" font-weight="600" fill="#E2E8F0" text-anchor="end" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">wardline-egress</text>
+  <rect x="2788" y="256" width="738" height="214" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="2"/>
+  <rect x="2788" y="256" width="8" height="214" rx="4" fill="#059669" stroke="none" stroke-width="2"/>
+  <text x="2808" y="287" font-size="18" font-weight="700" fill="#0F172A" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">3A. HttpFetch Scope &amp; Byte-Budget Gate</text>
+  <rect x="3395.0" y="267" width="117.0" height="28" rx="14" fill="#047857" stroke="none" stroke-width="2"/>
+  <text x="3453.5" y="286" font-size="12.5" font-weight="700" fill="#FFFFFF" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">PROXY ONLY</text>
+  <line x1="2804" y1="302" x2="3510" y2="302" stroke="#E2E8F0" stroke-width="1.5"/>
+  <text x="2808" y="329" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">EgressMode: Blocked | ProxyOnly | DirectAllowed</text>
+  <text x="2808" y="356" font-size="15.5" font-weight="500" fill="#475569" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">AppContainer children hold ZERO network capabilities;</text>
+  <text x="2808" y="383" font-size="15.5" font-weight="500" fill="#475569" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">all HTTP(S) traffic MUST transit handle_http_fetch().</text>
+  <text x="2808" y="410" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">RFC 9110 method/target check + DestinationAlias + redb caps</text>
+  <text x="2808" y="437" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">Persistent BudgetStore (max_bytes_total, max_requests).</text>
+  <rect x="2788" y="508" width="738" height="364" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="2"/>
+  <rect x="2788" y="508" width="8" height="364" rx="4" fill="#DC2626" stroke="none" stroke-width="2"/>
+  <text x="2808" y="539" font-size="18" font-weight="700" fill="#0F172A" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">3B. Anti-SSRF Host Filter &amp; DNS IP Pinning</text>
+  <rect x="3366.5" y="519" width="145.5" height="28" rx="14" fill="#DC2626" stroke="none" stroke-width="2"/>
+  <text x="3439.25" y="538" font-size="12.5" font-weight="700" fill="#FFFFFF" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">REBIND SHIELD</text>
+  <line x1="2804" y1="554" x2="3510" y2="554" stroke="#E2E8F0" stroke-width="1.5"/>
+  <text x="2808" y="581" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">ssrf.rs::validate_host_name() &amp; validate_ip_addr()</text>
+  <text x="2808" y="609" font-size="14.5" font-weight="700" fill="#DC2626" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">DENY Hostnames: localhost, *.local, *.internal,</text>
+  <text x="2808" y="637" font-size="14.5" font-weight="700" fill="#DC2626" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  metadata.google.internal, bare IPs when configured</text>
+  <text x="2808" y="665" font-size="14.5" font-weight="700" fill="#DC2626" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">DENY CIDRs (Blocks Cloud IMDS &amp; LAN Pivot):</text>
+  <text x="2808" y="693" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  127.0.0.0/8 (Loopback)  0.0.0.0/8 (Unspecified)</text>
+  <text x="2808" y="721" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  169.254.0.0/16 (Link-Local / Cloud IMDS)</text>
+  <text x="2808" y="749" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  10/8, 172.16/12, 192.168/16 (RFC1918) | 100.64/10</text>
+  <text x="2808" y="777" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  ::ffff:* | fe80::/10 | fc00::/7 | IPv6 off default</text>
+  <text x="2808" y="805" font-size="14.5" font-weight="700" fill="#047857" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">resolve_and_pin_addresses(): single pinned lookup</text>
+  <rect x="2788" y="910" width="738" height="304" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="2"/>
+  <rect x="2788" y="910" width="8" height="304" rx="4" fill="#059669" stroke="none" stroke-width="2"/>
+  <text x="2808" y="941" font-size="18" font-weight="700" fill="#0F172A" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">3C. Pinned TLS Dial &amp; Header Auth Inject</text>
+  <rect x="3395.0" y="921" width="117.0" height="28" rx="14" fill="#0F172A" stroke="none" stroke-width="2"/>
+  <text x="3453.5" y="940" font-size="12.5" font-weight="700" fill="#FFFFFF" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">HTTPS :443</text>
+  <line x1="2804" y1="956" x2="3510" y2="956" stroke="#E2E8F0" stroke-width="1.5"/>
+  <text x="2808" y="983" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">client.rs::connect_pinned()  (No re-resolution)</text>
+  <text x="2808" y="1011" font-size="15.5" font-weight="500" fill="#475569" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">Connects directly to validated pinned SocketAddr.</text>
+  <text x="2808" y="1039" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">TLS: native-tls -&gt; Schannel / OpenSSL / SecTrans</text>
+  <text x="2808" y="1067" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">Vault Header Inject: Bearer/API key attached ONLY</text>
+  <text x="2808" y="1095" font-size="15.5" font-weight="500" fill="#475569" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">  inside guard for policy-matched destination host.</text>
+  <text x="2808" y="1123" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">Response Parse: httparse + capped streaming read</text>
+  <text x="2808" y="1151" font-size="14.5" font-weight="700" fill="#047857" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">Headers + Body routed back through Step 5 Scrubber.</text>
+  <polyline points="3157,470 3157,508" fill="none" stroke="#059669" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow-teal)"/>
+  <polyline points="3157,872 3157,910" fill="none" stroke="#059669" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow-teal)"/>
+  <polyline points="2616,360 2788,360" fill="none" stroke="#059669" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow-teal)"/>
+  <rect x="2653.3" y="326" width="97.39999999999999" height="24" rx="6" fill="#FFFFFF" stroke="#059669" stroke-width="1.6"/>
+  <text x="2702" y="343" font-size="12.5" font-weight="700" fill="#059669" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">HttpFetch</text>
+  <polyline points="2616,945 2680,945 2680,985 2788,985" fill="none" stroke="#059669" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="8,5" marker-end="url(#arrow-teal)"/>
+  <rect x="2637.3" y="896" width="97.39999999999999" height="24" rx="6" fill="#FFFFFF" stroke="#059669" stroke-width="1.6"/>
+  <text x="2686" y="913" font-size="12.5" font-weight="700" fill="#059669" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">Host Auth</text>
+  <polyline points="2788,1135 2686,1135 2686,1072 1460,1072 1460,1108" fill="none" stroke="#059669" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="8,5" marker-end="url(#arrow-teal)"/>
+  <rect x="2009.8" y="1056" width="140.39999999999998" height="24" rx="6" fill="#FFFFFF" stroke="#059669" stroke-width="1.6"/>
+  <text x="2080" y="1073" font-size="12.5" font-weight="700" fill="#059669" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">Scrub Response</text>
+  <rect x="2762" y="1280" width="790" height="476" rx="16" fill="#F1F5F9" stroke="#475569" stroke-width="3.5"/>
+  <rect x="2762" y="1280" width="790" height="54" rx="14" fill="#334155" stroke="#475569" stroke-width="2"/>
+  <rect x="2764" y="1314" width="786" height="22" rx="0" fill="#334155" stroke="none" stroke-width="2"/>
+  <text x="2784" y="1316" font-size="21" font-weight="700" fill="#FFFFFF" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">WIRE LEGEND &amp; CRYPTO PRIMITIVES</text>
+  <text x="3532" y="1315" font-size="15" font-weight="600" fill="#E2E8F0" text-anchor="end" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">REFERENCE</text>
+  <rect x="2788" y="1356" width="738" height="176" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="2"/>
+  <rect x="2788" y="1356" width="8" height="176" rx="4" fill="#475569" stroke="none" stroke-width="2"/>
+  <text x="2808" y="1387" font-size="18" font-weight="700" fill="#0F172A" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">Routing &amp; Control-Flow Signal Legend</text>
+  <line x1="2804" y1="1402" x2="3510" y2="1402" stroke="#E2E8F0" stroke-width="1.5"/>
+  <text x="2808" y="1429" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">────►  Blue Solid   : Named Pipe / Unix UDS GuardRequest</text>
+  <text x="2808" y="1455" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">────►  Indigo Solid : Policy, Cert &amp; Approval Dispatch Flow</text>
+  <text x="2808" y="1481" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">─ ─ ►  Teal Dashed  : Pinned Egress &amp; Secret Redact Return</text>
+  <text x="2808" y="1507" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">════►  Amber Solid  : C-ABI v2 FFI -&gt; Zig Kernel Sandbox</text>
+  <rect x="2788" y="1550" width="738" height="180" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="2"/>
+  <rect x="2788" y="1550" width="8" height="180" rx="4" fill="#6D28D9" stroke="none" stroke-width="2"/>
+  <text x="2808" y="1581" font-size="18" font-weight="700" fill="#0F172A" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">Cryptographic Algorithms &amp; Domain Separators</text>
+  <line x1="2804" y1="1596" x2="3510" y2="1596" stroke="#E2E8F0" stroke-width="1.5"/>
+  <text x="2808" y="1623" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">Cert Auth : Ed25519 (ed25519-dalek)  &quot;wardline.cert.v1\0&quot;</text>
+  <text x="2808" y="1649" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">Approvals : BLAKE3 digest lock       &quot;wardline.approval.v1\0&quot;</text>
+  <text x="2808" y="1675" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">Vault     : DPAPI/0600 + ChaCha20Poly1305 &quot;wardline.vault.entry.v1\0&quot;</text>
+  <text x="2808" y="1701" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">Audit Log : BLAKE3 Chain + Ed25519   &quot;wardline.wlog.v1\0&quot;</text>
+  <rect x="48" y="1820" width="2120" height="534" rx="16" fill="#FFFBEB" stroke="#D97706" stroke-width="3.5"/>
+  <rect x="48" y="1820" width="2120" height="54" rx="14" fill="#B45309" stroke="#D97706" stroke-width="2"/>
+  <rect x="50" y="1854" width="2116" height="22" rx="0" fill="#B45309" stroke="none" stroke-width="2"/>
+  <text x="70" y="1856" font-size="21" font-weight="700" fill="#FFFFFF" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">ZONE 4: MULTI-OS ARM64 ZIG KERNEL CONTAINMENT ENGINES  (C-ABI v2)</text>
+  <text x="2148" y="1855" font-size="15" font-weight="600" fill="#E2E8F0" text-anchor="end" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">Win / Linux / macOS / BSD</text>
+  <rect x="74" y="1894" width="922" height="436" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="2"/>
+  <rect x="74" y="1894" width="8" height="436" rx="4" fill="#D97706" stroke="none" stroke-width="2"/>
+  <text x="94" y="1925" font-size="18" font-weight="700" fill="#0F172A" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">4A. ARM64 Multi-OS &amp; Multi-ISA Engine Dispatch</text>
+  <rect x="836.5" y="1905" width="145.5" height="28" rx="14" fill="#B45309" stroke="none" stroke-width="2"/>
+  <text x="909.25" y="1924" font-size="12.5" font-weight="700" fill="#FFFFFF" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">4 OS TARGETS</text>
+  <line x1="90" y1="1940" x2="980" y2="1940" stroke="#E2E8F0" stroke-width="1.5"/>
+  <text x="94" y="1967" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">Engines: win-arm64 | linux | macos | bsd (.zig)</text>
+  <text x="94" y="1998" font-size="16.0" font-weight="700" fill="#0F172A" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">Cross-OS Binary &amp; Emulation Matrix:</text>
+  <text x="94" y="2029" font-size="14.5" font-weight="700" fill="#047857" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  • Native ARM64 (PE 0xAA64 / ELF EM_AARCH64 / Mach-O)</text>
+  <text x="94" y="2060" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  • Windows ARM64EC (0xA641 opt-in via allow_arm64ec)</text>
+  <text x="94" y="2091" font-size="14.5" font-weight="700" fill="#DC2626" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  • x64 Emulation (Prism/Rosetta/binfmt) -&gt; DEFAULT DENY</text>
+  <text x="94" y="2122" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">    allow_prism_x64 skips Win32 ACG for JIT translators</text>
+  <text x="94" y="2153" font-size="15.5" font-weight="500" fill="#475569" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">    Inspects ELF GNU notes &amp; Universal Fat Mach-O slices</text>
+  <text x="94" y="2184" font-size="16.0" font-weight="700" fill="#0F172A" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">C-ABI v2 (48B Caps, 152B Req, 64B Res):</text>
+  <text x="94" y="2215" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  • Probes PAC, BTI, MTE, SVE, SVE2, Landlock &amp; cgroup v2</text>
+  <text x="94" y="2246" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  • Win32 L1.5: DEP, ASLR, HEAP_TERM, Win32k + NonMS-Bin</text>
+  <text x="94" y="2277" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  • Unified C-ABI v2 across Laptops, Servers &amp; Edge SBCs</text>
+  <rect x="1032" y="1894" width="1110" height="436" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="2"/>
+  <rect x="1032" y="1894" width="8" height="436" rx="4" fill="#D97706" stroke="none" stroke-width="2"/>
+  <text x="1052" y="1925" font-size="18" font-weight="700" fill="#0F172A" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">4B. Native OS Kernel Containment (Win32 / POSIX Sandbox)</text>
+  <rect x="1992.0" y="1905" width="136.0" height="28" rx="14" fill="#0F172A" stroke="none" stroke-width="2"/>
+  <text x="2060.0" y="1924" font-size="12.5" font-weight="700" fill="#FFFFFF" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">KERNEL ABI</text>
+  <line x1="1048" y1="1940" x2="2126" y2="1940" stroke="#E2E8F0" stroke-width="1.5"/>
+  <text x="1052" y="1967" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">wl_spawn_isolated(WlSpawnRequest*, WlIoBuffers*, WlSpawnResult*)</text>
+  <text x="1052" y="1996" font-size="16.0" font-weight="700" fill="#0F172A" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">Per-OS Fail-Closed L0 / L1 / L1.5 / L2 Enforcers:</text>
+  <text x="1052" y="2025" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  • Windows : RestrictedToken(L0) | AppContainer(L1) | HCS(L2)</text>
+  <text x="1052" y="2054" font-size="14.5" font-weight="700" fill="#047857" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  • Linux   : Fail-closed Landlock + 22-call seccomp + cgroup v2</text>
+  <text x="1052" y="2083" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  • macOS   : Seatbelt SBPL + (deny process-fork) + VZ MicroVM</text>
+  <text x="1052" y="2112" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  • FreeBSD : Capsicum cap_enter() capability mode + fexecve()</text>
+  <text x="1052" y="2141" font-size="14.5" font-weight="700" fill="#DC2626" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  • L1.5/L2 : gVisor runsc / Firecracker / HCS + guest-agent</text>
+  <text x="1052" y="2170" font-size="16.0" font-weight="700" fill="#0F172A" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">Deterministic Child Lifecycle, Limits &amp; I/O Multiplexer:</text>
+  <text x="1052" y="2199" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  • Win: CREATE_SUSPENDED + HANDLE_LIST + Job limits + IOCP reaper</text>
+  <text x="1052" y="2228" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  • POSIX: FD close + setrlimit(AS/NPROC) + poll() timeout + SIGKILL</text>
+  <text x="1052" y="2257" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  • Bounded stdout/stderr capture with fail-closed wall-clock timer</text>
+  <text x="1052" y="2286" font-size="14.5" font-weight="700" fill="#047857" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  • defer: Terminate job/pgroup + Revoke FS ACEs + Delete container</text>
+  <polyline points="996,2112 1032,2112" fill="none" stroke="#D97706" stroke-width="3.5" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow-amber)"/>
+  <rect x="2228" y="1820" width="1324" height="534" rx="16" fill="#F1F5F9" stroke="#475569" stroke-width="3.5"/>
+  <rect x="2228" y="1820" width="1324" height="54" rx="14" fill="#334155" stroke="#475569" stroke-width="2"/>
+  <rect x="2230" y="1854" width="1320" height="22" rx="0" fill="#334155" stroke="none" stroke-width="2"/>
+  <text x="2250" y="1856" font-size="21" font-weight="700" fill="#FFFFFF" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">ZONE 5: PROTECTED STATE (.wardline/) &amp; OFFLINE AUDITOR</text>
+  <text x="3532" y="1855" font-size="15" font-weight="600" fill="#E2E8F0" text-anchor="end" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">DURABLE STATE</text>
+  <rect x="2254" y="1894" width="662" height="436" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="2"/>
+  <rect x="2254" y="1894" width="8" height="436" rx="4" fill="#475569" stroke="none" stroke-width="2"/>
+  <text x="2274" y="1925" font-size="18" font-weight="700" fill="#0F172A" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">5A. State Store Directory  (.wardline/)</text>
+  <rect x="2785.0" y="1905" width="117.0" height="28" rx="14" fill="#334155" stroke="none" stroke-width="2"/>
+  <text x="2843.5" y="1924" font-size="12.5" font-weight="700" fill="#FFFFFF" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">.wardline/</text>
+  <line x1="2270" y1="1940" x2="2900" y2="1940" stroke="#E2E8F0" stroke-width="1.5"/>
+  <text x="2274" y="1967" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">vault/vault.key       Win32 DPAPI / Unix 0600 WLV1</text>
+  <text x="2274" y="1999" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">vault/vault.enc       ChaCha20Poly1305 ciphertext</text>
+  <text x="2274" y="2031" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">approvals/budgets.redb  1x tickets + egress budgets</text>
+  <text x="2274" y="2063" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">crl.redb / rev.json   Lineage subtree revocations</text>
+  <text x="2274" y="2095" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">audit.wlog / .tainted Append-only WAL + Panic lock</text>
+  <text x="2274" y="2127" font-size="16.0" font-weight="700" fill="#0F172A" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">Host Workspace (--base-dir | SessionCopy | InPlace):</text>
+  <text x="2274" y="2159" font-size="15.5" font-weight="500" fill="#475569" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">  Accessed via symlink/reparse-safe file_broker.rs</text>
+  <text x="2274" y="2191" font-size="15.5" font-weight="500" fill="#475569" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">  or explicit L1 AppContainer / Landlock / SBPL scope.</text>
+  <text x="2274" y="2223" font-size="14.5" font-weight="700" fill="#DC2626" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  Uncapped child escapes blocked by kernel ACLs</text>
+  <text x="2274" y="2255" font-size="14.5" font-weight="700" fill="#DC2626" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  + Zero ambient credentials + 7 cargo-fuzz targets.</text>
+  <rect x="2946" y="1894" width="580" height="436" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="2"/>
+  <rect x="2946" y="1894" width="8" height="436" rx="4" fill="#6D28D9" stroke="none" stroke-width="2"/>
+  <text x="2966" y="1925" font-size="18" font-weight="700" fill="#0F172A" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">5B. Offline Verifier &amp; Diagnostics</text>
+  <rect x="3385.5" y="1905" width="126.5" height="28" rx="14" fill="#5B21B6" stroke="none" stroke-width="2"/>
+  <text x="3448.75" y="1924" font-size="12.5" font-weight="700" fill="#FFFFFF" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">INDEPENDENT</text>
+  <line x1="2962" y1="1940" x2="3510" y2="1940" stroke="#E2E8F0" stroke-width="1.5"/>
+  <text x="2966" y="1967" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">wardline-verify (.exe) + wardline image</text>
+  <text x="2966" y="1999" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  --log audit.wlog --checkpoint cp.json</text>
+  <text x="2966" y="2031" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">  --checkpoint-pubkey &lt;hex&gt; --proof-index i</text>
+  <text x="2966" y="2063" font-size="15.5" font-weight="500" fill="#475569" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">Zero trust in running guard daemon:</text>
+  <text x="2966" y="2095" font-size="15.5" font-weight="500" fill="#475569" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">  Independently recomputes BLAKE3 chain,</text>
+  <text x="2966" y="2127" font-size="15.5" font-weight="500" fill="#475569" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">  Merkle inclusion proofs, and Ed25519 seals</text>
+  <text x="2966" y="2159" font-size="15.5" font-weight="500" fill="#475569" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">  plus signed MicroVM golden image manifests.</text>
+  <text x="2966" y="2191" font-size="14.5" font-weight="700" fill="#047857" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">Exit 0  : Chain, Merkle root &amp; image OK</text>
+  <text x="2966" y="2223" font-size="14.5" font-weight="700" fill="#DC2626" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">Exit !=0: Bitflip, truncation, or tamper</text>
+  <text x="2966" y="2255" font-size="14.5" font-weight="600" fill="#0F172A" text-anchor="start" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">wardline doctor|demo --json -&gt; ABI v2</text>
+  <polyline points="2916,2195 2946,2195" fill="none" stroke="#475569" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="6,4" marker-end="url(#arrow-slate)"/>
+  <polyline points="1020,1000 1020,1030 940,1030 940,1794 535,1794 535,1894" fill="none" stroke="#D97706" stroke-width="4.0" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow-amber)"/>
+  <rect x="595.3" y="1778" width="269.4" height="24" rx="6" fill="#FFFFFF" stroke="#D97706" stroke-width="1.6"/>
+  <text x="730" y="1795" font-size="12.5" font-weight="700" fill="#D97706" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">WlSpawnRequest (C-ABI v2 FFI)</text>
+  <polyline points="1580,1894 1580,1774 978,1774 978,1248 1016,1248" fill="none" stroke="#059669" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="8,5" marker-end="url(#arrow-teal)"/>
+  <rect x="1163.9" y="1758" width="252.2" height="24" rx="6" fill="#FFFFFF" stroke="#059669" stroke-width="1.6"/>
+  <text x="1290" y="1775" font-size="12.5" font-weight="700" fill="#059669" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">WlSpawnResult + Pipe Output</text>
+  <polyline points="2558,1390 2558,1894" fill="none" stroke="#475569" stroke-width="3.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow-slate)"/>
+  <rect x="2449.1" y="1768" width="217.79999999999998" height="24" rx="6" fill="#FFFFFF" stroke="#475569" stroke-width="1.6"/>
+  <text x="2558" y="1785" font-size="12.5" font-weight="700" fill="#475569" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">LockFileEx / flock + WLG1</text>
+  <polyline points="2616,520 2724,520 2724,1768 2380,1768 2380,1894" fill="none" stroke="#6D28D9" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="6,4" marker-end="url(#arrow-indigo)"/>
+  <rect x="2661.6" y="1504" width="88.8" height="24" rx="6" fill="#FFFFFF" stroke="#6D28D9" stroke-width="1.6"/>
+  <text x="2706" y="1521" font-size="12.5" font-weight="700" fill="#6D28D9" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">redb Txn</text>
+  <text x="48" y="2378" font-size="15" font-weight="600" fill="#475569" text-anchor="start" font-family="'Segoe UI', 'Inter', Arial, sans-serif">Wardline Security Architecture (ARM64 / AArch64 Multi-OS)  •  MIT OR Apache-2.0  •  Clean-Room Rust + Zig Kernel Containment</text>
+  <text x="3552" y="2378" font-size="15" font-weight="600" fill="#475569" text-anchor="end" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace">Elephantpanda6/Wardline-x64-and-ARM64  •  C-ABI v4  •  14 Rust Crates + 8-Target Zig Engines</text>
+</svg>

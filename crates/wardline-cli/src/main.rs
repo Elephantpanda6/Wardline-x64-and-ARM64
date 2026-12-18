@@ -1,0 +1,4728 @@
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeSet;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{bail, Context, Result};
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use uuid::Uuid;
+use wardline_approval::ApprovalStore;
+use wardline_cert::{
+    verify_cert_chain, verify_cert_chain_with_revocations, CertAuthority, CrlStore, RevocationList,
+    WardCertChain,
+};
+use wardline_core::binary::{inspect_binary_file, BinaryFormat};
+use wardline_core::capability::CapabilityScope;
+use wardline_core::path::{
+    is_host_prefix_match, normalize_host_lexical_path, validate_safe_host_path,
+};
+use wardline_core::pe::PeClass;
+use wardline_core::{
+    detect_host_platform_profile, ActionRequest, Decision, IsolationLevel, NetMethod, TargetArch,
+    TargetOs,
+};
+use wardline_guard::{
+    compute_request_pop_digest, decode_hex_32, init_guard_engine, send_pipe_request,
+    serve_hardened_pipe, GuardInitOptions, GuardRequest, GuardResponse, DEFAULT_PIPE_NAME,
+};
+use wardline_log::{
+    compute_stats, create_signed_checkpoint, export_events_filtered, query_events, read_log_frames,
+    tail_audit_log, trigger_panic_freeze, verify_log_file, write_checkpoint_file, AuditEvent,
+    EventFilter, ExportFormat, MerkleTree, TailOptions, WalWriter,
+};
+use wardline_mcp::learn::LearnRecorder;
+use wardline_mcp::registry::{check_server_entry, McpRegistry, McpServerEntry};
+use wardline_mcp::wrap::{WrapConfig, WrappedMcpProxy};
+use wardline_mcp::{McpServer, NamedPipeTransport};
+use wardline_policy::{
+    diff_policies, evaluate_action, evaluate_action_explained, generate_policy_schema_json,
+    generate_starter_policy, render_policy_summary, validate_toml_against_schema, CompiledPolicy,
+    ExecContext, SessionPhase,
+};
+use wardline_sandbox::{
+    find_firecracker_binary, find_runsc_binary, probe_capabilities, probe_firecracker_version,
+    probe_runsc_version, select_backend_for_tier_configured, sign_golden_image_dir, spawn_isolated,
+    verify_golden_image_dir, EngineStatus, SpawnConfig, FEAT_CGROUP_V2, FEAT_FREEBSD_BHYVE,
+    FEAT_KVM, FEAT_MACOS_VZ, FEAT_SECCOMP_BPF, FEAT_USERNS, FEAT_WIN_HCS,
+};
+use wardline_vault::{SecretGrant, VaultStore};
+
+const EXIT_OK: i32 = 0;
+const EXIT_RUNTIME_ERROR: i32 = 1;
+const EXIT_DENIED: i32 = 2;
+const EXIT_APPROVAL_REQUIRED: i32 = 3;
+
+#[derive(Parser)]
+#[command(
+    name = "wardline",
+    version,
+    about = "Clean-room cross-platform capability boundary, credential vault & sandbox runtime"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliIsolation {
+    Unisolated,
+    L0,
+    L1,
+    #[value(name = "l1.5", alias = "L1.5", alias = "l1_5")]
+    L1_5,
+    L2,
+}
+
+impl From<CliIsolation> for IsolationLevel {
+    fn from(v: CliIsolation) -> Self {
+        match v {
+            CliIsolation::Unisolated => IsolationLevel::Unisolated,
+            CliIsolation::L0 => IsolationLevel::L0,
+            CliIsolation::L1 => IsolationLevel::L1,
+            CliIsolation::L1_5 => IsolationLevel::L1_5,
+            CliIsolation::L2 => IsolationLevel::L2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliMethod {
+    Get,
+    Head,
+    Post,
+    Put,
+    Patch,
+    Delete,
+}
+
+impl From<CliMethod> for NetMethod {
+    fn from(v: CliMethod) -> Self {
+        match v {
+            CliMethod::Get => NetMethod::Get,
+            CliMethod::Head => NetMethod::Head,
+            CliMethod::Post => NetMethod::Post,
+            CliMethod::Put => NetMethod::Put,
+            CliMethod::Patch => NetMethod::Patch,
+            CliMethod::Delete => NetMethod::Delete,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliArchConstraint {
+    Any,
+    X64,
+    Arm64,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Inspect host CPU architecture, Windows mitigations, and per-arch Zig engine ABI.
+    Doctor {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Execute a native executable inside host isolation governed by policy.
+    Run {
+        #[arg(long, default_value = "schemas/wardline.v1.toml")]
+        policy: PathBuf,
+        #[arg(long)]
+        pipe: Option<String>,
+        #[arg(long)]
+        base_dir: Option<PathBuf>,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        #[arg(long, alias = "approval-ticket")]
+        ticket: Option<Uuid>,
+        #[arg(long)]
+        root_pubkey: Option<String>,
+        #[arg(long)]
+        cert: Option<PathBuf>,
+        #[arg(long)]
+        holder_key: Option<PathBuf>,
+        #[arg(long)]
+        seal_key: Option<String>,
+        #[arg(long)]
+        revocation_file: Option<PathBuf>,
+        #[arg(long, value_enum)]
+        isolation: Option<CliIsolation>,
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        #[arg(long, default_value_t = false)]
+        unsafe_no_isolation: bool,
+        #[arg(long, default_value_t = false)]
+        allow_workspace_control_files: bool,
+        #[arg(long, default_value_t = false)]
+        learn: bool,
+        #[arg(long)]
+        learn_out: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+        executable: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Execute an SSRF-pinned HTTPS/HTTP fetch with vault credential injection & scrubbing.
+    Fetch {
+        #[arg(long, default_value = "schemas/wardline.v1.toml")]
+        policy: PathBuf,
+        #[arg(long)]
+        pipe: Option<String>,
+        #[arg(long)]
+        base_dir: Option<PathBuf>,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = CliMethod::Get)]
+        method: CliMethod,
+        #[arg(long)]
+        grant: Option<String>,
+        #[arg(long = "header")]
+        headers: Vec<String>,
+        #[arg(long)]
+        body: Option<String>,
+        #[arg(long, alias = "approval-ticket")]
+        ticket: Option<Uuid>,
+        #[arg(long)]
+        root_pubkey: Option<String>,
+        #[arg(long)]
+        cert: Option<PathBuf>,
+        #[arg(long)]
+        holder_key: Option<PathBuf>,
+        #[arg(long)]
+        seal_key: Option<String>,
+        #[arg(long)]
+        revocation_file: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        allow_workspace_control_files: bool,
+        #[arg(long)]
+        json: bool,
+        url: String,
+    },
+    /// Evaluate whether a destination URL/alias is allowed under policy rules with remediation hints.
+    #[command(name = "check-net")]
+    CheckNet {
+        #[arg(long, default_value = "schemas/wardline.v1.toml")]
+        policy: PathBuf,
+        #[arg(long, value_enum, default_value_t = CliMethod::Get)]
+        method: CliMethod,
+        #[arg(long)]
+        grant: Option<String>,
+        #[arg(long)]
+        json: bool,
+        url: String,
+    },
+    /// Validate, summarize, or dry-run evaluate a TOML v1 policy manifest.
+    #[command(subcommand)]
+    Policy(PolicyCmd),
+    /// Manage Ed25519 WardCert keys, delegated certificates, and CRLs.
+    #[command(subcommand)]
+    Cert(CertCmd),
+    /// Manage DPAPI / locked custody ChaCha20-Poly1305 destination-bound secrets.
+    #[command(subcommand)]
+    Vault(VaultCmd),
+    /// Review and grant or deny durable approval tickets.
+    #[command(subcommand)]
+    Approve(ApproveCmd),
+    /// Inspect, verify, query, export, and prove tamper-evident BLAKE3/Ed25519 audit logs.
+    #[command(subcommand)]
+    Audit(AuditCmd),
+    /// Trigger an irreversible fail-closed audit log panic freeze (.tainted marker + WAL record).
+    Panic {
+        #[arg(long, default_value = ".wardline/audit.wlog")]
+        log: PathBuf,
+        #[arg(long, default_value = "operator panic freeze")]
+        reason: String,
+        #[arg(long)]
+        seal_key: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Sign and verify Ed25519 golden guest images for L1.5/L2 MicroVM isolation.
+    #[command(subcommand)]
+    Image(ImageCmd),
+    /// Start the hardened IPC guard daemon (Named Pipe on Windows, Unix socket with SO_PEERCRED on Unix).
+    #[command(alias = "serve")]
+    GuardServe {
+        #[arg(long, default_value = "schemas/wardline.v1.toml")]
+        policy: PathBuf,
+        #[arg(long, default_value = DEFAULT_PIPE_NAME)]
+        pipe: String,
+        #[arg(long)]
+        base_dir: Option<PathBuf>,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        #[arg(long)]
+        root_pubkey: Option<String>,
+        #[arg(long)]
+        require_cert: bool,
+        #[arg(long, default_value_t = false)]
+        require_holder_pop: bool,
+        #[arg(long)]
+        seal_key: Option<String>,
+        #[arg(long)]
+        revocation_file: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        background: bool,
+        #[arg(long, default_value_t = false)]
+        allow_workspace_control_files: bool,
+    },
+    /// Serve native MCP stdio bridge, wrap untrusted third-party MCP servers, or manage server registry.
+    Mcp {
+        #[command(subcommand)]
+        action: Option<McpSubcommand>,
+        #[arg(long, default_value = DEFAULT_PIPE_NAME)]
+        pipe: String,
+        #[arg(long)]
+        cert: Option<PathBuf>,
+        #[arg(long)]
+        holder_key: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        learn: bool,
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        #[arg(long)]
+        learn_out: Option<PathBuf>,
+    },
+    /// Manage transactional Copy-on-Write shadow-escrow workspaces on a running Guard daemon.
+    #[command(subcommand)]
+    Escrow(EscrowCmd),
+    /// Manage monotonic session phases on a running Guard daemon.
+    #[command(subcommand)]
+    Session(SessionCmd),
+    /// Generate shell completion scripts for bash, zsh, fish, powershell, or elvish.
+    Completion {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
+    /// Run a self-contained offline cross-pillar security and hardware capability demonstration.
+    Demo {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SessionCmd {
+    /// Monotonically advance the active session phase (setup -> run; never reversible).
+    Advance {
+        #[arg(long, default_value = DEFAULT_PIPE_NAME)]
+        pipe: String,
+        #[arg(long)]
+        cert: Option<PathBuf>,
+        #[arg(long)]
+        holder_key: Option<PathBuf>,
+        phase: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum EscrowCmd {
+    /// Open a new Copy-on-Write shadow-escrow workspace transaction.
+    Begin {
+        #[arg(long, default_value = DEFAULT_PIPE_NAME)]
+        pipe: String,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long)]
+        cert: Option<PathBuf>,
+        #[arg(long)]
+        holder_key: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect the active escrow transaction and deterministic workspace diff.
+    Status {
+        #[arg(long, default_value = DEFAULT_PIPE_NAME)]
+        pipe: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Policy-check, approval-gate, and atomically commit the active shadow escrow into base_dir.
+    Commit {
+        #[arg(long, default_value = DEFAULT_PIPE_NAME)]
+        pipe: String,
+        #[arg(long, alias = "approval-ticket")]
+        ticket: Option<Uuid>,
+        #[arg(long)]
+        cert: Option<PathBuf>,
+        #[arg(long)]
+        holder_key: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Discard the active shadow escrow transaction without modifying host workspace files.
+    Rollback {
+        #[arg(long, default_value = DEFAULT_PIPE_NAME)]
+        pipe: String,
+        #[arg(long)]
+        cert: Option<PathBuf>,
+        #[arg(long)]
+        holder_key: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum PolicyCmd {
+    /// Display an effective human-readable or JSON summary of a TOML policy manifest.
+    Show {
+        #[arg(long, default_value = "schemas/wardline.v1.toml")]
+        policy: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate a TOML v1 policy manifest.
+    Validate {
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Dry-run evaluate a filesystem read or write against policy rules.
+    EvalFs {
+        #[arg(long)]
+        policy: PathBuf,
+        #[arg(long)]
+        base_dir: Option<PathBuf>,
+        #[arg(long)]
+        write: bool,
+        path: String,
+    },
+    /// Dry-run evaluate an executable path / PE architecture against policy rules.
+    EvalExec {
+        #[arg(long)]
+        policy: PathBuf,
+        executable: String,
+    },
+    /// Dry-run evaluate an egress URL request against policy rules.
+    EvalNet {
+        #[arg(long)]
+        policy: PathBuf,
+        #[arg(long, value_enum, default_value_t = CliMethod::Get)]
+        method: CliMethod,
+        #[arg(long)]
+        grant: Option<String>,
+        url: String,
+    },
+    /// Emit the JSON Schema for wardline.v1.toml manifests or validate a policy file against it.
+    Schema {
+        #[command(subcommand)]
+        action: Option<PolicySchemaCmd>,
+    },
+    /// Generate a starter wardline.v1.toml policy manifest for a profile (strict, dev, ci, airgapped).
+    Generate {
+        #[arg(long, default_value = "strict")]
+        profile: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Compare two TOML policy manifests and detect monotonic security weakenings.
+    Diff {
+        old: PathBuf,
+        new: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Trigger a fail-closed policy hot-reload on a running Guard daemon.
+    Reload {
+        #[arg(long, default_value = DEFAULT_PIPE_NAME)]
+        pipe: String,
+        #[arg(long)]
+        cert: Option<PathBuf>,
+        #[arg(long)]
+        holder_key: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum PolicySchemaCmd {
+    /// Emit the complete JSON Schema (Draft 2020-12) for wardline.v1.toml manifests.
+    Generate,
+    /// Strictly validate a TOML policy manifest against the v1 schema (rejects unknown keys).
+    Check {
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum CertCmd {
+    /// Generate a fresh Ed25519 authority keypair (prints public key; writes hex seed).
+    Keygen {
+        #[arg(long)]
+        out_seed: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Issue a root WardCert delegation chain.
+    Issue {
+        #[arg(long)]
+        seed_file: PathBuf,
+        #[arg(long)]
+        holder_pubkey: String,
+        #[arg(long)]
+        subject: String,
+        #[arg(long, default_value_t = 3600)]
+        ttl_secs: u64,
+        #[arg(long, value_enum, default_value_t = CliIsolation::L1)]
+        isolation: CliIsolation,
+        #[arg(long, value_enum, default_value_t = CliArchConstraint::Any)]
+        arch: CliArchConstraint,
+        #[arg(long, default_value_t = 2)]
+        depth: u8,
+        #[arg(long)]
+        budget: Option<u64>,
+        #[arg(long = "methods", value_delimiter = ',')]
+        methods: Vec<String>,
+        #[arg(long = "scope", required = true)]
+        scopes: Vec<String>,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Offline-attenuate an existing WardCert chain using the leaf holder seed.
+    Delegate {
+        #[arg(long)]
+        seed_file: PathBuf,
+        #[arg(long)]
+        parent: PathBuf,
+        #[arg(long)]
+        holder_pubkey: String,
+        #[arg(long)]
+        subject: String,
+        #[arg(long, default_value_t = 1800)]
+        ttl_secs: u64,
+        #[arg(long, value_enum, default_value_t = CliIsolation::L1)]
+        isolation: CliIsolation,
+        #[arg(long, value_enum, default_value_t = CliArchConstraint::Any)]
+        arch: CliArchConstraint,
+        #[arg(long)]
+        budget: Option<u64>,
+        #[arg(long = "methods", value_delimiter = ',')]
+        methods: Vec<String>,
+        #[arg(long = "scope", required = true)]
+        scopes: Vec<String>,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Inspect a WardCert JSON chain (subjects, lineage IDs, expiry, scopes).
+    Inspect {
+        #[arg(long)]
+        cert: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List revoked WardCert IDs in CRL storage and/or an external JSON revocation list.
+    List {
+        #[arg(long, default_value = ".wardline")]
+        state_dir: PathBuf,
+        #[arg(long)]
+        crl_db: Option<PathBuf>,
+        #[arg(long)]
+        revocation_file: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify signatures, expiry, monotonic attenuation, and optional CRL / JSON revocation list.
+    Verify {
+        #[arg(long)]
+        root_pubkey: String,
+        #[arg(long)]
+        cert: PathBuf,
+        #[arg(long, default_value = ".wardline")]
+        state_dir: PathBuf,
+        #[arg(long)]
+        crl_db: Option<PathBuf>,
+        #[arg(long)]
+        revocation_file: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke a WardCert UUID and/or subject prefix durably in the CRL database (and optional JSON revocation list).
+    Revoke {
+        #[arg(long, default_value = ".wardline")]
+        state_dir: PathBuf,
+        #[arg(long)]
+        crl_db: Option<PathBuf>,
+        #[arg(long)]
+        revocation_file: Option<PathBuf>,
+        #[arg(long)]
+        cert_id: Option<Uuid>,
+        #[arg(long)]
+        prefix: Option<String>,
+        #[arg(long, default_value = "revoked by operator")]
+        reason: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum VaultCmd {
+    /// Encrypt and bind a secret credential to a canonical destination grant.
+    Set {
+        #[arg(long, default_value = ".wardline")]
+        state_dir: PathBuf,
+        #[arg(long)]
+        grant_id: String,
+        #[arg(long)]
+        host: String,
+        #[arg(long, default_value = "/")]
+        path_prefix: String,
+        #[arg(long, default_value = "Authorization")]
+        header: String,
+        #[arg(long, default_value = "Bearer ")]
+        value_prefix: String,
+        #[arg(long)]
+        secret: Option<String>,
+        #[arg(long, alias = "value-env")]
+        secret_env: Option<String>,
+        #[arg(long)]
+        value_file: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        unsafe_allow_cli_value: bool,
+    },
+    /// Rotate the host-sealed vault master key and re-encrypt all entries atomically.
+    Rotate {
+        #[arg(long, default_value = ".wardline")]
+        state_dir: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List configured vault grants (metadata only; never decrypts secret bytes).
+    List {
+        #[arg(long, default_value = ".wardline")]
+        state_dir: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke and delete a stored vault credential grant.
+    Revoke {
+        #[arg(long, default_value = ".wardline")]
+        state_dir: PathBuf,
+        #[arg(long)]
+        grant_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ApproveCmd {
+    /// List pending unexpired approval tickets.
+    List {
+        #[arg(long, default_value = ".wardline")]
+        state_dir: PathBuf,
+        #[arg(long)]
+        store: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Approve a pending action ticket.
+    #[command(alias = "approve")]
+    Grant {
+        #[arg(long, default_value = ".wardline")]
+        state_dir: PathBuf,
+        #[arg(long)]
+        store: Option<PathBuf>,
+        #[arg(long)]
+        ticket: Uuid,
+        #[arg(long, default_value = "operator")]
+        approver: String,
+        #[arg(long)]
+        ttl_secs: Option<u64>,
+    },
+    /// Deny a pending action ticket.
+    Deny {
+        #[arg(long, default_value = ".wardline")]
+        state_dir: PathBuf,
+        #[arg(long)]
+        store: Option<PathBuf>,
+        #[arg(long)]
+        ticket: Uuid,
+        #[arg(long, default_value = "operator")]
+        approver: String,
+    },
+    /// Mark expired pending/approved tickets as expired.
+    Sweep {
+        #[arg(long, default_value = ".wardline")]
+        state_dir: PathBuf,
+        #[arg(long)]
+        store: Option<PathBuf>,
+    },
+    /// Poll pending approval tickets at a fixed interval.
+    Watch {
+        #[arg(long, default_value = ".wardline")]
+        state_dir: PathBuf,
+        #[arg(long)]
+        store: Option<PathBuf>,
+        #[arg(long, default_value_t = 500)]
+        interval_ms: u64,
+        #[arg(long)]
+        max_polls: Option<usize>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export an offline JSON snapshot of approval store state.
+    Snapshot {
+        #[arg(long, default_value = ".wardline")]
+        state_dir: PathBuf,
+        #[arg(long)]
+        store: Option<PathBuf>,
+        #[arg(long)]
+        out: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuditCmd {
+    /// Generate a fresh 32-byte Ed25519 WAL sealing keypair (owner-only seed permissions).
+    Keygen {
+        #[arg(long)]
+        out_seed: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify the BLAKE3 hash chain, optional Ed25519 seals, and optional signed Merkle checkpoint.
+    Verify {
+        #[arg(long)]
+        log: PathBuf,
+        #[arg(long)]
+        seal_pubkey: Option<String>,
+        #[arg(long)]
+        checkpoint: Option<PathBuf>,
+        #[arg(long)]
+        checkpoint_pubkey: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Append an explicit checkpoint event and optionally write a signed Merkle checkpoint file.
+    Checkpoint {
+        #[arg(long)]
+        log: PathBuf,
+        #[arg(long)]
+        seal_key: Option<String>,
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Decode and display recorded audit frames from a `.wlog` file.
+    Inspect {
+        #[arg(long)]
+        log: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Query audit events filtered by session, action, decision, rule, cert, or time range (newest-first).
+    Events {
+        #[arg(long)]
+        log: PathBuf,
+        #[arg(long)]
+        session_id: Option<String>,
+        #[arg(long)]
+        action: Option<String>,
+        #[arg(long)]
+        decision: Option<String>,
+        #[arg(long)]
+        rule: Option<String>,
+        #[arg(long)]
+        cert: Option<String>,
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long)]
+        until: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compute summary counts and Merkle root over an audit log.
+    Stats {
+        #[arg(long)]
+        log: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export an audit log as JSON, JSONL, or CSV with optional filtering.
+    Export {
+        #[arg(long)]
+        log: PathBuf,
+        #[arg(long, default_value = "json")]
+        format: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long = "event")]
+        action: Option<String>,
+        #[arg(long)]
+        decision: Option<String>,
+        #[arg(long)]
+        session_id: Option<String>,
+        #[arg(long)]
+        rule: Option<String>,
+        #[arg(long)]
+        cert: Option<String>,
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long)]
+        until: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    /// Compute and verify a binary BLAKE3 Merkle inclusion proof for a frame index.
+    Proof {
+        #[arg(long)]
+        log: PathBuf,
+        #[arg(long)]
+        index: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stream and verify a WLG1 audit log incrementally in real time.
+    Tail {
+        #[arg(long, default_value = ".wardline/audit.wlog")]
+        log: PathBuf,
+        #[arg(long, short = 'n', default_value_t = 20)]
+        lines: usize,
+        #[arg(long, short = 'f', default_value_t = false)]
+        follow: bool,
+        #[arg(long)]
+        max_polls: Option<usize>,
+        #[arg(long, default_value_t = 250)]
+        interval_ms: u64,
+        #[arg(long)]
+        since_ms: Option<u64>,
+        #[arg(long)]
+        until_ms: Option<u64>,
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long)]
+        until: Option<String>,
+        #[arg(long)]
+        seal_pubkey: Option<String>,
+        #[arg(long)]
+        session: Vec<String>,
+        #[arg(long)]
+        action: Vec<String>,
+        #[arg(long)]
+        decision: Vec<String>,
+        #[arg(long, default_value_t = false)]
+        raw: bool,
+        #[arg(long, default_value_t = false)]
+        no_color: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ImageCmd {
+    /// Sign kernel, rootfs, and optional snapshot assets with an Ed25519 golden image manifest.
+    Sign {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        arch: String,
+        #[arg(long)]
+        kernel: String,
+        #[arg(long)]
+        rootfs: String,
+        #[arg(long)]
+        snapshot: Option<String>,
+        #[arg(long)]
+        seed_file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify an Ed25519 golden guest image directory.
+    Verify {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        pubkey: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum McpSubcommand {
+    /// Serve the native zero-secret MCP JSON-RPC 2.0 stdio bridge.
+    Serve {
+        #[arg(long, default_value = DEFAULT_PIPE_NAME)]
+        pipe: String,
+        #[arg(long)]
+        cert: Option<PathBuf>,
+        #[arg(long)]
+        holder_key: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        learn: bool,
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        #[arg(long)]
+        learn_out: Option<PathBuf>,
+    },
+    /// Wrap a third-party stdio MCP server inside Wardline policy and sandbox gating.
+    Wrap {
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "schemas/wardline.v1.toml")]
+        policy: PathBuf,
+        #[arg(long, value_enum, default_value_t = CliIsolation::L1)]
+        isolation: CliIsolation,
+        #[arg(long, default_value = ".")]
+        working_dir: String,
+        #[arg(long)]
+        allow_tool: Vec<String>,
+        #[arg(long, default_value_t = false)]
+        allow_unisolated_fallback: bool,
+        #[arg(long, default_value_t = false)]
+        learn: bool,
+        #[arg(long)]
+        learn_out: Option<PathBuf>,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Invoke a single MCP JSON-RPC 2.0 tools/call against a running Guard daemon.
+    Call {
+        #[arg(long, default_value = DEFAULT_PIPE_NAME)]
+        pipe: String,
+        #[arg(long)]
+        cert: Option<PathBuf>,
+        #[arg(long)]
+        holder_key: Option<PathBuf>,
+        tool: String,
+        #[arg(long = "args", alias = "args-json", default_value = "{}")]
+        args_json: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage the approved MCP server registry.
+    Servers {
+        #[command(subcommand)]
+        action: McpServersAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum McpServersAction {
+    Register {
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "wardline-mcp-servers.json")]
+        registry: PathBuf,
+        #[arg(long)]
+        policy: Option<String>,
+        #[arg(long, value_enum, default_value_t = CliIsolation::L1)]
+        isolation: CliIsolation,
+        #[arg(long)]
+        allow_tool: Vec<String>,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    List {
+        #[arg(long, default_value = "wardline-mcp-servers.json")]
+        registry: PathBuf,
+    },
+    Check {
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value = "wardline-mcp-servers.json")]
+        registry: PathBuf,
+        #[arg(long)]
+        policy: Option<PathBuf>,
+    },
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn flush_stdio() {
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+}
+
+fn load_cert_chain_file(path: &Path) -> Result<WardCertChain> {
+    let raw = std::fs::read(path)
+        .with_context(|| format!("reading WardCert chain '{}'", path.display()))?;
+    if let Ok(chain) = serde_json::from_slice::<WardCertChain>(&raw) {
+        return Ok(chain);
+    }
+    let mut slice = raw.as_slice();
+    let chain: WardCertChain = ciborium::from_reader(&mut slice).with_context(|| {
+        format!(
+            "parsing WardCert chain '{}' as JSON or CBOR",
+            path.display()
+        )
+    })?;
+    if !slice.is_empty() {
+        bail!(
+            "trailing {} bytes after CBOR WardCert chain in '{}'",
+            slice.len(),
+            path.display()
+        );
+    }
+    Ok(chain)
+}
+
+fn load_cert_optional(path: Option<&Path>) -> Result<Option<WardCertChain>> {
+    match path {
+        Some(p) => Ok(Some(load_cert_chain_file(p)?)),
+        None => Ok(None),
+    }
+}
+
+fn load_operator_cert_and_seed(
+    cert_path: Option<&Path>,
+    holder_key_path: Option<&Path>,
+) -> Result<(Option<WardCertChain>, Option<[u8; 32]>)> {
+    if holder_key_path.is_some() && cert_path.is_none() {
+        bail!("--holder-key requires --cert");
+    }
+    let operator_cert = load_cert_optional(cert_path)?;
+    let holder_seed = holder_key_path.map(read_seed_bytes).transpose()?;
+    if let (Some(ref chain), Some(seed)) = (&operator_cert, holder_seed) {
+        let expected_pk = CertAuthority::from_seed(seed).public_key_bytes();
+        let leaf_pk = chain
+            .nodes
+            .last()
+            .map(|n| n.claim.holder_pubkey)
+            .ok_or_else(|| anyhow::anyhow!("operator WardCert chain is empty"))?;
+        if expected_pk != leaf_pk {
+            bail!("--holder-key public key does not match leaf WardCert holder_pubkey");
+        }
+    }
+    Ok((operator_cert, holder_seed))
+}
+
+fn maybe_wrap_authenticated_request(
+    req: GuardRequest,
+    cert_chain: Option<&WardCertChain>,
+    holder_key_path: Option<&Path>,
+) -> Result<GuardRequest> {
+    let Some(hk_path) = holder_key_path else {
+        return Ok(req);
+    };
+    let chain = cert_chain.ok_or_else(|| anyhow::anyhow!("--holder-key requires --cert"))?;
+    let leaf = chain
+        .nodes
+        .last()
+        .ok_or_else(|| anyhow::anyhow!("certificate chain is empty"))?;
+    let holder_auth = read_seed_authority(hk_path)?;
+    let digest = compute_request_pop_digest(&req).map_err(|e| anyhow::anyhow!(e))?;
+    let proof = holder_auth.sign_request_proof(leaf.claim.cert_id, &digest, unix_now_secs());
+    Ok(GuardRequest::Authenticated {
+        request: Box::new(req),
+        cert_proof: proof,
+    })
+}
+
+fn write_secret_file_owner_only(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            bail!("secret file '{}' must not be a symlink", path.display());
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT_U32: u32 = 0x0400;
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT_U32) != 0 {
+                bail!(
+                    "secret file '{}' must not be a reparse point",
+                    path.display()
+                );
+            }
+        }
+        if meta.is_dir() {
+            bail!("secret file target '{}' is a directory", path.display());
+        }
+    }
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("secret");
+    let parent_dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tmp_path = parent_dir.join(format!(".{file_name}.tmp.{}", Uuid::new_v4()));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let mut file = opts
+        .open(&tmp_path)
+        .with_context(|| format!("creating temporary secret file '{}'", tmp_path.display()))?;
+    let write_res = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
+
+    if let Err(e) = wardline_vault::protect_path_owner_only(&tmp_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
+
+    let rename_res = match std::fs::rename(&tmp_path, path) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            #[cfg(windows)]
+            {
+                if let Ok(meta) = std::fs::symlink_metadata(path) {
+                    use std::os::windows::fs::MetadataExt;
+                    const FILE_ATTRIBUTE_REPARSE_POINT_U32: u32 = 0x0400;
+                    if !meta.file_type().is_symlink()
+                        && !meta.is_dir()
+                        && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT_U32) == 0
+                    {
+                        let _ = std::fs::remove_file(path);
+                        std::fs::rename(&tmp_path, path)
+                    } else {
+                        Err(first_err)
+                    }
+                } else {
+                    Err(first_err)
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                Err(first_err)
+            }
+        }
+    };
+
+    if let Err(e) = rename_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
+
+    wardline_vault::protect_path_owner_only(path)?;
+    Ok(())
+}
+
+fn parse_net_method_token(raw: &str) -> Result<NetMethod> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "GET" => Ok(NetMethod::Get),
+        "HEAD" => Ok(NetMethod::Head),
+        "POST" => Ok(NetMethod::Post),
+        "PUT" => Ok(NetMethod::Put),
+        "PATCH" => Ok(NetMethod::Patch),
+        "DELETE" => Ok(NetMethod::Delete),
+        other => bail!(
+            "unsupported HTTP method '{other}'; expected GET, HEAD, POST, PUT, PATCH, or DELETE"
+        ),
+    }
+}
+
+fn parse_net_methods_slice(raw_items: &[String]) -> Result<Vec<NetMethod>> {
+    let mut out = Vec::new();
+    for item in raw_items {
+        for part in item.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let m = parse_net_method_token(trimmed)?;
+            if !out.contains(&m) {
+                out.push(m);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn parse_net_url_scope(url_spec: &str) -> Result<(String, String)> {
+    let lc = url_spec.to_ascii_lowercase();
+    let rest = if lc.starts_with("https://") {
+        &url_spec[8..]
+    } else if lc.starts_with("http://") {
+        &url_spec[7..]
+    } else {
+        bail!("expected http:// or https:// URL in net scope '{url_spec}'");
+    };
+    let (authority, raw_path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        bail!("invalid host authority in net scope '{url_spec}'");
+    }
+    let host_only = if let Some(v6) = authority.strip_prefix('[') {
+        let Some((addr, _)) = v6.split_once(']') else {
+            bail!("malformed IPv6 host in net scope '{url_spec}'");
+        };
+        addr
+    } else if let Some((h, port_str)) = authority.rsplit_once(':') {
+        if port_str.parse::<u16>().is_err() {
+            bail!("invalid port in net scope '{url_spec}'");
+        }
+        h
+    } else {
+        authority
+    };
+    let host_pattern = host_only.trim().to_ascii_lowercase();
+    if host_pattern.is_empty() {
+        bail!("empty host in net scope '{url_spec}'");
+    }
+    let path_no_q = raw_path.split(['?', '#']).next().unwrap_or("/");
+    let trimmed = path_no_q
+        .strip_suffix("/**")
+        .or_else(|| path_no_q.strip_suffix("/*"))
+        .unwrap_or(path_no_q);
+    let path_prefix = if trimmed.is_empty() || trimmed == "/" {
+        "/".to_string()
+    } else {
+        let t = trimmed.trim_end_matches('/');
+        if t.is_empty() {
+            "/".to_string()
+        } else {
+            t.to_string()
+        }
+    };
+    Ok((host_pattern, path_prefix))
+}
+
+fn parse_scope_spec(spec: &str) -> Result<CapabilityScope> {
+    parse_scope_spec_with_methods(spec, &[])
+}
+
+fn parse_scope_spec_with_methods(
+    spec: &str,
+    default_methods: &[NetMethod],
+) -> Result<CapabilityScope> {
+    if let Some(root) = spec.strip_prefix("fs-read:") {
+        return Ok(CapabilityScope::FsRead {
+            root: root.to_string(),
+        });
+    }
+    if let Some(root) = spec.strip_prefix("fs-write:") {
+        return Ok(CapabilityScope::FsWrite {
+            root: root.to_string(),
+        });
+    }
+    if let Some(root) = spec.strip_prefix("fs-delete:") {
+        return Ok(CapabilityScope::FsDelete {
+            root: root.to_string(),
+        });
+    }
+    if let Some(binary) = spec.strip_prefix("exec:") {
+        return Ok(CapabilityScope::Exec {
+            binary: binary.to_string(),
+        });
+    }
+    if let Some(rest) = spec.strip_prefix("net:") {
+        let rest_lc = rest.to_ascii_lowercase();
+        if rest_lc.starts_with("https://") || rest_lc.starts_with("http://") {
+            let (host_pattern, path_prefix) = parse_net_url_scope(rest)?;
+            return Ok(CapabilityScope::Net {
+                host_pattern,
+                path_prefix,
+                methods: default_methods.to_vec(),
+            });
+        }
+        if let Some((first, after)) = rest.split_once(':') {
+            let after_lc = after.to_ascii_lowercase();
+            if after_lc.starts_with("https://") || after_lc.starts_with("http://") {
+                let inline_methods = parse_net_methods_slice(&[first.to_string()])?;
+                if inline_methods.is_empty() {
+                    bail!("empty method list in net scope '{spec}'");
+                }
+                let (host_pattern, path_prefix) = parse_net_url_scope(after)?;
+                return Ok(CapabilityScope::Net {
+                    host_pattern,
+                    path_prefix,
+                    methods: inline_methods,
+                });
+            }
+            if !first.contains('.')
+                && !after.starts_with('/')
+                && first
+                    .split(',')
+                    .all(|p| !p.trim().is_empty() && parse_net_method_token(p).is_ok())
+            {
+                let inline_methods = parse_net_methods_slice(&[first.to_string()])?;
+                let (host_pattern, path_prefix) = match after.split_once(':') {
+                    Some((h, p)) => (h.to_string(), p.to_string()),
+                    None => (after.to_string(), "/".to_string()),
+                };
+                return Ok(CapabilityScope::Net {
+                    host_pattern,
+                    path_prefix,
+                    methods: inline_methods,
+                });
+            }
+            return Ok(CapabilityScope::Net {
+                host_pattern: first.to_string(),
+                path_prefix: after.to_string(),
+                methods: default_methods.to_vec(),
+            });
+        }
+        return Ok(CapabilityScope::Net {
+            host_pattern: rest.to_string(),
+            path_prefix: "/".to_string(),
+            methods: default_methods.to_vec(),
+        });
+    }
+    if let Some(grant_id) = spec.strip_prefix("vault:") {
+        return Ok(CapabilityScope::VaultGrant {
+            grant_id: grant_id.to_string(),
+        });
+    }
+    bail!(
+        "invalid scope '{spec}'; expected fs-read:..., fs-write:..., fs-delete:..., exec:..., net:[METHODS:]host[:/path]|url, or vault:id"
+    )
+}
+
+fn parse_headers(raw: &[String]) -> Result<Vec<(String, String)>> {
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        let (k, v) = item
+            .split_once(':')
+            .ok_or_else(|| anyhow::anyhow!("header '{item}' must be formatted as Key:Value"))?;
+        out.push((k.trim().to_string(), v.trim().to_string()));
+    }
+    Ok(out)
+}
+
+fn read_seed_bytes(path: &Path) -> Result<[u8; 32]> {
+    let txt = std::fs::read_to_string(path)
+        .with_context(|| format!("reading seed '{}'", path.display()))?;
+    decode_hex_32(&txt, "seed")
+}
+
+fn read_seed_authority(path: &Path) -> Result<CertAuthority> {
+    let seed = read_seed_bytes(path)?;
+    Ok(CertAuthority::from_seed(seed))
+}
+
+fn handle_doctor(json_out: bool) -> Result<()> {
+    let (arch, abi) = wardline_sandbox::engine_identity();
+    let caps = wardline_sandbox::probe_capabilities()
+        .map_err(|code| anyhow::anyhow!("probe failed with status {code}"))?;
+    let profile = detect_host_platform_profile(caps.page_size, caps.is_wow64_emulated != 0);
+    let kvm_available = (caps.feature_flags & FEAT_KVM) != 0
+        || (cfg!(target_os = "linux") && Path::new("/dev/kvm").exists());
+    let runsc_path = find_runsc_binary().map(|p| p.to_string_lossy().into_owned());
+    let runsc_version = probe_runsc_version();
+    let firecracker_path = find_firecracker_binary().map(|p| p.to_string_lossy().into_owned());
+    let firecracker_version = probe_firecracker_version();
+    let l2_available = caps.supports_tier(IsolationLevel::L2);
+    let seccomp_bpf = (caps.feature_flags & FEAT_SECCOMP_BPF) != 0;
+    let userns_pidns = (caps.feature_flags & FEAT_USERNS) != 0;
+    let landlock_abi = caps.landlock_abi;
+    let cgroup_v2 = caps.cgroup_v2_available != 0 || (caps.feature_flags & FEAT_CGROUP_V2) != 0;
+    let hcs_available = (caps.feature_flags & FEAT_WIN_HCS) != 0
+        || (cfg!(windows) && caps.hyperv_hcs_available != 0);
+    let macos_vz = (caps.feature_flags & FEAT_MACOS_VZ) != 0;
+    let freebsd_bhyve = (caps.feature_flags & FEAT_FREEBSD_BHYVE) != 0;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "distro": arch.distro_tag(),
+                "os": profile.os,
+                "arch": profile.arch,
+                "abi": abi,
+                "device_class": profile.device_class,
+                "silicon_family": profile.silicon_family,
+                "logical_cpus": profile.logical_cpus,
+                "page_size": caps.page_size,
+                "emulation_layer": profile.emulation_layer,
+                "arm64_features": {
+                    "pac": caps.has_pac(),
+                    "bti": caps.has_bti(),
+                    "mte": caps.has_mte(),
+                    "sve": caps.has_sve(),
+                    "sve2": caps.has_sve2(),
+                    "large_pages": caps.has_large_pages(),
+                },
+                "l0_supported": true,
+                "l1_mechanism": profile.l1_mechanism,
+                "l1_supported": caps.appcontainer_supported != 0,
+                "l2_hypervisor": profile.l2_hypervisor,
+                "l2_available": l2_available,
+                "kvm_available": kvm_available,
+                "runsc_path": runsc_path,
+                "runsc_version": runsc_version,
+                "firecracker_path": firecracker_path,
+                "firecracker_version": firecracker_version,
+                "seccomp_bpf": seccomp_bpf,
+                "userns_pidns": userns_pidns,
+                "landlock_abi": landlock_abi,
+                "cgroup_v2": cgroup_v2,
+                "hcs_available": hcs_available,
+                "macos_vz": macos_vz,
+                "freebsd_bhyve": freebsd_bhyve,
+                "recommended_usecases": profile.recommended_usecases,
+                "capabilities": caps,
+            }))?
+        );
+    } else {
+        println!(
+            "wardline distro={} abi={} device={:?} silicon={:?} cpus={} page={} l1='{}' l1_ok={} l2='{}' l2_ok={} pac={} bti={} mte={} sve={} cet={} wow64={}",
+            arch.distro_tag(),
+            abi,
+            profile.device_class,
+            profile.silicon_family,
+            profile.logical_cpus,
+            caps.page_size,
+            profile.l1_mechanism,
+            caps.appcontainer_supported,
+            profile.l2_hypervisor,
+            l2_available,
+            caps.has_pac(),
+            caps.has_bti(),
+            caps.has_mte(),
+            caps.has_sve(),
+            caps.cet_shadow_stack_supported,
+            caps.is_wow64_emulated
+        );
+        println!(
+            "sandbox_probes kvm={} runsc={} runsc_version={} firecracker={} firecracker_version={} seccomp_bpf={} userns_pidns={} landlock_abi={} cgroup_v2={} hcs={} macos_vz={} freebsd_bhyve={}",
+            kvm_available,
+            runsc_path.as_deref().unwrap_or("none"),
+            runsc_version.as_deref().unwrap_or("none"),
+            firecracker_path.as_deref().unwrap_or("none"),
+            firecracker_version.as_deref().unwrap_or("none"),
+            seccomp_bpf,
+            userns_pidns,
+            landlock_abi,
+            cgroup_v2,
+            hcs_available,
+            macos_vz,
+            freebsd_bhyve
+        );
+    }
+    Ok(())
+}
+
+fn clean_canonical_cli(p: &Path) -> PathBuf {
+    let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    #[cfg(windows)]
+    {
+        let s = canon.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            if !rest.starts_with("UNC\\") {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    canon
+}
+
+fn resolve_control_file_path(path: &Path) -> Result<String> {
+    let abs = if path.exists() || path.symlink_metadata().is_ok() {
+        clean_canonical_cli(path)
+    } else {
+        let joined = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            clean_canonical_cli(&std::env::current_dir()?).join(path)
+        };
+        if let (Some(parent), Some(name)) = (joined.parent(), joined.file_name()) {
+            if parent.exists() || parent.symlink_metadata().is_ok() {
+                clean_canonical_cli(parent).join(name)
+            } else {
+                joined
+            }
+        } else {
+            joined
+        }
+    };
+    normalize_host_lexical_path(&abs.to_string_lossy()).map_err(|e| anyhow::anyhow!(e))
+}
+
+fn anchor_write_root(root: &str, base: &Path) -> Result<String> {
+    let norm = normalize_host_lexical_path(root).map_err(|e| anyhow::anyhow!(e))?;
+    let p = Path::new(&norm);
+    let candidate = if p.is_absolute() {
+        p.to_path_buf()
+    } else if norm == "." {
+        base.to_path_buf()
+    } else {
+        base.join(p)
+    };
+    let resolved = if candidate.exists() || candidate.symlink_metadata().is_ok() {
+        clean_canonical_cli(&candidate)
+    } else {
+        candidate
+    };
+    normalize_host_lexical_path(&resolved.to_string_lossy()).map_err(|e| anyhow::anyhow!(e))
+}
+
+fn reject_control_file_in_workspace(
+    label: &str,
+    file_path: &Path,
+    base_dir: Option<&Path>,
+    compiled: &CompiledPolicy,
+) -> Result<()> {
+    if compiled.write_roots.is_empty() {
+        return Ok(());
+    }
+    let base = match base_dir {
+        Some(b) => clean_canonical_cli(b),
+        None => clean_canonical_cli(&std::env::current_dir()?),
+    };
+    let file_norm = resolve_control_file_path(file_path)?;
+    for root in &compiled.write_roots {
+        let root_norm = anchor_write_root(root, &base)?;
+        if is_host_prefix_match(&file_norm, &root_norm) {
+            bail!(
+                "refusing to load {label} '{file_norm}' located inside writable workspace root '{root_norm}'; move {label} outside workspace_write or pass --allow-workspace-control-files"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn reject_control_files_in_workspace(
+    policy_path: &Path,
+    base_dir: Option<&Path>,
+    compiled: &CompiledPolicy,
+) -> Result<()> {
+    reject_control_file_in_workspace("policy", policy_path, base_dir, compiled)
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Howard Hinnant's civil-from-days inverse: converts (Y, M, D) to signed days since 1970-01-01.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+fn parse_rfc3339_ms(s: &str) -> Result<u64> {
+    if !s.is_ascii() || s.len() < 20 {
+        bail!("invalid RFC3339 timestamp '{s}'");
+    }
+    let b = s.as_bytes();
+    if b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't' | b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        bail!("invalid RFC3339 timestamp '{s}'");
+    }
+    let year: i64 = s[0..4]
+        .parse()
+        .with_context(|| format!("invalid year in '{s}'"))?;
+    let month: u32 = s[5..7]
+        .parse()
+        .with_context(|| format!("invalid month in '{s}'"))?;
+    let day: u32 = s[8..10]
+        .parse()
+        .with_context(|| format!("invalid day in '{s}'"))?;
+    let hour: u32 = s[11..13]
+        .parse()
+        .with_context(|| format!("invalid hour in '{s}'"))?;
+    let minute: u32 = s[14..16]
+        .parse()
+        .with_context(|| format!("invalid minute in '{s}'"))?;
+    let second: u32 = s[17..19]
+        .parse()
+        .with_context(|| format!("invalid second in '{s}'"))?;
+
+    if !(1..=12).contains(&month) {
+        bail!("month out of range in '{s}'");
+    }
+    let max_day = days_in_month(year, month);
+    if day == 0 || day > max_day {
+        bail!("day out of range in '{s}'");
+    }
+    if hour > 23 || minute > 59 || second > 59 {
+        bail!("time component out of range in '{s}'");
+    }
+
+    let mut idx = 19usize;
+    let mut millis = 0u64;
+    if b.get(idx) == Some(&b'.') {
+        idx += 1;
+        let frac_start = idx;
+        while idx < b.len() && b[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        if idx == frac_start {
+            bail!("empty fractional seconds in '{s}'");
+        }
+        let frac = &s[frac_start..idx];
+        let mut scale = 100u64;
+        for ch in frac.bytes().take(3) {
+            millis += u64::from(ch - b'0') * scale;
+            scale /= 10;
+        }
+    }
+
+    let tz = &s[idx..];
+    let offset_secs: i64 = if tz.eq_ignore_ascii_case("Z") {
+        0
+    } else if tz.len() == 6
+        && (tz.starts_with('+') || tz.starts_with('-'))
+        && tz.as_bytes()[3] == b':'
+    {
+        let sign: i64 = if tz.starts_with('+') { 1 } else { -1 };
+        let oh: u32 = tz[1..3]
+            .parse()
+            .with_context(|| format!("invalid timezone hour in '{s}'"))?;
+        let om: u32 = tz[4..6]
+            .parse()
+            .with_context(|| format!("invalid timezone minute in '{s}'"))?;
+        if oh > 23 || om > 59 {
+            bail!("timezone offset out of range in '{s}'");
+        }
+        sign * (i64::from(oh) * 3600 + i64::from(om) * 60)
+    } else {
+        bail!("invalid RFC3339 timezone suffix '{tz}' in '{s}'");
+    };
+
+    let days = days_from_civil(year, month, day);
+    let local_secs = days
+        .checked_mul(86_400)
+        .and_then(|v| {
+            v.checked_add(i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second))
+        })
+        .ok_or_else(|| anyhow::anyhow!("timestamp overflow in '{s}'"))?;
+    let utc_secs = local_secs
+        .checked_sub(offset_secs)
+        .ok_or_else(|| anyhow::anyhow!("timestamp underflow in '{s}'"))?;
+    if utc_secs < 0 {
+        bail!("timestamp '{s}' precedes Unix epoch");
+    }
+    (utc_secs as u64)
+        .checked_mul(1_000)
+        .and_then(|v| v.checked_add(millis))
+        .ok_or_else(|| anyhow::anyhow!("timestamp millisecond overflow in '{s}'"))
+}
+
+fn parse_time_spec_ms(raw: &str, now_ms: u64) -> Result<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        bail!("empty time specification");
+    }
+    if s.bytes().all(|b| b.is_ascii_digit()) {
+        return s
+            .parse::<u64>()
+            .with_context(|| format!("invalid epoch milliseconds '{s}'"));
+    }
+    if s.len() >= 2 && s.is_char_boundary(s.len() - 1) {
+        let (num_str, unit) = s.split_at(s.len() - 1);
+        if num_str.bytes().all(|b| b.is_ascii_digit()) {
+            let mult_ms = match unit.to_ascii_lowercase().as_str() {
+                "s" => Some(1_000u64),
+                "m" => Some(60 * 1_000u64),
+                "h" => Some(3_600 * 1_000u64),
+                "d" => Some(86_400 * 1_000u64),
+                _ => None,
+            };
+            if let Some(m) = mult_ms {
+                let n: u64 = num_str
+                    .parse()
+                    .with_context(|| format!("invalid relative duration '{s}'"))?;
+                return Ok(now_ms.saturating_sub(n.saturating_mul(m)));
+            }
+        }
+    }
+    parse_rfc3339_ms(s).with_context(|| {
+        format!("unsupported time spec '{s}'; expected epoch ms, relative duration (e.g. 5m, 24h, 7d), or RFC3339 timestamp")
+    })
+}
+
+fn resolve_exec_for_eval(raw: &str) -> PathBuf {
+    let p = Path::new(raw);
+    if p.is_absolute() || raw.contains(['\\', '/']) {
+        return p.to_path_buf();
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let direct = dir.join(raw);
+            if direct.is_file() {
+                return direct;
+            }
+            #[cfg(windows)]
+            if p.extension().is_none() {
+                let with_exe = dir.join(format!("{raw}.exe"));
+                if with_exe.is_file() {
+                    return with_exe;
+                }
+            }
+        }
+    }
+    p.to_path_buf()
+}
+
+fn handle_policy(cmd: PolicyCmd) -> Result<()> {
+    match cmd {
+        PolicyCmd::Show { policy, json } => {
+            let raw = std::fs::read_to_string(&policy)?;
+            let compiled = CompiledPolicy::from_toml_str(&raw)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&compiled.manifest)?);
+            } else {
+                print!("{}", render_policy_summary(&compiled));
+            }
+        }
+        PolicyCmd::Validate { path, json } => {
+            let raw = std::fs::read_to_string(&path)?;
+            let compiled = CompiledPolicy::from_toml_str(&raw)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "valid": true,
+                        "name": compiled.manifest.name,
+                        "version": compiled.manifest.version,
+                        "isolation": compiled.manifest.execution.isolation,
+                        "arch_mode": compiled.manifest.architecture.mode,
+                        "read_roots": compiled.read_roots,
+                        "write_roots": compiled.write_roots,
+                        "allowed_destinations": compiled.manifest.network.allowed_destinations,
+                    }))?
+                );
+            } else {
+                println!(
+                    "policy '{}' v{} valid (isolation={:?}, arch_mode={:?}, read_roots={}, write_roots={}, net_rules={})",
+                    compiled.manifest.name,
+                    compiled.manifest.version,
+                    compiled.manifest.execution.isolation,
+                    compiled.manifest.architecture.mode,
+                    compiled.read_roots.len(),
+                    compiled.write_roots.len(),
+                    compiled.destination_rules.len(),
+                );
+            }
+        }
+        PolicyCmd::EvalFs {
+            policy,
+            base_dir,
+            write,
+            path,
+        } => {
+            let mut compiled = CompiledPolicy::from_toml_str(&std::fs::read_to_string(policy)?)?;
+            let base = match base_dir {
+                Some(b) => clean_canonical_cli(&b),
+                None => clean_canonical_cli(&std::env::current_dir()?),
+            };
+            let anchor_norm = |raw: &str| -> Result<String> {
+                let norm = normalize_host_lexical_path(raw)?;
+                if Path::new(&norm).is_absolute() {
+                    Ok(norm)
+                } else if norm == "." {
+                    Ok(normalize_host_lexical_path(&base.to_string_lossy())?)
+                } else {
+                    Ok(normalize_host_lexical_path(
+                        &base.join(&norm).to_string_lossy(),
+                    )?)
+                }
+            };
+            for r in &mut compiled.read_roots {
+                if let Ok(a) = anchor_norm(r) {
+                    *r = a;
+                }
+            }
+            for r in &mut compiled.write_roots {
+                if let Ok(a) = anchor_norm(r) {
+                    *r = a;
+                }
+            }
+            let eval_path = if validate_safe_host_path(&path).is_ok() {
+                if let Ok(norm) = normalize_host_lexical_path(&path) {
+                    if !Path::new(&norm).is_absolute() {
+                        anchor_norm(&norm).unwrap_or(norm)
+                    } else {
+                        norm
+                    }
+                } else {
+                    path
+                }
+            } else {
+                path
+            };
+            let action = if write {
+                ActionRequest::FsWrite { path: eval_path }
+            } else {
+                ActionRequest::FsRead { path: eval_path }
+            };
+            let decision = evaluate_action(&compiled, &action, None);
+            println!("{}", serde_json::to_string_pretty(&decision)?);
+        }
+        PolicyCmd::EvalExec { policy, executable } => {
+            let compiled = CompiledPolicy::from_toml_str(&std::fs::read_to_string(policy)?)?;
+            let resolved = resolve_exec_for_eval(&executable);
+            let binary_info = inspect_binary_file(&resolved).ok();
+            let pe_class = binary_info
+                .as_ref()
+                .map(|b| b.to_pe_class())
+                .unwrap_or(PeClass::NotPe);
+            let action = ActionRequest::ProcessExec {
+                executable: resolved.to_string_lossy().into_owned(),
+                args: Vec::new(),
+            };
+            let _ = BinaryFormat::Unknown;
+            let decision = evaluate_action(
+                &compiled,
+                &action,
+                Some(ExecContext {
+                    host_os: TargetOs::host(),
+                    host_arch: TargetArch::host(),
+                    pe_class,
+                    binary_info,
+                }),
+            );
+            println!("{}", serde_json::to_string_pretty(&decision)?);
+        }
+        PolicyCmd::EvalNet {
+            policy,
+            method,
+            grant,
+            url,
+        } => {
+            let compiled = CompiledPolicy::from_toml_str(&std::fs::read_to_string(policy)?)?;
+            let action = ActionRequest::NetworkRequest {
+                method: method.into(),
+                url,
+                grant_id: grant,
+            };
+            let decision = evaluate_action(&compiled, &action, None);
+            println!("{}", serde_json::to_string_pretty(&decision)?);
+        }
+        PolicyCmd::Schema { action } => match action {
+            None | Some(PolicySchemaCmd::Generate) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&generate_policy_schema_json())?
+                );
+            }
+            Some(PolicySchemaCmd::Check { path, json }) => {
+                let raw = std::fs::read_to_string(&path)?;
+                match validate_toml_against_schema(&raw) {
+                    Ok(compiled) => {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "valid": true,
+                                    "name": compiled.manifest.name,
+                                    "version": compiled.manifest.version,
+                                }))?
+                            );
+                        } else {
+                            println!(
+                                "schema check OK: policy '{}' v{}",
+                                compiled.manifest.name, compiled.manifest.version
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "valid": false,
+                                    "error": err.to_string(),
+                                }))?
+                            );
+                        } else {
+                            eprintln!("schema check FAILED: {err}");
+                        }
+                        flush_stdio();
+                        std::process::exit(EXIT_RUNTIME_ERROR);
+                    }
+                }
+            }
+        },
+        PolicyCmd::Generate { profile, out } => {
+            let rendered = generate_starter_policy(&profile)?;
+            if let Some(p) = out {
+                if let Some(parent) = p.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
+                std::fs::write(&p, &rendered)?;
+                println!(
+                    "wrote starter policy (profile={profile}) -> {}",
+                    p.display()
+                );
+            } else {
+                print!("{rendered}");
+            }
+        }
+        PolicyCmd::Diff { old, new, json } => {
+            let old_p = CompiledPolicy::from_toml_str(&std::fs::read_to_string(&old)?)?;
+            let new_p = CompiledPolicy::from_toml_str(&std::fs::read_to_string(&new)?)?;
+            let diff = diff_policies(&old_p, &new_p);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&diff)?);
+            } else {
+                print!("{}", diff.render_text());
+            }
+            if !diff.is_monotonic_safe() {
+                flush_stdio();
+                std::process::exit(EXIT_DENIED);
+            }
+        }
+        PolicyCmd::Reload {
+            pipe,
+            cert,
+            holder_key,
+            json,
+        } => {
+            let cert_chain = load_cert_optional(cert.as_deref())?;
+            let base_req = GuardRequest::PolicyReload {
+                cert_chain: cert_chain.clone(),
+            };
+            let req = maybe_wrap_authenticated_request(
+                base_req,
+                cert_chain.as_ref(),
+                holder_key.as_deref(),
+            )?;
+            let resp = send_pipe_request(&pipe, &req)?;
+            print_guard_response(resp, json)?;
+        }
+    }
+    Ok(())
+}
+
+fn handle_cert(cmd: CertCmd) -> Result<()> {
+    match cmd {
+        CertCmd::Inspect { cert, json } => {
+            let chain: WardCertChain = serde_json::from_str(&std::fs::read_to_string(&cert)?)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&chain)?);
+            } else {
+                println!("WardCert chain nodes={}", chain.nodes.len());
+                for (idx, n) in chain.nodes.iter().enumerate() {
+                    let c = &n.claim;
+                    println!(
+                        "  [{idx}] cert_id={} subject='{}' isolation={:?} expires={} depth_remaining={} budget={:?} lineage={:?} scopes={}",
+                        c.cert_id,
+                        c.subject,
+                        c.min_isolation,
+                        c.expires_at_unix,
+                        c.delegation_depth_remaining,
+                        c.budget_bytes,
+                        c.lineage,
+                        c.scopes.len()
+                    );
+                }
+            }
+        }
+        CertCmd::List {
+            state_dir,
+            crl_db,
+            revocation_file,
+            json,
+        } => {
+            let crl_path = crl_db.unwrap_or_else(|| state_dir.join("crl.redb"));
+            let (entries, prefix_entries) = if crl_path.exists() {
+                let crl = CrlStore::open(&crl_path)?;
+                (crl.list_revoked()?, crl.list_revoked_prefixes()?)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let rev_list = revocation_file
+                .as_deref()
+                .map(RevocationList::from_json_file)
+                .transpose()?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "crl_db_path": crl_path,
+                        "crl_db_exists": crl_path.exists(),
+                        "revoked_entries": entries,
+                        "revoked_prefixes": prefix_entries,
+                        "revocation_list": rev_list,
+                    }))?
+                );
+            } else {
+                println!(
+                    "CRL DB: {} (exists={}, revoked={}, revoked_prefixes={})",
+                    crl_path.display(),
+                    crl_path.exists(),
+                    entries.len(),
+                    prefix_entries.len()
+                );
+                for entry in &entries {
+                    println!(
+                        "  cert_id={} revoked_at_unix={} reason={}",
+                        entry.cert_id, entry.revoked_at_unix, entry.reason
+                    );
+                }
+                for entry in &prefix_entries {
+                    println!(
+                        "  prefix={} revoked_at_unix={} reason={}",
+                        entry.prefix, entry.revoked_at_unix, entry.reason
+                    );
+                }
+                if let Some(rl) = rev_list {
+                    let v = serde_json::to_value(&rl)?;
+                    println!("JSON revocation list: {v}");
+                }
+            }
+        }
+        CertCmd::Keygen { out_seed, json } => {
+            use rand::RngCore;
+            let mut seed = [0u8; 32];
+            rand::rngs::OsRng.fill_bytes(&mut seed);
+            let auth = CertAuthority::from_seed(seed);
+            let seed_hex = hex::encode(seed);
+            let pub_hex = hex::encode(auth.public_key_bytes());
+            if let Some(path) = out_seed {
+                write_secret_file_owner_only(&path, format!("{seed_hex}\n").as_bytes())?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "public_key_hex": pub_hex,
+                            "seed_path": path,
+                        }))?
+                    );
+                } else {
+                    println!("public_key_hex={pub_hex} seed_saved={}", path.display());
+                }
+            } else if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "public_key_hex": pub_hex,
+                        "seed_hex": seed_hex,
+                    }))?
+                );
+            } else {
+                println!("public_key_hex={pub_hex}\nseed_hex={seed_hex}");
+            }
+        }
+        CertCmd::Issue {
+            seed_file,
+            holder_pubkey,
+            subject,
+            ttl_secs,
+            isolation,
+            arch,
+            depth,
+            budget,
+            methods,
+            scopes,
+            out,
+        } => {
+            let auth = read_seed_authority(&seed_file)?;
+            let holder = decode_hex_32(&holder_pubkey, "holder-pubkey")?;
+            let default_methods = parse_net_methods_slice(&methods)?;
+            let parsed_scopes = scopes
+                .iter()
+                .map(|s| {
+                    if default_methods.is_empty() {
+                        parse_scope_spec(s)
+                    } else {
+                        parse_scope_spec_with_methods(s, &default_methods)
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let now = unix_now_secs();
+            let arch_c = match arch {
+                CliArchConstraint::Any => None,
+                CliArchConstraint::X64 => Some(TargetArch::X64),
+                CliArchConstraint::Arm64 => Some(TargetArch::Arm64),
+            };
+            let chain = auth.issue_root_with_budget(
+                subject,
+                holder,
+                now,
+                now + ttl_secs.max(1),
+                isolation.into(),
+                arch_c,
+                depth,
+                budget,
+                parsed_scopes,
+            )?;
+            let cert_json = serde_json::to_string_pretty(&chain)?;
+            write_secret_file_owner_only(&out, cert_json.as_bytes())?;
+            println!("issued WardCert chain -> {}", out.display());
+        }
+        CertCmd::Delegate {
+            seed_file,
+            parent,
+            holder_pubkey,
+            subject,
+            ttl_secs,
+            isolation,
+            arch,
+            budget,
+            methods,
+            scopes,
+            out,
+        } => {
+            let auth = read_seed_authority(&seed_file)?;
+            let parent_chain: WardCertChain =
+                serde_json::from_str(&std::fs::read_to_string(parent)?)?;
+            let holder = decode_hex_32(&holder_pubkey, "holder-pubkey")?;
+            let default_methods = parse_net_methods_slice(&methods)?;
+            let parsed_scopes = scopes
+                .iter()
+                .map(|s| {
+                    if default_methods.is_empty() {
+                        parse_scope_spec(s)
+                    } else {
+                        parse_scope_spec_with_methods(s, &default_methods)
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let now = unix_now_secs();
+            let arch_c = match arch {
+                CliArchConstraint::Any => None,
+                CliArchConstraint::X64 => Some(TargetArch::X64),
+                CliArchConstraint::Arm64 => Some(TargetArch::Arm64),
+            };
+            let effective_budget =
+                budget.or_else(|| parent_chain.nodes.last().and_then(|n| n.claim.budget_bytes));
+            let child = auth.delegate_with_budget(
+                &parent_chain,
+                subject,
+                holder,
+                now,
+                now + ttl_secs.max(1),
+                isolation.into(),
+                arch_c,
+                effective_budget,
+                parsed_scopes,
+            )?;
+            let cert_json = serde_json::to_string_pretty(&child)?;
+            write_secret_file_owner_only(&out, cert_json.as_bytes())?;
+            println!("delegated WardCert chain -> {}", out.display());
+        }
+        CertCmd::Verify {
+            root_pubkey,
+            cert,
+            state_dir,
+            crl_db,
+            revocation_file,
+            json,
+        } => {
+            let pk = decode_hex_32(&root_pubkey, "root-pubkey")?;
+            let chain: WardCertChain = serde_json::from_str(&std::fs::read_to_string(cert)?)?;
+            let crl_path = crl_db.or_else(|| {
+                let default_db = state_dir.join("crl.redb");
+                default_db.exists().then_some(default_db)
+            });
+            let crl = crl_path.map(|p| CrlStore::open(&p)).transpose()?;
+            let rev = revocation_file
+                .as_deref()
+                .map(RevocationList::from_json_file)
+                .transpose()?;
+            let leaf = if rev.is_some() {
+                verify_cert_chain_with_revocations(
+                    &pk,
+                    &chain,
+                    crl.as_ref(),
+                    rev.as_ref(),
+                    unix_now_secs(),
+                )?
+            } else {
+                verify_cert_chain(&pk, &chain, crl.as_ref(), unix_now_secs())?
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(leaf)?);
+            } else {
+                println!(
+                    "valid cert_id={} subject={} min_isolation={:?} scopes={}",
+                    leaf.cert_id,
+                    leaf.subject,
+                    leaf.min_isolation,
+                    leaf.scopes.len()
+                );
+            }
+        }
+        CertCmd::Revoke {
+            state_dir,
+            crl_db,
+            revocation_file,
+            cert_id,
+            prefix,
+            reason,
+        } => {
+            if cert_id.is_none() && prefix.is_none() {
+                bail!("must specify at least one of --cert-id or --prefix");
+            }
+            let db_path = crl_db.unwrap_or_else(|| state_dir.join("crl.redb"));
+            let crl = CrlStore::open(&db_path)?;
+            let now = unix_now_secs();
+            if let Some(id) = cert_id {
+                crl.revoke(id, now, reason.clone())?;
+                println!("revoked cert_id={id}");
+            }
+            if let Some(ref pref) = prefix {
+                crl.revoke_prefix(pref, now, reason.clone())?;
+                println!("revoked prefix={pref}");
+            }
+            if let Some(ref rf) = revocation_file {
+                let mut rl = if rf.exists() {
+                    RevocationList::from_json_file(rf)?
+                } else {
+                    RevocationList::default()
+                };
+                if let Some(id) = cert_id {
+                    rl.add(id);
+                }
+                if let Some(ref pref) = prefix {
+                    rl.add_prefix(pref.clone());
+                }
+                rl.save_json_file(rf)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn handle_vault(cmd: VaultCmd) -> Result<()> {
+    match cmd {
+        VaultCmd::Set {
+            state_dir,
+            grant_id,
+            host,
+            path_prefix,
+            header,
+            value_prefix,
+            secret,
+            secret_env,
+            value_file,
+            unsafe_allow_cli_value,
+        } => {
+            if secret.is_some() && !unsafe_allow_cli_value {
+                bail!(
+                    "passing raw secrets on CLI arguments (--secret) leaks via process listings; use --value-file or --secret-env/--value-env, or explicitly pass --unsafe-allow-cli-value"
+                );
+            }
+            let store = VaultStore::open(&state_dir.join("vault"))?;
+            let grant = SecretGrant {
+                grant_id: grant_id.clone(),
+                host_pattern: host,
+                path_prefix,
+                header_name: header,
+                value_prefix,
+                methods: Vec::new(),
+                expires_at_unix: None,
+            };
+            match (value_file, secret, secret_env) {
+                (Some(vf), None, None) => {
+                    store.store_secret_from_file(grant, &vf)?;
+                }
+                (None, Some(s), None) => {
+                    let secret_buf = wardline_vault::SecretBytes::new(s.into_bytes());
+                    store.store_secret(grant, secret_buf.as_bytes())?;
+                }
+                (None, None, Some(var)) => {
+                    let val = std::env::var(&var)
+                        .with_context(|| format!("reading secret from env var '{var}'"))?;
+                    let secret_buf = wardline_vault::SecretBytes::new(val.into_bytes());
+                    store.store_secret(grant, secret_buf.as_bytes())?;
+                }
+                (None, None, None) => {
+                    bail!("must provide --value-file, --secret-env/--value-env, or --secret --unsafe-allow-cli-value")
+                }
+                _ => bail!(
+                    "specify exactly one of --value-file, --secret-env/--value-env, or --secret"
+                ),
+            }
+            println!("stored host-sealed ChaCha20Poly1305 vault grant '{grant_id}'");
+        }
+        VaultCmd::Rotate { state_dir, json } => {
+            let store = VaultStore::open(&state_dir.join("vault"))?;
+            let rotated = store.rotate_master_key()?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "rotated_entries": rotated
+                    }))?
+                );
+            } else {
+                println!("rotated vault master key across {rotated} grant entries");
+            }
+        }
+        VaultCmd::List { state_dir, json } => {
+            let store = VaultStore::open(&state_dir.join("vault"))?;
+            let grants = store.list_grants()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&grants)?);
+            } else if grants.is_empty() {
+                println!("no vault grants stored");
+            } else {
+                for g in grants {
+                    println!(
+                        "{}: {}{} (header={}, prefix='{}')",
+                        g.grant_id, g.host_pattern, g.path_prefix, g.header_name, g.value_prefix
+                    );
+                }
+            }
+        }
+        VaultCmd::Revoke {
+            state_dir,
+            grant_id,
+            json,
+        } => {
+            let store = VaultStore::open(&state_dir.join("vault"))?;
+            let revoked = store.revoke_secret(&grant_id)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "grant_id": grant_id,
+                        "revoked": revoked,
+                    }))?
+                );
+            } else if revoked {
+                println!("revoked vault grant '{grant_id}'");
+            } else {
+                println!("vault grant '{grant_id}' not found");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_approval_store_path(state_dir: &Path, store: Option<PathBuf>) -> PathBuf {
+    store.unwrap_or_else(|| state_dir.join("approvals.redb"))
+}
+
+fn handle_approve(cmd: ApproveCmd) -> Result<()> {
+    let now = unix_now_secs();
+    match cmd {
+        ApproveCmd::List {
+            state_dir,
+            store,
+            json,
+        } => {
+            let store = ApprovalStore::open(&resolve_approval_store_path(&state_dir, store))?;
+            let items = store.list_pending(now)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&items)?);
+            } else if items.is_empty() {
+                println!("no pending approvals");
+            } else {
+                for t in items {
+                    println!(
+                        "{} scope={} expires={} reason={}",
+                        t.ticket_id, t.scope_key, t.expires_at_unix, t.reason
+                    );
+                }
+            }
+        }
+        ApproveCmd::Grant {
+            state_dir,
+            store,
+            ticket,
+            approver,
+            ttl_secs,
+        } => {
+            let store = ApprovalStore::open(&resolve_approval_store_path(&state_dir, store))?;
+            let updated = store.approve(ticket, approver, now, ttl_secs)?;
+            println!(
+                "approved ticket={} status={:?} digest={}",
+                updated.ticket_id, updated.status, updated.action_digest_hex
+            );
+        }
+        ApproveCmd::Deny {
+            state_dir,
+            store,
+            ticket,
+            approver,
+        } => {
+            let store = ApprovalStore::open(&resolve_approval_store_path(&state_dir, store))?;
+            let updated = store.deny(ticket, approver, now)?;
+            println!(
+                "denied ticket={} status={:?}",
+                updated.ticket_id, updated.status
+            );
+        }
+        ApproveCmd::Sweep { state_dir, store } => {
+            let store = ApprovalStore::open(&resolve_approval_store_path(&state_dir, store))?;
+            let count = store.sweep_expired(now)?;
+            println!("swept {count} expired approval tickets");
+        }
+        ApproveCmd::Watch {
+            state_dir,
+            store,
+            interval_ms,
+            max_polls,
+            json,
+        } => {
+            let store = ApprovalStore::open(&resolve_approval_store_path(&state_dir, store))?;
+            let mut polls = 0usize;
+            loop {
+                polls += 1;
+                let items = store.list_pending(unix_now_secs())?;
+                if json {
+                    println!("{}", serde_json::to_string(&items)?);
+                } else {
+                    println!("[poll #{polls}] {} pending ticket(s)", items.len());
+                    for t in &items {
+                        println!(
+                            "  {} scope={} reason={}",
+                            t.ticket_id, t.scope_key, t.reason
+                        );
+                    }
+                }
+                if max_polls.is_some_and(|m| polls >= m) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(interval_ms.max(50)));
+            }
+        }
+        ApproveCmd::Snapshot {
+            state_dir,
+            store,
+            out,
+        } => {
+            let store = ApprovalStore::open(&resolve_approval_store_path(&state_dir, store))?;
+            let count = store.save_snapshot_json(&out)?;
+            println!("saved {count} approval tickets -> {}", out.display());
+        }
+    }
+    Ok(())
+}
+
+fn handle_audit(cmd: AuditCmd) -> Result<()> {
+    match cmd {
+        AuditCmd::Keygen { out_seed, json } => {
+            use rand::RngCore;
+            let mut seed = [0u8; 32];
+            rand::rngs::OsRng.fill_bytes(&mut seed);
+            let auth = CertAuthority::from_seed(seed);
+            let seed_hex = hex::encode(seed);
+            let pub_hex = hex::encode(auth.public_key_bytes());
+            if let Some(path) = out_seed {
+                write_secret_file_owner_only(&path, format!("{seed_hex}\n").as_bytes())?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "public_key_hex": pub_hex,
+                            "seed_path": path,
+                        }))?
+                    );
+                } else {
+                    println!("public_key_hex={pub_hex} seed_saved={}", path.display());
+                }
+            } else if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "public_key_hex": pub_hex,
+                        "seed_hex": seed_hex,
+                    }))?
+                );
+            } else {
+                println!("public_key_hex={pub_hex}\nseed_hex={seed_hex}");
+            }
+        }
+        AuditCmd::Verify {
+            log,
+            seal_pubkey,
+            checkpoint,
+            checkpoint_pubkey,
+            json,
+        } => {
+            let report = if let Some(ref cp_path) = checkpoint {
+                let pk = checkpoint_pubkey
+                    .as_deref()
+                    .or(seal_pubkey.as_deref())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "--checkpoint requires --checkpoint-pubkey or --seal-pubkey"
+                        )
+                    })?;
+                wardline_verify::verify_checkpoint_file(&log, cp_path, pk, seal_pubkey.as_deref())?
+            } else if let Some(ref cp_pk) = checkpoint_pubkey {
+                let (report, _verified_checkpoints) =
+                    wardline_verify::verify_discovered_checkpoints(
+                        &log,
+                        cp_pk,
+                        seal_pubkey.as_deref(),
+                    )?;
+                report
+            } else {
+                wardline_verify::verify_path_with_hex_key(&log, seal_pubkey.as_deref())?
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "VALID: frames={} seals={} frozen={} head_hash={} merkle_root={}",
+                    report.total_frames,
+                    report.verified_seals,
+                    report.frozen,
+                    report.head_hash_hex,
+                    report.merkle_root_hex
+                );
+            }
+        }
+        AuditCmd::Checkpoint {
+            log,
+            seal_key,
+            out_dir,
+            json,
+        } => {
+            let seed = seal_key
+                .map(|h| decode_hex_32(&h, "seal-key"))
+                .transpose()?;
+            let writer = WalWriter::new(&log, seed, 1)?;
+            let frame = writer.append(unix_now_ms(), AuditEvent::Checkpoint)?;
+            let record_hash_hex = hex::encode(frame.record_hash);
+            if let Some(sk) = seed {
+                let cp = create_signed_checkpoint(&log, sk, unix_now_ms())?;
+                let cp_path = write_checkpoint_file(&log, &cp, out_dir.as_deref())?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "seq": frame.seq,
+                            "hash": record_hash_hex,
+                            "merkle_root_hex": cp.merkle_root_hex,
+                            "checkpoint_file": cp_path,
+                            "signed": true,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "checkpoint seq={} hash={} merkle_root={} file={}",
+                        frame.seq,
+                        record_hash_hex,
+                        cp.merkle_root_hex,
+                        cp_path.display()
+                    );
+                }
+            } else if json {
+                let frames = read_log_frames(&log)?;
+                let merkle_root_hex = hex::encode(MerkleTree::from_frames(&frames).root());
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "seq": frame.seq,
+                        "hash": record_hash_hex,
+                        "merkle_root_hex": merkle_root_hex,
+                        "checkpoint_file": serde_json::Value::Null,
+                        "signed": false,
+                    }))?
+                );
+            } else {
+                println!("checkpoint seq={} hash={}", frame.seq, record_hash_hex);
+            }
+        }
+        AuditCmd::Inspect { log, json } => {
+            let frames = read_log_frames(&log)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&frames)?);
+            } else if frames.is_empty() {
+                println!("audit log '{}' has 0 frames", log.display());
+            } else {
+                for f in frames {
+                    println!(
+                        "seq={} ts={}ms arch={:?} event={:?} hash={}",
+                        f.seq,
+                        f.timestamp_unix_ms,
+                        f.arch,
+                        f.event,
+                        hex::encode(f.record_hash)
+                    );
+                }
+            }
+        }
+        AuditCmd::Events {
+            log,
+            session_id,
+            action,
+            decision,
+            rule,
+            cert,
+            since,
+            until,
+            limit,
+            json,
+        } => {
+            let now = unix_now_ms();
+            let since_ms = since
+                .as_deref()
+                .map(|s| parse_time_spec_ms(s, now))
+                .transpose()?;
+            let until_ms = until
+                .as_deref()
+                .map(|s| parse_time_spec_ms(s, now))
+                .transpose()?;
+            let frames = query_events(
+                &log,
+                &EventFilter {
+                    session_id,
+                    action,
+                    decision,
+                    rule_id: rule,
+                    cert_id: cert,
+                    since_ms,
+                    until_ms,
+                    limit,
+                },
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&frames)?);
+            } else {
+                for f in frames {
+                    println!(
+                        "seq={} ts={}ms event={:?}",
+                        f.seq, f.timestamp_unix_ms, f.event
+                    );
+                }
+            }
+        }
+        AuditCmd::Stats { log, json } => {
+            let stats = compute_stats(&log)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&stats)?);
+            } else {
+                println!(
+                    "Audit Stats path={} frames={} bytes={} frozen={} merkle_root={}",
+                    stats.path,
+                    stats.total_frames,
+                    stats.file_size_bytes,
+                    stats.frozen,
+                    stats.merkle_root_hex
+                );
+            }
+        }
+        AuditCmd::Export {
+            log,
+            format,
+            out,
+            action,
+            decision,
+            session_id,
+            rule,
+            cert,
+            since,
+            until,
+            limit,
+        } => {
+            let fmt = match format.trim().to_ascii_lowercase().as_str() {
+                "json" => ExportFormat::Json,
+                "jsonl" => ExportFormat::Jsonl,
+                "csv" => ExportFormat::Csv,
+                other => bail!("unsupported export format '{other}'; expected json, jsonl, or csv"),
+            };
+            let now = unix_now_ms();
+            let since_ms = since
+                .as_deref()
+                .map(|s| parse_time_spec_ms(s, now))
+                .transpose()?;
+            let until_ms = until
+                .as_deref()
+                .map(|s| parse_time_spec_ms(s, now))
+                .transpose()?;
+            let filter = EventFilter {
+                session_id,
+                action,
+                decision,
+                rule_id: rule,
+                cert_id: cert,
+                since_ms,
+                until_ms,
+                limit,
+            };
+            let rendered = export_events_filtered(&log, fmt, &filter)?;
+            if let Some(p) = out {
+                std::fs::write(&p, &rendered)?;
+                println!("exported audit log -> {}", p.display());
+            } else {
+                print!("{rendered}");
+            }
+        }
+        AuditCmd::Proof { log, index, json } => {
+            let proof = wardline_verify::prove_and_verify_leaf(&log, index)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&proof)?);
+            } else {
+                println!(
+                    "MERKLE PROOF VALID leaf={} tree_size={} steps={}",
+                    proof.leaf_index,
+                    proof.tree_size,
+                    proof.steps.len()
+                );
+            }
+        }
+        AuditCmd::Tail {
+            log,
+            lines,
+            follow,
+            max_polls,
+            interval_ms,
+            since_ms,
+            until_ms,
+            since,
+            until,
+            seal_pubkey,
+            session,
+            action,
+            decision,
+            raw,
+            no_color,
+        } => {
+            let now = unix_now_ms();
+            let parsed_since = since
+                .as_deref()
+                .map(|s| parse_time_spec_ms(s, now))
+                .transpose()?;
+            let parsed_until = until
+                .as_deref()
+                .map(|s| parse_time_spec_ms(s, now))
+                .transpose()?;
+            let seal_pk = seal_pubkey
+                .as_deref()
+                .map(|h| decode_hex_32(h, "seal-pubkey"))
+                .transpose()?;
+            let opts = TailOptions {
+                lines,
+                follow,
+                interval_ms,
+                max_polls,
+                since_ms: since_ms.or(parsed_since),
+                until_ms: until_ms.or(parsed_until),
+                sessions: session,
+                actions: action,
+                decisions: decision,
+                raw,
+                color: !no_color,
+                seal_pubkey: seal_pk,
+            };
+            let mut stdout = std::io::stdout().lock();
+            let _summary = tail_audit_log(&log, &opts, &mut stdout)?;
+        }
+    }
+    Ok(())
+}
+
+fn handle_session(cmd: SessionCmd) -> Result<()> {
+    match cmd {
+        SessionCmd::Advance {
+            pipe,
+            cert,
+            holder_key,
+            phase,
+            json,
+        } => {
+            let target_phase = match phase.trim().to_ascii_lowercase().as_str() {
+                "setup" => SessionPhase::Setup,
+                "run" => SessionPhase::Run,
+                other => bail!("invalid session phase '{other}'; expected 'setup' or 'run'"),
+            };
+            let cert_chain = load_cert_optional(cert.as_deref())?;
+            let base_req = GuardRequest::SessionAdvancePhase {
+                target_phase,
+                cert_chain: cert_chain.clone(),
+            };
+            let req = maybe_wrap_authenticated_request(
+                base_req,
+                cert_chain.as_ref(),
+                holder_key.as_deref(),
+            )?;
+            let resp = send_pipe_request(&pipe, &req)?;
+            print_guard_response(resp, json)?;
+        }
+    }
+    Ok(())
+}
+
+fn handle_escrow(cmd: EscrowCmd) -> Result<()> {
+    match cmd {
+        EscrowCmd::Begin {
+            pipe,
+            label,
+            cert,
+            holder_key,
+            json,
+        } => {
+            let cert_chain = load_cert_optional(cert.as_deref())?;
+            let base_req = GuardRequest::EscrowBegin {
+                label,
+                cert_chain: cert_chain.clone(),
+            };
+            let req = maybe_wrap_authenticated_request(
+                base_req,
+                cert_chain.as_ref(),
+                holder_key.as_deref(),
+            )?;
+            let resp = send_pipe_request(&pipe, &req)?;
+            print_guard_response(resp, json)?;
+        }
+        EscrowCmd::Status { pipe, json } => {
+            let resp = send_pipe_request(&pipe, &GuardRequest::EscrowStatus)?;
+            print_guard_response(resp, json)?;
+        }
+        EscrowCmd::Commit {
+            pipe,
+            ticket,
+            cert,
+            holder_key,
+            json,
+        } => {
+            let cert_chain = load_cert_optional(cert.as_deref())?;
+            let base_req = GuardRequest::EscrowCommit {
+                approval_ticket_id: ticket,
+                cert_chain: cert_chain.clone(),
+            };
+            let req = maybe_wrap_authenticated_request(
+                base_req,
+                cert_chain.as_ref(),
+                holder_key.as_deref(),
+            )?;
+            let resp = send_pipe_request(&pipe, &req)?;
+            print_guard_response(resp, json)?;
+        }
+        EscrowCmd::Rollback {
+            pipe,
+            cert,
+            holder_key,
+            json,
+        } => {
+            let cert_chain = load_cert_optional(cert.as_deref())?;
+            let base_req = GuardRequest::EscrowRollback {
+                cert_chain: cert_chain.clone(),
+            };
+            let req = maybe_wrap_authenticated_request(
+                base_req,
+                cert_chain.as_ref(),
+                holder_key.as_deref(),
+            )?;
+            let resp = send_pipe_request(&pipe, &req)?;
+            print_guard_response(resp, json)?;
+        }
+    }
+    Ok(())
+}
+
+fn run_tool_exit_code(payload: &serde_json::Value) -> Option<i32> {
+    let exit_code = payload.get("exit_code").and_then(|v| v.as_u64())?;
+    let timed_out = payload
+        .get("timed_out")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let oom_killed = payload
+        .get("oom_killed")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let status_ok = match payload.get("status") {
+        Some(v) => serde_json::from_value::<EngineStatus>(v.clone())
+            .map(|s| s == EngineStatus::Ok)
+            .unwrap_or_else(|_| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("ok"))),
+        None => true,
+    };
+
+    let clamp_nonzero = |code: u64| -> i32 { code.clamp(1, 255) as i32 };
+
+    if timed_out {
+        return Some(124);
+    }
+    if oom_killed {
+        return Some(137);
+    }
+    if !status_ok {
+        return Some(if exit_code != 0 {
+            clamp_nonzero(exit_code)
+        } else {
+            EXIT_RUNTIME_ERROR
+        });
+    }
+    if exit_code != 0 {
+        return Some(clamp_nonzero(exit_code));
+    }
+    Some(EXIT_OK)
+}
+
+fn mcp_tool_error_exit_code(resp_val: &serde_json::Value) -> i32 {
+    let classify_kind = |kind: &str| -> Option<i32> {
+        match kind.trim().to_ascii_lowercase().as_str() {
+            "approval_required" => Some(EXIT_APPROVAL_REQUIRED),
+            "denied" => Some(EXIT_DENIED),
+            "runtime_error" | "error" => Some(EXIT_RUNTIME_ERROR),
+            _ => None,
+        }
+    };
+    if let Some(kind) = resp_val
+        .pointer("/result/error_kind")
+        .and_then(|v| v.as_str())
+        .and_then(classify_kind)
+    {
+        return kind;
+    }
+    if let Some(text) = resp_val
+        .pointer("/result/content/0/text")
+        .and_then(|v| v.as_str())
+    {
+        if let Ok(inner) = serde_json::from_str::<serde_json::Value>(text) {
+            if let Some(kind) = inner
+                .get("error_kind")
+                .and_then(|v| v.as_str())
+                .and_then(classify_kind)
+            {
+                return kind;
+            }
+            if let Some(status) = inner
+                .get("status")
+                .and_then(|v| v.as_str())
+                .and_then(classify_kind)
+            {
+                return status;
+            }
+        }
+        let trimmed = text.trim_start();
+        if trimmed.starts_with("DENIED:") {
+            return EXIT_DENIED;
+        }
+        if trimmed.contains("approval_required") {
+            return EXIT_APPROVAL_REQUIRED;
+        }
+    }
+    EXIT_RUNTIME_ERROR
+}
+
+fn print_guard_response(resp: GuardResponse, json_out: bool) -> Result<()> {
+    match resp {
+        GuardResponse::Ok { payload } => {
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else if let Some(code) = payload.get("exit_code").and_then(|v| v.as_u64()) {
+                let stdout = payload
+                    .get("stdout_utf8_lossy")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let stderr = payload
+                    .get("stderr_utf8_lossy")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let peak = payload
+                    .get("peak_memory_bytes")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let stdout_truncated = payload
+                    .get("stdout_truncated")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let stderr_truncated = payload
+                    .get("stderr_truncated")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                println!("exit_code={code} peak_memory_bytes={peak}");
+                if !stdout.is_empty() {
+                    print!("{stdout}");
+                }
+                if !stderr.is_empty() {
+                    eprint!("{stderr}");
+                }
+                if stdout_truncated || stderr_truncated {
+                    eprintln!(
+                        "warning: output truncated (stdout_truncated={stdout_truncated}, stderr_truncated={stderr_truncated})"
+                    );
+                }
+            } else if let Some(status) = payload.get("status_code").and_then(|v| v.as_u64()) {
+                let bytes = payload
+                    .get("bytes_received")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let body = payload
+                    .get("body_utf8_lossy")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                println!("status={status} bytes={bytes}");
+                if !body.is_empty() {
+                    println!("{body}");
+                }
+            } else {
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            }
+            if let Some(code) = run_tool_exit_code(&payload) {
+                if code != EXIT_OK {
+                    flush_stdio();
+                    std::process::exit(code);
+                }
+            }
+            Ok(())
+        }
+        GuardResponse::ApprovalRequired {
+            ticket_id,
+            action_digest_hex,
+            scope_key,
+            reason,
+        } => {
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&GuardResponse::ApprovalRequired {
+                        ticket_id,
+                        action_digest_hex: action_digest_hex.clone(),
+                        scope_key: scope_key.clone(),
+                        reason: reason.clone(),
+                    })?
+                );
+            } else {
+                eprintln!(
+                    "approval required: ticket_id={ticket_id} scope={scope_key} digest={action_digest_hex} reason={reason}"
+                );
+            }
+            flush_stdio();
+            std::process::exit(EXIT_APPROVAL_REQUIRED);
+        }
+        GuardResponse::Denied {
+            reason,
+            remediation,
+        } => {
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&GuardResponse::Denied {
+                        reason: reason.clone(),
+                        remediation: remediation.clone(),
+                    })?
+                );
+            } else {
+                eprintln!("DENIED: {reason}");
+                if let Some(hint) = remediation {
+                    eprintln!("Remediation: {hint}");
+                }
+            }
+            flush_stdio();
+            std::process::exit(EXIT_DENIED);
+        }
+        GuardResponse::Error { code, message } => {
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&GuardResponse::Error {
+                        code: code.clone(),
+                        message: message.clone(),
+                    })?
+                );
+            } else {
+                eprintln!("ERROR ({code}): {message}");
+            }
+            flush_stdio();
+            std::process::exit(EXIT_RUNTIME_ERROR);
+        }
+    }
+}
+
+fn handle_check_net(
+    policy: PathBuf,
+    method: CliMethod,
+    grant: Option<String>,
+    json_out: bool,
+    url: String,
+) -> Result<()> {
+    let raw = std::fs::read_to_string(&policy)?;
+    let compiled = CompiledPolicy::from_toml_str(&raw)?;
+    let net_method: NetMethod = method.into();
+    let explained = evaluate_action_explained(
+        &compiled,
+        &ActionRequest::NetworkRequest {
+            method: net_method,
+            url: url.clone(),
+            grant_id: grant.clone(),
+        },
+        None,
+    );
+    let alias = wardline_core::capability::parse_canonical_destination(&url)
+        .ok()
+        .and_then(|(scheme, host, port, path)| {
+            compiled
+                .matching_destination_rule(
+                    net_method,
+                    &scheme,
+                    &host,
+                    port,
+                    &path,
+                    grant.as_deref(),
+                )
+                .and_then(|r| r.alias.clone())
+        });
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "url": url,
+                "matched_alias": alias,
+                "explanation": explained,
+            }))?
+        );
+    } else {
+        println!(
+            "decision={:?} rule={} alias={:?}",
+            explained.decision, explained.matched_rule, alias
+        );
+        if let Some(ref hint) = explained.remediation {
+            println!("Remediation: {hint}");
+        }
+    }
+    match explained.decision {
+        Decision::Allow => {}
+        Decision::RequireApproval { .. } => {
+            flush_stdio();
+            std::process::exit(EXIT_APPROVAL_REQUIRED);
+        }
+        Decision::Deny { .. } => {
+            flush_stdio();
+            std::process::exit(EXIT_DENIED);
+        }
+    }
+    Ok(())
+}
+
+fn handle_panic(
+    log: PathBuf,
+    reason: String,
+    seal_key: Option<String>,
+    json_out: bool,
+) -> Result<()> {
+    let seed = seal_key
+        .map(|h| decode_hex_32(&h, "seal-key"))
+        .transpose()?;
+    let writer = WalWriter::new(&log, seed, 1)?;
+    let frame = trigger_panic_freeze(&writer, unix_now_ms(), &reason)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "frozen": true,
+                "seq": frame.seq,
+                "log": log,
+                "tainted_marker": wardline_log::tainted_marker_path(&log),
+                "reason": reason,
+            }))?
+        );
+    } else {
+        println!(
+            "PANIC FREEZE ARMED: seq={} log={} reason={}",
+            frame.seq,
+            log.display(),
+            reason
+        );
+    }
+    Ok(())
+}
+
+fn handle_image(cmd: ImageCmd) -> Result<()> {
+    match cmd {
+        ImageCmd::Sign {
+            dir,
+            arch,
+            kernel,
+            rootfs,
+            snapshot,
+            seed_file,
+            json,
+        } => {
+            let txt = std::fs::read_to_string(&seed_file)?;
+            let seed = decode_hex_32(&txt, "seed-file")?;
+            let manifest = sign_golden_image_dir(
+                &dir,
+                &arch,
+                &kernel,
+                &rootfs,
+                snapshot.as_deref(),
+                unix_now_secs(),
+                seed,
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&manifest)?);
+            } else {
+                println!(
+                    "signed golden image '{}' arch={} kernel_sha256={}",
+                    dir.display(),
+                    manifest.arch,
+                    manifest.kernel_sha256
+                );
+            }
+        }
+        ImageCmd::Verify { dir, pubkey, json } => {
+            let pk = decode_hex_32(&pubkey, "pubkey")?;
+            let manifest = verify_golden_image_dir(&dir, &pk)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&manifest)?);
+            } else {
+                println!(
+                    "VERIFIED golden image '{}' arch={} build_epoch={}",
+                    dir.display(),
+                    manifest.arch,
+                    manifest.build_epoch
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn handle_mcp(
+    action: Option<McpSubcommand>,
+    pipe: String,
+    cert: Option<PathBuf>,
+    holder_key: Option<PathBuf>,
+    learn: bool,
+    policy: Option<PathBuf>,
+    learn_out: Option<PathBuf>,
+) -> Result<()> {
+    let run_native_serve = |p: String,
+                            cert_path: Option<PathBuf>,
+                            holder_key_path: Option<PathBuf>,
+                            lrn: bool,
+                            pol: Option<PathBuf>,
+                            out: Option<PathBuf>|
+     -> Result<()> {
+        let (operator_cert, holder_seed) =
+            load_operator_cert_and_seed(cert_path.as_deref(), holder_key_path.as_deref())?;
+        let transport = NamedPipeTransport::new(p);
+        let mut server = if lrn {
+            McpServer::with_learn(transport)
+        } else {
+            McpServer::new(transport)
+        };
+        if let Some(chain) = operator_cert {
+            server = server.with_operator_cert(chain, holder_seed);
+        }
+        let stdin = std::io::stdin().lock();
+        let stdout = std::io::stdout().lock();
+        server.run_stdio_loop(stdin, stdout)?;
+        if lrn {
+            let base = match pol {
+                Some(ref pp) => {
+                    Some(CompiledPolicy::from_toml_str(&std::fs::read_to_string(pp)?)?.manifest)
+                }
+                None => None,
+            };
+            if let Some(diff) = server.render_learn_diff_toml(base.as_ref()) {
+                if let Some(op) = out {
+                    std::fs::write(op, diff)?;
+                } else {
+                    eprintln!("{diff}");
+                }
+            }
+        }
+        Ok(())
+    };
+
+    match action {
+        None => run_native_serve(pipe, cert, holder_key, learn, policy, learn_out),
+        Some(McpSubcommand::Serve {
+            pipe,
+            cert,
+            holder_key,
+            learn,
+            policy,
+            learn_out,
+        }) => run_native_serve(pipe, cert, holder_key, learn, policy, learn_out),
+        Some(McpSubcommand::Wrap {
+            name,
+            policy,
+            isolation,
+            working_dir,
+            allow_tool,
+            allow_unisolated_fallback,
+            learn,
+            learn_out,
+            command,
+        }) => {
+            let compiled = CompiledPolicy::from_toml_str(&std::fs::read_to_string(&policy)?)?;
+            let base_manifest = compiled.manifest.clone();
+            let iso: IsolationLevel = isolation.into();
+            let (exe, cmd_args) = command
+                .split_first()
+                .ok_or_else(|| anyhow::anyhow!("missing wrapped command"))?;
+            let cfg = WrapConfig {
+                server_name: name,
+                command: exe.clone(),
+                args: cmd_args.to_vec(),
+                working_dir,
+                isolation: iso,
+                allowed_tools: allow_tool.into_iter().collect::<BTreeSet<_>>(),
+                fail_closed_sandbox: iso != IsolationLevel::Unisolated,
+                allow_unisolated_fallback,
+            };
+            let mut proxy =
+                WrappedMcpProxy::new(cfg, compiled, learn).map_err(|e| anyhow::anyhow!(e))?;
+            let stdin = std::io::stdin().lock();
+            let stdout = std::io::stdout().lock();
+            proxy.run_stdio_proxy(stdin, stdout)?;
+            if let Some(rec) = proxy.learn.as_ref() {
+                let diff = rec.render_toml_diff(Some(&base_manifest));
+                if let Some(op) = learn_out {
+                    std::fs::write(op, diff)?;
+                } else {
+                    eprintln!("{diff}");
+                }
+            }
+            Ok(())
+        }
+        Some(McpSubcommand::Call {
+            pipe,
+            cert,
+            holder_key,
+            tool,
+            args_json,
+            json,
+        }) => {
+            let (operator_cert, holder_seed) =
+                load_operator_cert_and_seed(cert.as_deref(), holder_key.as_deref())?;
+            let args_val: serde_json::Value =
+                serde_json::from_str(&args_json).context("parsing --args JSON")?;
+            let rpc_req = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": tool,
+                    "arguments": args_val,
+                }
+            });
+            let mut input = serde_json::to_string(&rpc_req)?;
+            input.push('\n');
+            let mut server = McpServer::new(NamedPipeTransport::new(pipe));
+            if let Some(chain) = operator_cert {
+                server = server.with_operator_cert(chain, holder_seed);
+            }
+            let mut out_buf: Vec<u8> = Vec::new();
+            server.run_stdio_loop(std::io::Cursor::new(input.into_bytes()), &mut out_buf)?;
+            let out_str =
+                String::from_utf8(out_buf).context("decoding MCP JSON-RPC response as UTF-8")?;
+            let resp_val: serde_json::Value =
+                serde_json::from_str(out_str.trim()).context("parsing MCP JSON-RPC response")?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&resp_val)?);
+            } else if let Some(err) = resp_val.get("error") {
+                eprintln!("MCP ERROR: {}", serde_json::to_string_pretty(err)?);
+            } else if let Some(text) = resp_val
+                .pointer("/result/content/0/text")
+                .and_then(|v| v.as_str())
+            {
+                println!("{text}");
+            } else {
+                println!("{}", serde_json::to_string_pretty(&resp_val)?);
+            }
+            if resp_val.get("error").is_some() {
+                flush_stdio();
+                std::process::exit(EXIT_RUNTIME_ERROR);
+            }
+            let is_error = resp_val
+                .pointer("/result/isError")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if is_error {
+                flush_stdio();
+                std::process::exit(mcp_tool_error_exit_code(&resp_val));
+            }
+            Ok(())
+        }
+        Some(McpSubcommand::Servers { action }) => match action {
+            McpServersAction::Register {
+                name,
+                registry,
+                policy,
+                isolation,
+                allow_tool,
+                command,
+            } => {
+                let mut reg = McpRegistry::load(&registry).map_err(|e| anyhow::anyhow!(e))?;
+                let (exe, cmd_args) = command
+                    .split_first()
+                    .ok_or_else(|| anyhow::anyhow!("missing server command"))?;
+                let entry = McpServerEntry {
+                    name,
+                    command: exe.clone(),
+                    args: cmd_args.to_vec(),
+                    allowed_tools: allow_tool,
+                    policy_path: policy,
+                    sandbox_tier: isolation.into(),
+                    registered_at_unix_secs: unix_now_secs(),
+                };
+                reg.register(entry).map_err(|e| anyhow::anyhow!(e))?;
+                reg.save(&registry).map_err(|e| anyhow::anyhow!(e))?;
+                println!("{}", serde_json::to_string_pretty(&reg)?);
+                Ok(())
+            }
+            McpServersAction::List { registry } => {
+                let reg = McpRegistry::load(&registry).map_err(|e| anyhow::anyhow!(e))?;
+                println!("{}", serde_json::to_string_pretty(&reg)?);
+                Ok(())
+            }
+            McpServersAction::Check {
+                name,
+                registry,
+                policy,
+            } => {
+                let reg = McpRegistry::load(&registry).map_err(|e| anyhow::anyhow!(e))?;
+                let compiled = match policy {
+                    Some(ref p) => {
+                        Some(CompiledPolicy::from_toml_str(&std::fs::read_to_string(p)?)?)
+                    }
+                    None => None,
+                };
+                let mut reports = Vec::new();
+                for entry in reg.list() {
+                    if name.as_ref().is_some_and(|n| n != &entry.name) {
+                        continue;
+                    }
+                    reports.push(check_server_entry(entry, compiled.as_ref()));
+                }
+                let ok = reports.iter().all(|r| r.ok);
+                println!("{}", serde_json::to_string_pretty(&reports)?);
+                if !ok {
+                    flush_stdio();
+                    std::process::exit(EXIT_DENIED);
+                }
+                Ok(())
+            }
+        },
+    }
+}
+
+fn handle_demo(json_out: bool) -> Result<()> {
+    let demo_dir = std::env::temp_dir().join(format!("wardline_demo_{}", Uuid::new_v4()));
+    let _ = std::fs::remove_dir_all(&demo_dir);
+    std::fs::create_dir_all(&demo_dir)?;
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(demo_dir.clone());
+
+    let (arch, abi) = wardline_sandbox::engine_identity();
+    let caps = probe_capabilities().map_err(|rc| anyhow::anyhow!("probe failed rc={rc}"))?;
+
+    let policy = CompiledPolicy::from_toml_str(
+        "version = 1\nname = \"demo\"\n[execution]\nisolation = \"L1\"\ndeny_lolbins = true\ndeny_scripts = true\n[filesystem]\nworkspace_read = [\".\"]\n[network]\negress_mode = \"proxy_only\"\nallowed_destinations = [\"https://api.github.com/**\"]\n",
+    )?;
+
+    let lolbin = evaluate_action_explained(
+        &policy,
+        &ActionRequest::ProcessExec {
+            executable: "powershell.exe".into(),
+            args: vec![],
+        },
+        Some(ExecContext::default()),
+    );
+    let wrapper = evaluate_action_explained(
+        &policy,
+        &ActionRequest::ProcessExec {
+            executable: "env".into(),
+            args: vec!["-S".into(), "id".into()],
+        },
+        Some(ExecContext::default()),
+    );
+    let ssrf = evaluate_action_explained(
+        &policy,
+        &ActionRequest::NetworkRequest {
+            method: NetMethod::Get,
+            url: "http://169.254.169.254/latest/meta-data/".into(),
+            grant_id: None,
+        },
+        None,
+    );
+
+    let root = CertAuthority::generate();
+    let mid = CertAuthority::generate();
+    let leaf = CertAuthority::generate();
+    let now = unix_now_secs();
+    let parent = root.issue_root(
+        "orchestrator",
+        mid.public_key_bytes(),
+        now,
+        now + 300,
+        IsolationLevel::L1,
+        None,
+        3,
+        vec![CapabilityScope::FsRead { root: ".".into() }],
+    )?;
+    let child = mid.delegate(
+        &parent,
+        "worker",
+        leaf.public_key_bytes(),
+        now,
+        now + 120,
+        IsolationLevel::L1,
+        None,
+        vec![CapabilityScope::FsRead { root: ".".into() }],
+    )?;
+    let mut rl = RevocationList::default();
+    rl.add(parent.nodes[0].claim.cert_id);
+    let subtree_blocked =
+        verify_cert_chain_with_revocations(&root.public_key_bytes(), &child, None, Some(&rl), now)
+            .is_err();
+
+    #[cfg(windows)]
+    let demo_spawn_cfg = {
+        let cmd_exe = resolve_exec_for_eval("cmd.exe");
+        let cmd_str = cmd_exe.to_string_lossy().into_owned();
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        SpawnConfig {
+            executable: cmd_str.clone(),
+            cmdline: format!("\"{cmd_str}\" /c echo wardline-demo"),
+            working_dir: demo_dir.to_string_lossy().into_owned(),
+            env_pairs: vec![
+                ("SystemRoot".into(), sys_root),
+                ("PATH".into(), r"C:\Windows\System32".into()),
+            ],
+            isolation: IsolationLevel::L0,
+            timeout_ms: 5_000,
+            max_memory_bytes: 256 * 1024 * 1024,
+            max_processes: 8,
+            cpu_rate_percent: 80,
+            enable_acg: false,
+            enable_cet: false,
+            ..Default::default()
+        }
+    };
+    #[cfg(unix)]
+    let demo_spawn_cfg = {
+        let echo_path = if Path::new("/bin/echo").is_file() {
+            "/bin/echo".to_string()
+        } else {
+            resolve_exec_for_eval("echo").to_string_lossy().into_owned()
+        };
+        SpawnConfig {
+            executable: echo_path.clone(),
+            cmdline: format!("{echo_path}\0wardline-demo"),
+            argv: Some(vec![echo_path, "wardline-demo".into()]),
+            working_dir: demo_dir.to_string_lossy().into_owned(),
+            env_pairs: vec![("PATH".into(), "/usr/bin:/bin".into())],
+            isolation: IsolationLevel::L0,
+            timeout_ms: 5_000,
+            max_memory_bytes: 256 * 1024 * 1024,
+            max_processes: 8,
+            cpu_rate_percent: 80,
+            ..Default::default()
+        }
+    };
+
+    let spawn_out = spawn_isolated(&demo_spawn_cfg);
+    let stdout_text = String::from_utf8_lossy(&spawn_out.stdout);
+    let sandbox_spawn_ok = spawn_out.status == EngineStatus::Ok
+        && spawn_out.exit_code == 0
+        && stdout_text.contains("wardline-demo");
+    let sandbox_exit_code = spawn_out.exit_code;
+
+    let log_path = demo_dir.join("demo.wlog");
+    let writer = WalWriter::new(&log_path, None, 1)?;
+    let frame = writer.append(
+        unix_now_ms(),
+        AuditEvent::PolicyDecision {
+            action: "demo".into(),
+            decision: "allow".into(),
+            reason: "demo check".into(),
+            rule_id: None,
+            cert_id: None,
+        },
+    )?;
+    writer.append(
+        unix_now_ms(),
+        AuditEvent::SandboxSpawned {
+            pid: spawn_out.pid,
+            isolation: IsolationLevel::L0.as_str().to_string(),
+            executable: demo_spawn_cfg.executable.clone(),
+            emulation_prism: spawn_out.emulation_detected,
+            acg_applied: spawn_out.acg_applied,
+            effective_isolation: Some(IsolationLevel::L0.as_str().to_string()),
+        },
+    )?;
+    writer.append(
+        unix_now_ms(),
+        AuditEvent::SandboxExited {
+            pid: spawn_out.pid,
+            exit_code: spawn_out.exit_code,
+            timed_out: spawn_out.timed_out,
+            oom_killed: spawn_out.oom_killed,
+            peak_memory_bytes: spawn_out.peak_memory_bytes,
+            stdout_truncated: spawn_out.stdout_truncated,
+            stderr_truncated: spawn_out.stderr_truncated,
+        },
+    )?;
+    let frames = read_log_frames(&log_path)?;
+    let tree = MerkleTree::from_frames(&frames);
+    let proof = tree
+        .prove(0)
+        .ok_or_else(|| anyhow::anyhow!("missing proof"))?;
+    let merkle_ok = proof.verify_inclusion(&frame.record_hash, &tree.root());
+
+    let tampered_path = demo_dir.join("tampered.wlog");
+    let mut tampered_bytes = std::fs::read(&log_path)?;
+    if tampered_bytes.len() >= 12 {
+        let frame0_len = u32::from_le_bytes([
+            tampered_bytes[4],
+            tampered_bytes[5],
+            tampered_bytes[6],
+            tampered_bytes[7],
+        ]) as usize;
+        let flip_idx = (8 + (frame0_len / 2)).min(tampered_bytes.len() - 1);
+        tampered_bytes[flip_idx] ^= 0x01;
+    } else if let Some(last) = tampered_bytes.last_mut() {
+        *last ^= 0x01;
+    }
+    std::fs::write(&tampered_path, &tampered_bytes)?;
+    let tamper_detected = verify_log_file(&tampered_path, None).is_err();
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "distro": arch.distro_tag(),
+                "abi_version": abi,
+                "l1_supported": caps.supports_tier(IsolationLevel::L1),
+                "lolbin_denied": matches!(lolbin.decision, Decision::Deny { .. }),
+                "argv_shield_denied": matches!(wrapper.decision, Decision::Deny { .. }),
+                "ssrf_denied": matches!(ssrf.decision, Decision::Deny { .. }),
+                "cert_subtree_revoked": subtree_blocked,
+                "sandbox_spawn_ok": sandbox_spawn_ok,
+                "sandbox_exit_code": sandbox_exit_code,
+                "merkle_inclusion_verified": merkle_ok,
+                "tamper_detected": tamper_detected,
+                "merkle_root_hex": hex::encode(tree.root()),
+            }))?
+        );
+    } else {
+        println!(
+            "Wardline Demo OK distro={} abi={} lolbin_denied={} argv_denied={} ssrf_denied={} cert_subtree_revoked={} sandbox_spawn_ok={} sandbox_exit_code={} merkle_ok={} tamper_detected={}",
+            arch.distro_tag(),
+            abi,
+            matches!(lolbin.decision, Decision::Deny { .. }),
+            matches!(wrapper.decision, Decision::Deny { .. }),
+            matches!(ssrf.decision, Decision::Deny { .. }),
+            subtree_blocked,
+            sandbox_spawn_ok,
+            sandbox_exit_code,
+            merkle_ok,
+            tamper_detected
+        );
+    }
+    Ok(())
+}
+
+fn main() {
+    match run_main() {
+        Ok(()) => {
+            flush_stdio();
+            std::process::exit(EXIT_OK);
+        }
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            flush_stdio();
+            std::process::exit(EXIT_RUNTIME_ERROR);
+        }
+    }
+}
+
+fn run_main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Doctor { json } => handle_doctor(json)?,
+        Commands::Run {
+            policy,
+            pipe,
+            base_dir,
+            state_dir,
+            ticket,
+            root_pubkey,
+            cert,
+            holder_key,
+            seal_key,
+            revocation_file,
+            isolation,
+            dry_run,
+            unsafe_no_isolation,
+            allow_workspace_control_files,
+            learn,
+            learn_out,
+            json,
+            executable,
+            args,
+        } => {
+            if let Some(CliIsolation::Unisolated) = isolation {
+                if !unsafe_no_isolation {
+                    bail!("--isolation unisolated is forbidden unless --unsafe-no-isolation is explicitly set");
+                }
+            }
+            let compiled = CompiledPolicy::from_toml_str(&std::fs::read_to_string(&policy)?)?;
+            if !allow_workspace_control_files {
+                reject_control_files_in_workspace(&policy, base_dir.as_deref(), &compiled)?;
+                if let Some(ref cp) = cert {
+                    reject_control_file_in_workspace("cert", cp, base_dir.as_deref(), &compiled)?;
+                }
+                if let Some(ref hk) = holder_key {
+                    reject_control_file_in_workspace(
+                        "holder-key",
+                        hk,
+                        base_dir.as_deref(),
+                        &compiled,
+                    )?;
+                }
+                if let Some(ref rf) = revocation_file {
+                    reject_control_file_in_workspace(
+                        "revocation-file",
+                        rf,
+                        base_dir.as_deref(),
+                        &compiled,
+                    )?;
+                }
+            }
+            let baseline_manifest = compiled.manifest.clone();
+
+            if learn {
+                let mut rec = LearnRecorder::default();
+                rec.record_executable(&executable, &args);
+                let diff = rec.render_toml_diff(Some(&baseline_manifest));
+                if let Some(ref out_p) = learn_out {
+                    std::fs::write(out_p, &diff)?;
+                } else {
+                    eprintln!("{diff}");
+                }
+            }
+
+            if dry_run {
+                let resolved = resolve_exec_for_eval(&executable);
+                let binary_info = inspect_binary_file(&resolved).ok();
+                let pe_class = binary_info
+                    .as_ref()
+                    .map(|b| b.to_pe_class())
+                    .unwrap_or(PeClass::NotPe);
+                let explained = evaluate_action_explained(
+                    &compiled,
+                    &ActionRequest::ProcessExec {
+                        executable: resolved.to_string_lossy().into_owned(),
+                        args,
+                    },
+                    Some(ExecContext {
+                        host_os: TargetOs::host(),
+                        host_arch: TargetArch::host(),
+                        pe_class,
+                        binary_info,
+                    }),
+                );
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&explained)?);
+                } else {
+                    println!(
+                        "dry_run decision={:?} rule={} unwrapped={:?}",
+                        explained.decision, explained.matched_rule, explained.unwrapped_executable
+                    );
+                    if let Some(ref h) = explained.remediation {
+                        println!("Remediation: {h}");
+                    }
+                }
+                match explained.decision {
+                    Decision::Allow => return Ok(()),
+                    Decision::RequireApproval { .. } => {
+                        flush_stdio();
+                        std::process::exit(EXIT_APPROVAL_REQUIRED);
+                    }
+                    Decision::Deny { .. } => {
+                        flush_stdio();
+                        std::process::exit(EXIT_DENIED);
+                    }
+                }
+            }
+
+            if let Some(cli_iso) = isolation {
+                let iso: IsolationLevel = cli_iso.into();
+                if iso != IsolationLevel::Unisolated {
+                    let caps = probe_capabilities()
+                        .map_err(|rc| anyhow::anyhow!("capability probe failed rc={rc}"))?;
+                    select_backend_for_tier_configured(
+                        iso,
+                        &caps,
+                        None,
+                        compiled
+                            .manifest
+                            .execution
+                            .allow_degraded_linux_l1_without_userns,
+                    )?;
+                }
+            }
+
+            let cert_chain = load_cert_optional(cert.as_deref())?;
+            let base_req = GuardRequest::RunTool {
+                executable,
+                args,
+                working_dir: None,
+                env_overrides: Vec::new(),
+                cert_chain: cert_chain.clone(),
+                approval_ticket_id: ticket,
+            };
+            let req = maybe_wrap_authenticated_request(
+                base_req,
+                cert_chain.as_ref(),
+                holder_key.as_deref(),
+            )?;
+            let resp = if let Some(pipe_name) = pipe {
+                send_pipe_request(&pipe_name, &req)?
+            } else {
+                let mut engine = init_guard_engine(GuardInitOptions {
+                    policy_path: &policy,
+                    base_dir: base_dir.as_deref(),
+                    state_dir: state_dir.as_deref(),
+                    root_pubkey_hex: root_pubkey.as_deref(),
+                    require_cert: cert.is_some() || root_pubkey.is_some(),
+                    require_holder_pop: holder_key.is_some(),
+                    seal_key_hex: seal_key.as_deref(),
+                    revocation_file: revocation_file.as_deref(),
+                })?;
+                if let Some(cli_iso) = isolation {
+                    engine.set_isolation_override(cli_iso.into());
+                }
+                engine.handle_request(req)
+            };
+            print_guard_response(resp, json)?;
+        }
+        Commands::Fetch {
+            policy,
+            pipe,
+            base_dir,
+            state_dir,
+            method,
+            grant,
+            headers,
+            body,
+            ticket,
+            root_pubkey,
+            cert,
+            holder_key,
+            seal_key,
+            revocation_file,
+            allow_workspace_control_files,
+            json,
+            url,
+        } => {
+            if pipe.is_none() && !allow_workspace_control_files {
+                let compiled = CompiledPolicy::from_toml_str(&std::fs::read_to_string(&policy)?)?;
+                reject_control_files_in_workspace(&policy, base_dir.as_deref(), &compiled)?;
+                if let Some(ref cp) = cert {
+                    reject_control_file_in_workspace("cert", cp, base_dir.as_deref(), &compiled)?;
+                }
+                if let Some(ref hk) = holder_key {
+                    reject_control_file_in_workspace(
+                        "holder-key",
+                        hk,
+                        base_dir.as_deref(),
+                        &compiled,
+                    )?;
+                }
+                if let Some(ref rf) = revocation_file {
+                    reject_control_file_in_workspace(
+                        "revocation-file",
+                        rf,
+                        base_dir.as_deref(),
+                        &compiled,
+                    )?;
+                }
+            }
+            let parsed_hdrs = parse_headers(&headers)?;
+            let body_b64 = body.map(|b| B64.encode(b.as_bytes()));
+            let cert_chain = load_cert_optional(cert.as_deref())?;
+            let base_req = GuardRequest::HttpFetch {
+                method: method.into(),
+                url,
+                headers: parsed_hdrs,
+                body_b64,
+                grant_id: grant,
+                timeout_ms: None,
+                cert_chain: cert_chain.clone(),
+                approval_ticket_id: ticket,
+            };
+            let req = maybe_wrap_authenticated_request(
+                base_req,
+                cert_chain.as_ref(),
+                holder_key.as_deref(),
+            )?;
+            let resp = if let Some(pipe_name) = pipe {
+                send_pipe_request(&pipe_name, &req)?
+            } else {
+                let mut engine = init_guard_engine(GuardInitOptions {
+                    policy_path: &policy,
+                    base_dir: base_dir.as_deref(),
+                    state_dir: state_dir.as_deref(),
+                    root_pubkey_hex: root_pubkey.as_deref(),
+                    require_cert: cert.is_some() || root_pubkey.is_some(),
+                    require_holder_pop: holder_key.is_some(),
+                    seal_key_hex: seal_key.as_deref(),
+                    revocation_file: revocation_file.as_deref(),
+                })?;
+                engine.handle_request(req)
+            };
+            print_guard_response(resp, json)?;
+        }
+        Commands::CheckNet {
+            policy,
+            method,
+            grant,
+            json,
+            url,
+        } => handle_check_net(policy, method, grant, json, url)?,
+        Commands::Policy(cmd) => handle_policy(cmd)?,
+        Commands::Cert(cmd) => handle_cert(cmd)?,
+        Commands::Vault(cmd) => handle_vault(cmd)?,
+        Commands::Approve(cmd) => handle_approve(cmd)?,
+        Commands::Audit(cmd) => handle_audit(cmd)?,
+        Commands::Panic {
+            log,
+            reason,
+            seal_key,
+            json,
+        } => handle_panic(log, reason, seal_key, json)?,
+        Commands::Image(cmd) => handle_image(cmd)?,
+        Commands::GuardServe {
+            policy,
+            pipe,
+            base_dir,
+            state_dir,
+            root_pubkey,
+            require_cert,
+            require_holder_pop,
+            seal_key,
+            revocation_file,
+            background,
+            allow_workspace_control_files,
+        } => {
+            if !allow_workspace_control_files {
+                let compiled = CompiledPolicy::from_toml_str(&std::fs::read_to_string(&policy)?)?;
+                reject_control_files_in_workspace(&policy, base_dir.as_deref(), &compiled)?;
+                if let Some(ref rf) = revocation_file {
+                    reject_control_file_in_workspace(
+                        "revocation-file",
+                        rf,
+                        base_dir.as_deref(),
+                        &compiled,
+                    )?;
+                }
+            }
+            if background {
+                let exe = std::env::current_exe()?;
+                let mut cmd = Command::new(exe);
+                cmd.arg("guard-serve")
+                    .arg("--policy")
+                    .arg(&policy)
+                    .arg("--pipe")
+                    .arg(&pipe);
+                if let Some(ref b) = base_dir {
+                    cmd.arg("--base-dir").arg(b);
+                }
+                if let Some(ref s) = state_dir {
+                    cmd.arg("--state-dir").arg(s);
+                }
+                if let Some(ref pk) = root_pubkey {
+                    cmd.arg("--root-pubkey").arg(pk);
+                }
+                if require_cert {
+                    cmd.arg("--require-cert");
+                }
+                if require_holder_pop {
+                    cmd.arg("--require-holder-pop");
+                }
+                if let Some(ref sk) = seal_key {
+                    cmd.arg("--seal-key").arg(sk);
+                }
+                if let Some(ref rf) = revocation_file {
+                    cmd.arg("--revocation-file").arg(rf);
+                }
+                if allow_workspace_control_files {
+                    cmd.arg("--allow-workspace-control-files");
+                }
+                let child = cmd
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()?;
+                println!("guard_daemon_pid={}", child.id());
+                return Ok(());
+            }
+            let mut engine = init_guard_engine(GuardInitOptions {
+                policy_path: &policy,
+                base_dir: base_dir.as_deref(),
+                state_dir: state_dir.as_deref(),
+                root_pubkey_hex: root_pubkey.as_deref(),
+                require_cert: require_cert || root_pubkey.is_some(),
+                require_holder_pop,
+                seal_key_hex: seal_key.as_deref(),
+                revocation_file: revocation_file.as_deref(),
+            })?;
+            eprintln!("{} serving {}", wardline_guard::guard_banner(), pipe);
+            serve_hardened_pipe(
+                &pipe,
+                &mut engine,
+                Arc::new(AtomicBool::new(false)),
+                None,
+                None,
+            )?;
+        }
+        Commands::Mcp {
+            action,
+            pipe,
+            cert,
+            holder_key,
+            learn,
+            policy,
+            learn_out,
+        } => handle_mcp(action, pipe, cert, holder_key, learn, policy, learn_out)?,
+        Commands::Escrow(cmd) => handle_escrow(cmd)?,
+        Commands::Session(cmd) => handle_session(cmd)?,
+        Commands::Completion { shell } => {
+            let mut cmd = Cli::command();
+            clap_complete::generate(shell, &mut cmd, "wardline", &mut std::io::stdout());
+        }
+        Commands::Demo { json } => handle_demo(json)?,
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_all_core_and_phase2_subcommands() {
+        let cli = Cli::try_parse_from([
+            "wardline",
+            "run",
+            "--policy",
+            "schemas/wardline.v1.toml",
+            "--pipe",
+            r"\\.\pipe\wardline_guard",
+            "--dry-run",
+            "--isolation",
+            "l1.5",
+            "--learn",
+            "--json",
+            "C:\\Windows\\System32\\whoami.exe",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Run {
+                json: true,
+                dry_run: true,
+                learn: true,
+                pipe: Some(_),
+                ..
+            }
+        ));
+
+        for argv in [
+            vec![
+                "wardline",
+                "policy",
+                "show",
+                "--policy",
+                "schemas/wardline.v1.toml",
+                "--json",
+            ],
+            vec![
+                "wardline",
+                "policy",
+                "eval-exec",
+                "--policy",
+                "schemas/wardline.v1.toml",
+                "whoami.exe",
+            ],
+            vec!["wardline", "policy", "schema"],
+            vec!["wardline", "policy", "schema", "generate"],
+            vec![
+                "wardline",
+                "policy",
+                "schema",
+                "check",
+                "schemas/wardline.v1.toml",
+                "--json",
+            ],
+            vec!["wardline", "policy", "generate", "--profile", "strict"],
+            vec![
+                "wardline", "policy", "diff", "old.toml", "new.toml", "--json",
+            ],
+            vec![
+                "wardline",
+                "policy",
+                "reload",
+                "--cert",
+                "c.json",
+                "--holder-key",
+                "h.seed",
+                "--json",
+            ],
+            vec![
+                "wardline",
+                "check-net",
+                "--policy",
+                "schemas/wardline.v1.toml",
+                "https://api.github.com/user",
+            ],
+            vec!["wardline", "cert", "inspect", "--cert", "c.json"],
+            vec!["wardline", "cert", "list", "--state-dir", ".wardline"],
+            vec![
+                "wardline",
+                "cert",
+                "issue",
+                "--seed-file",
+                "root.seed",
+                "--holder-pubkey",
+                "00",
+                "--subject",
+                "org/team-a",
+                "--budget",
+                "4096",
+                "--methods",
+                "GET,HEAD",
+                "--scope",
+                "net:https://api.github.com/**",
+                "--out",
+                "c.json",
+            ],
+            vec![
+                "wardline",
+                "cert",
+                "delegate",
+                "--seed-file",
+                "mid.seed",
+                "--parent",
+                "p.json",
+                "--holder-pubkey",
+                "00",
+                "--subject",
+                "org/team-a/worker",
+                "--budget",
+                "2048",
+                "--methods",
+                "GET",
+                "--scope",
+                "net:GET:https://api.github.com/repos/**",
+                "--out",
+                "child.json",
+            ],
+            vec![
+                "wardline",
+                "cert",
+                "revoke",
+                "--state-dir",
+                ".wardline",
+                "--prefix",
+                "org/team-a",
+                "--reason",
+                "offboarded",
+            ],
+            vec!["wardline", "vault", "rotate", "--state-dir", ".wardline"],
+            vec![
+                "wardline",
+                "vault",
+                "set",
+                "--grant-id",
+                "g",
+                "--host",
+                "api.github.com",
+                "--value-file",
+                "secret.txt",
+            ],
+            vec![
+                "wardline",
+                "vault",
+                "revoke",
+                "--state-dir",
+                ".wardline",
+                "--grant-id",
+                "g",
+                "--json",
+            ],
+            vec!["wardline", "approve", "watch", "--max-polls", "1", "--json"],
+            vec!["wardline", "audit", "keygen", "--json"],
+            vec![
+                "wardline",
+                "audit",
+                "checkpoint",
+                "--log",
+                "a.wlog",
+                "--out-dir",
+                ".",
+                "--json",
+            ],
+            vec![
+                "wardline",
+                "audit",
+                "events",
+                "--log",
+                "a.wlog",
+                "--rule",
+                "execution.deny_lolbins",
+                "--cert",
+                "00000000-0000-0000-0000-000000000001",
+                "--since",
+                "5m",
+                "--until",
+                "1700000000000",
+                "--limit",
+                "5",
+            ],
+            vec!["wardline", "audit", "stats", "--log", "a.wlog", "--json"],
+            vec![
+                "wardline",
+                "audit",
+                "export",
+                "--log",
+                "a.wlog",
+                "--format",
+                "csv",
+                "--event",
+                "exec",
+                "--decision",
+                "deny",
+                "--session-id",
+                "s1",
+                "--rule",
+                "execution.deny_lolbins",
+                "--cert",
+                "00000000-0000-0000-0000-000000000001",
+                "--since",
+                "24h",
+                "--limit",
+                "10",
+            ],
+            vec![
+                "wardline", "audit", "proof", "--log", "a.wlog", "--index", "0",
+            ],
+            vec![
+                "wardline",
+                "audit",
+                "tail",
+                "--log",
+                "a.wlog",
+                "--lines",
+                "10",
+                "--follow",
+                "--max-polls",
+                "2",
+                "--interval-ms",
+                "100",
+                "--since-ms",
+                "1",
+                "--until-ms",
+                "9",
+                "--since",
+                "1h",
+                "--until",
+                "2026-01-02T03:04:05Z",
+                "--seal-pubkey",
+                "00",
+                "--session",
+                "s1",
+                "--action",
+                "exec",
+                "--decision",
+                "deny",
+                "--raw",
+                "--no-color",
+            ],
+            vec![
+                "wardline",
+                "escrow",
+                "begin",
+                "--label",
+                "refactor",
+                "--cert",
+                "c.json",
+                "--holder-key",
+                "h.seed",
+                "--json",
+            ],
+            vec!["wardline", "escrow", "status", "--json"],
+            vec![
+                "wardline",
+                "escrow",
+                "commit",
+                "--cert",
+                "c.json",
+                "--holder-key",
+                "h.seed",
+                "--json",
+            ],
+            vec![
+                "wardline",
+                "escrow",
+                "rollback",
+                "--cert",
+                "c.json",
+                "--holder-key",
+                "h.seed",
+                "--json",
+            ],
+            vec![
+                "wardline",
+                "session",
+                "advance",
+                "--cert",
+                "c.json",
+                "--holder-key",
+                "h.seed",
+                "run",
+                "--json",
+            ],
+            vec!["wardline", "completion", "bash"],
+            vec!["wardline", "completion", "powershell"],
+            vec!["wardline", "panic", "--log", "a.wlog", "--reason", "drill"],
+            vec![
+                "wardline", "image", "verify", "--dir", "img", "--pubkey", "00",
+            ],
+            vec![
+                "wardline",
+                "mcp",
+                "serve",
+                "--pipe",
+                r"\\.\pipe\wardline_guard",
+                "--cert",
+                "c.json",
+                "--holder-key",
+                "h.seed",
+            ],
+            vec!["wardline", "mcp", "--pipe", r"\\.\pipe\wardline_guard"],
+            vec![
+                "wardline",
+                "mcp",
+                "wrap",
+                "--name",
+                "demo",
+                "--allow-unisolated-fallback",
+                "--",
+                "node",
+                "srv.js",
+            ],
+            vec![
+                "wardline",
+                "mcp",
+                "call",
+                "--cert",
+                "c.json",
+                "--holder-key",
+                "h.seed",
+                "wardline_learn",
+                "--args",
+                "{}",
+                "--json",
+            ],
+            vec![
+                "wardline",
+                "mcp",
+                "call",
+                "wardline_learn",
+                "--args-json",
+                "{}",
+                "--json",
+            ],
+            vec!["wardline", "mcp", "servers", "list"],
+            vec![
+                "wardline",
+                "guard-serve",
+                "--policy",
+                "schemas/wardline.v1.toml",
+                "--require-holder-pop",
+                "--allow-workspace-control-files",
+            ],
+            vec![
+                "wardline",
+                "fetch",
+                "--policy",
+                "schemas/wardline.v1.toml",
+                "--holder-key",
+                "h.seed",
+                "--allow-workspace-control-files",
+                "https://api.github.com/user",
+            ],
+            vec!["wardline", "demo", "--json"],
+        ] {
+            assert!(
+                Cli::try_parse_from(argv.clone()).is_ok(),
+                "failed parsing {argv:?}"
+            );
+        }
+
+        let scope = parse_scope_spec("net:api.github.com:/repos").unwrap();
+        assert_eq!(
+            scope,
+            CapabilityScope::Net {
+                host_pattern: "api.github.com".into(),
+                path_prefix: "/repos".into(),
+                methods: Vec::new(),
+            }
+        );
+
+        let url_scope = parse_scope_spec("net:https://api.github.com/**").unwrap();
+        assert_eq!(
+            url_scope,
+            CapabilityScope::Net {
+                host_pattern: "api.github.com".into(),
+                path_prefix: "/".into(),
+                methods: Vec::new(),
+            }
+        );
+
+        let inline_scope =
+            parse_scope_spec("net:GET,HEAD:https://api.github.com/repos/**").unwrap();
+        assert_eq!(
+            inline_scope,
+            CapabilityScope::Net {
+                host_pattern: "api.github.com".into(),
+                path_prefix: "/repos".into(),
+                methods: vec![NetMethod::Get, NetMethod::Head],
+            }
+        );
+
+        let fallback_scope = parse_scope_spec_with_methods(
+            "net:https://api.github.com/v1/**",
+            &[NetMethod::Get, NetMethod::Post],
+        )
+        .unwrap();
+        assert_eq!(
+            fallback_scope,
+            CapabilityScope::Net {
+                host_pattern: "api.github.com".into(),
+                path_prefix: "/v1".into(),
+                methods: vec![NetMethod::Get, NetMethod::Post],
+            }
+        );
+
+        let schema = generate_policy_schema_json();
+        assert_eq!(
+            schema["properties"]["filesystem"]["properties"]["workspace_mode"]["enum"][3],
+            "escrow"
+        );
+        assert!(schema["properties"]["provenance"].is_object());
+    }
+
+    #[test]
+    fn exit_code_classification_for_run_tool_and_mcp_errors() {
+        assert_eq!(
+            run_tool_exit_code(&serde_json::json!({
+                "status": "Ok",
+                "exit_code": 0,
+                "timed_out": false,
+                "oom_killed": false,
+            })),
+            Some(EXIT_OK)
+        );
+        assert_eq!(
+            run_tool_exit_code(&serde_json::json!({
+                "status": "Ok",
+                "exit_code": 42,
+                "timed_out": false,
+                "oom_killed": false,
+            })),
+            Some(42)
+        );
+        assert_eq!(
+            run_tool_exit_code(&serde_json::json!({
+                "status": "TimeoutKilled",
+                "exit_code": 0,
+                "timed_out": true,
+                "oom_killed": false,
+            })),
+            Some(124)
+        );
+        assert_eq!(
+            run_tool_exit_code(&serde_json::json!({
+                "status": "TimeoutKilled",
+                "exit_code": 137,
+                "timed_out": true,
+                "oom_killed": false,
+            })),
+            Some(124)
+        );
+        assert_eq!(
+            run_tool_exit_code(&serde_json::json!({
+                "status": "TimeoutKilled",
+                "exit_code": 0xC000_013Au64,
+                "timed_out": true,
+                "oom_killed": false,
+            })),
+            Some(124)
+        );
+        assert_eq!(
+            run_tool_exit_code(&serde_json::json!({
+                "status": "MemoryLimit",
+                "exit_code": 0,
+                "timed_out": false,
+                "oom_killed": true,
+            })),
+            Some(137)
+        );
+        assert_eq!(
+            run_tool_exit_code(&serde_json::json!({
+                "status": "MemoryLimit",
+                "exit_code": 1,
+                "timed_out": false,
+                "oom_killed": true,
+            })),
+            Some(137)
+        );
+        assert_eq!(
+            run_tool_exit_code(&serde_json::json!({
+                "status": "MemoryLimit",
+                "exit_code": 0xC000_013Au64,
+                "timed_out": false,
+                "oom_killed": true,
+            })),
+            Some(137)
+        );
+        assert_eq!(
+            run_tool_exit_code(&serde_json::json!({
+                "status": "Spawn",
+                "exit_code": 0,
+                "timed_out": false,
+                "oom_killed": false,
+            })),
+            Some(EXIT_RUNTIME_ERROR)
+        );
+        assert_eq!(
+            run_tool_exit_code(&serde_json::json!({"status_code": 200})),
+            None
+        );
+
+        assert_eq!(
+            mcp_tool_error_exit_code(&serde_json::json!({
+                "result": {
+                    "isError": true,
+                    "content": [{ "type": "text", "text": "{\"error_kind\":\"approval_required\"}" }]
+                }
+            })),
+            EXIT_APPROVAL_REQUIRED
+        );
+        assert_eq!(
+            mcp_tool_error_exit_code(&serde_json::json!({
+                "result": {
+                    "isError": true,
+                    "content": [{ "type": "text", "text": "{\"error_kind\":\"denied\"}" }]
+                }
+            })),
+            EXIT_DENIED
+        );
+        assert_eq!(
+            mcp_tool_error_exit_code(&serde_json::json!({
+                "result": {
+                    "isError": true,
+                    "content": [{ "type": "text", "text": "{\"error_kind\":\"runtime_error\"}" }]
+                }
+            })),
+            EXIT_RUNTIME_ERROR
+        );
+    }
+
+    #[test]
+    fn parse_time_spec_ms_supports_epoch_relative_and_rfc3339() {
+        let now_ms = 1_767_323_045_000u64;
+        assert_eq!(
+            parse_time_spec_ms("1700000000000", now_ms).unwrap(),
+            1_700_000_000_000
+        );
+        assert_eq!(parse_time_spec_ms("30s", now_ms).unwrap(), now_ms - 30_000);
+        assert_eq!(
+            parse_time_spec_ms("5m", now_ms).unwrap(),
+            now_ms - 5 * 60_000
+        );
+        assert_eq!(
+            parse_time_spec_ms("24h", now_ms).unwrap(),
+            now_ms - 24 * 3_600_000
+        );
+        assert_eq!(
+            parse_time_spec_ms("7d", now_ms).unwrap(),
+            now_ms - 7 * 86_400_000
+        );
+
+        // 2026-01-02T03:04:05Z == 1767323045000 ms
+        assert_eq!(
+            parse_time_spec_ms("2026-01-02T03:04:05Z", now_ms).unwrap(),
+            1_767_323_045_000
+        );
+        // Fractional milliseconds
+        assert_eq!(
+            parse_time_spec_ms("2026-01-02T03:04:05.25Z", now_ms).unwrap(),
+            1_767_323_045_250
+        );
+        // Positive offset: 08:34:05+05:30 == 03:04:05Z
+        assert_eq!(
+            parse_time_spec_ms("2026-01-02T08:34:05+05:30", now_ms).unwrap(),
+            1_767_323_045_000
+        );
+        // Negative offset: 2026-01-01T22:04:05-05:00 == 2026-01-02T03:04:05Z
+        assert_eq!(
+            parse_time_spec_ms("2026-01-01T22:04:05-05:00", now_ms).unwrap(),
+            1_767_323_045_000
+        );
+        // Leap day 2024-02-29 valid, 2026-02-29 invalid
+        assert!(parse_time_spec_ms("2024-02-29T00:00:00Z", now_ms).is_ok());
+        assert!(parse_time_spec_ms("2026-02-29T00:00:00Z", now_ms).is_err());
+        assert!(parse_time_spec_ms("not-a-time", now_ms).is_err());
+    }
+
+    #[test]
+    fn control_file_firewall_rejects_policy_and_cert_inside_write_root() {
+        let root = std::env::temp_dir().join(format!("wardline_cf_fw_{}", Uuid::new_v4()));
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let outside_policy = root.join("wardline.toml");
+        let inside_policy = workspace.join("wardline.toml");
+        let inside_cert = workspace.join("cert.json");
+        let outside_cert = root.join("cert.json");
+
+        let toml_src = r#"
+version = 1
+name = "cf-firewall-test"
+[execution]
+isolation = "L0"
+[filesystem]
+workspace_read = ["."]
+workspace_write = ["."]
+"#;
+        std::fs::write(&outside_policy, toml_src).unwrap();
+        std::fs::write(&inside_policy, toml_src).unwrap();
+        std::fs::write(&inside_cert, "{}").unwrap();
+        std::fs::write(&outside_cert, "{}").unwrap();
+
+        let compiled = CompiledPolicy::from_toml_str(toml_src).unwrap();
+
+        // Policy & cert outside workspace_write are allowed
+        assert!(
+            reject_control_files_in_workspace(&outside_policy, Some(&workspace), &compiled).is_ok()
+        );
+        assert!(reject_control_file_in_workspace(
+            "cert",
+            &outside_cert,
+            Some(&workspace),
+            &compiled
+        )
+        .is_ok());
+
+        // Policy & cert inside workspace_write are rejected
+        let err = reject_control_files_in_workspace(&inside_policy, Some(&workspace), &compiled)
+            .unwrap_err();
+        assert!(err.to_string().contains("--allow-workspace-control-files"));
+        let cert_err =
+            reject_control_file_in_workspace("cert", &inside_cert, Some(&workspace), &compiled)
+                .unwrap_err();
+        assert!(cert_err.to_string().contains("refusing to load cert"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn operator_cert_loader_supports_json_and_cbor_and_validates_holder_pubkey() {
+        let dir = std::env::temp_dir().join(format!("wardline_op_cert_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let root_auth = CertAuthority::from_seed([0x11u8; 32]);
+        let holder_seed = [0x22u8; 32];
+        let holder_auth = CertAuthority::from_seed(holder_seed);
+        let wrong_seed = [0x33u8; 32];
+
+        let now = unix_now_secs();
+        let chain = root_auth
+            .issue_root(
+                "mcp-op",
+                holder_auth.public_key_bytes(),
+                now,
+                now + 3600,
+                IsolationLevel::L1,
+                None,
+                1,
+                vec![CapabilityScope::FsRead { root: ".".into() }],
+            )
+            .unwrap();
+
+        let json_cert = dir.join("cert.json");
+        let cbor_cert = dir.join("cert.cbor");
+        let holder_seed_path = dir.join("holder.seed");
+        let wrong_seed_path = dir.join("wrong.seed");
+
+        std::fs::write(&json_cert, serde_json::to_vec_pretty(&chain).unwrap()).unwrap();
+        let mut cbor_bytes = Vec::new();
+        ciborium::into_writer(&chain, &mut cbor_bytes).unwrap();
+        std::fs::write(&cbor_cert, &cbor_bytes).unwrap();
+        std::fs::write(&holder_seed_path, hex::encode(holder_seed)).unwrap();
+        std::fs::write(&wrong_seed_path, hex::encode(wrong_seed)).unwrap();
+
+        let (loaded_json, seed_json) =
+            load_operator_cert_and_seed(Some(&json_cert), Some(&holder_seed_path)).unwrap();
+        assert_eq!(loaded_json.unwrap(), chain);
+        assert_eq!(seed_json.unwrap(), holder_seed);
+
+        let (loaded_cbor, seed_cbor) =
+            load_operator_cert_and_seed(Some(&cbor_cert), Some(&holder_seed_path)).unwrap();
+        assert_eq!(loaded_cbor.unwrap(), chain);
+        assert_eq!(seed_cbor.unwrap(), holder_seed);
+
+        let mismatch_err =
+            load_operator_cert_and_seed(Some(&cbor_cert), Some(&wrong_seed_path)).unwrap_err();
+        assert!(mismatch_err
+            .to_string()
+            .contains("does not match leaf WardCert holder_pubkey"));
+
+        let missing_cert_err =
+            load_operator_cert_and_seed(None, Some(&holder_seed_path)).unwrap_err();
+        assert!(missing_cert_err
+            .to_string()
+            .contains("--holder-key requires --cert"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

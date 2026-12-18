@@ -1,0 +1,33 @@
+[package]
+name = "wardline-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description.workspace = true
+
+[[bin]]
+name = "wardline-mcp"
+path = "src/main.rs"
+
+[features]
+default = []
+tls = ["dep:rustls", "dep:rustls-pki-types"]
+
+[dependencies]
+wardline-core.workspace = true
+wardline-policy.workspace = true
+wardline-cert.workspace = true
+wardline-guard.workspace = true
+wardline-sandbox.workspace = true
+wardline-vault.workspace = true
+wardline-log.workspace = true
+base64.workspace = true
+ciborium.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+rustls = { workspace = true, optional = true }
+rustls-pki-types = { workspace = true, optional = true }

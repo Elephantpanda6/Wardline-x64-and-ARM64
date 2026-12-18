@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 240" width="1200" height="240" role="img" aria-label="Wardline Multi-OS x64 and ARM64 Banner">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="55%" stop-color="#111C33"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#818CF8"/>
+    </linearGradient>
+    <linearGradient id="shield" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="240" rx="16" fill="url(#bg)"/>
+  <rect x="0" y="0" width="1200" height="4" fill="url(#accent)"/>
+  <g stroke="#1E293B" stroke-width="1" opacity="0.45">
+    <line x1="0" y1="60" x2="1200" y2="60"/>
+    <line x1="0" y1="120" x2="1200" y2="120"/>
+    <line x1="0" y1="180" x2="1200" y2="180"/>
+    <line x1="200" y1="0" x2="200" y2="240"/>
+    <line x1="1000" y1="0" x2="1000" y2="240"/>
+  </g>
+
+  <!-- Emblem -->
+  <g transform="translate(52, 52)">
+    <path d="M56 4 L104 22 V66 C104 98 82 122 56 132 C30 122 8 98 8 66 V22 Z" fill="#0F172A" stroke="url(#shield)" stroke-width="4"/>
+    <path d="M56 18 L90 31 V64 C90 88 74 107 56 116 C38 107 22 88 22 64 V31 Z" fill="url(#shield)" opacity="0.18"/>
+    <path d="M36 66 L50 80 L78 48" fill="none" stroke="#34D399" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <!-- Title & Subtitle -->
+  <text x="188" y="96" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="40" font-weight="700" fill="#F8FAFC" letter-spacing="-0.5">
+    Wardline <tspan fill="#38BDF8">x64</tspan> <tspan fill="#94A3B8">&amp;</tspan> <tspan fill="#34D399">ARM64</tspan>
+  </text>
+  <text x="188" y="132" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="16" fill="#94A3B8">
+    Zero-Trust Capability Broker, Host-Sealed Vault, Anti-SSRF Egress &amp; Kernel Sandbox (Win / Linux / macOS / FreeBSD)
+  </text>
+
+  <!-- Badges Row -->
+  <g font-family="Consolas, 'Cascadia Code', monospace" font-size="13.5" font-weight="600">
+    <rect x="188" y="160" width="246" height="34" rx="7" fill="#1E293B" stroke="#38BDF8" stroke-opacity="0.5"/>
+    <text x="311" y="182" text-anchor="middle" fill="#E0F2FE">14 Crates (12+1 forbid(unsafe))</text>
+
+    <rect x="448" y="160" width="244" height="34" rx="7" fill="#1E293B" stroke="#34D399" stroke-opacity="0.5"/>
+    <text x="570" y="182" text-anchor="middle" fill="#D1FAE5">Zig C-ABI v4 (8 OSxArch)</text>
+
+    <rect x="706" y="160" width="222" height="34" rx="7" fill="#1E293B" stroke="#60A5FA" stroke-opacity="0.5"/>
+    <text x="817" y="182" text-anchor="middle" fill="#DBEAFE">L0-L2 + CET / PAC / BTI</text>
+
+    <rect x="942" y="160" width="214" height="34" rx="7" fill="#1E293B" stroke="#A78BFA" stroke-opacity="0.5"/>
+    <text x="1049" y="182" text-anchor="middle" fill="#EDE9FE">Ed25519 + BLAKE3 Merkle</text>
+  </g>
+</svg>

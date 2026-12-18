@@ -1,0 +1,23 @@
+[package]
+name = "wardline-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description.workspace = true
+
+[dependencies]
+wardline-core.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+serde.workspace = true
+blake3.workspace = true
+hex.workspace = true
+uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+chacha20poly1305.workspace = true
+rand.workspace = true
+libc.workspace = true

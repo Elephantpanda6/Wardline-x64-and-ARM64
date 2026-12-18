@@ -1,0 +1,63 @@
+name: Security Scan
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "0 6 * * 1"
+
+jobs:
+  clippy-and-invariants:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, windows-11-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Formatting check (Linux)
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
+      - name: Zig tests & 8-target engine build
+        run: |
+          zig build common-tests
+          zig build all-engines
+      - name: Clippy (-D warnings, default + pure-Rust TLS)
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p wardline-mcp --features tls --all-targets -- -D warnings
+      - name: Enable unprivileged user namespaces (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sysctl kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || true
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: Workspace, I1-I8 invariants & TLS tests
+        run: |
+          cargo test --workspace -- --test-threads=1
+          cargo test -p wardline-mcp --features tls -- --test-threads=1
+      - name: Fuzz targets compile check (Linux)
+        if: runner.os == 'Linux'
+        run: cargo check --manifest-path fuzz/Cargo.toml
+
+  supply-chain:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}

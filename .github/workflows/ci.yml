@@ -1,0 +1,360 @@
+name: Wardline Multi-OS & Multi-Arch CI
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  zig-engines-cross:
+    name: Zig 8-Target (4-OS x 2-Arch) Engine Cross-Build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Cross-compile all 8 Win/Linux/macOS/FreeBSD (x64 + ARM64) engines
+        run: |
+          zig build all-engines
+          zig build common-tests
+
+  win-x64:
+    name: Windows 11 x64 Native Build & Test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Build & test Zig engines
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          zig build all-engines
+          zig build test
+      - name: Cargo clippy (default + pure-Rust TLS)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p wardline-mcp --features tls --all-targets -- -D warnings
+      - name: Full workspace & TLS tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --workspace -- --test-threads=1
+          cargo test -p wardline-mcp --features tls -- --test-threads=1
+      - name: Build release binaries & verify 4-SDK live contract
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --release --bins
+          python clients/contract_test_all.py --wardline-bin target/release/wardline.exe
+
+  win-arm64-cross:
+    name: Windows ARM64 Cross-Build & Clippy
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-msvc,aarch64-pc-windows-gnullvm
+          components: clippy
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Build Zig engines & run common Zig tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          zig build all-engines
+          zig build test
+      - name: Clippy Workspace (aarch64-pc-windows-msvc, default + pure-Rust TLS)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo clippy --target aarch64-pc-windows-msvc --workspace --all-targets -- -D warnings
+          cargo clippy --target aarch64-pc-windows-msvc -p wardline-mcp --features tls --all-targets -- -D warnings
+      - name: Run host pure-Rust core/policy/cert tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test -p wardline-core -p wardline-policy -p wardline-cert -- -q
+
+  win-arm64-native:
+    name: Windows 11 ARM64 Native Test Suite
+    runs-on: windows-11-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Zig tests & engine build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          zig build all-engines
+          zig build test
+      - name: Cargo clippy & full live workspace + TLS tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p wardline-mcp --features tls --all-targets -- -D warnings
+          cargo test --workspace -- --test-threads=1
+          cargo test -p wardline-mcp --features tls -- --test-threads=1
+          cargo build --release --bins
+          python clients/contract_test_all.py --wardline-bin target/release/wardline.exe
+
+  linux-x64:
+    name: Linux x64 Native Build, Fuzz Check & Test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+      - name: Build & test Linux x64 Zig engine
+        run: |
+          zig build linux-x64
+          zig build test
+      - name: Cargo clippy (default + pure-Rust TLS)
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p wardline-mcp --features tls --all-targets -- -D warnings
+      - name: Enable unprivileged user namespaces for live Linux sandbox tests
+        run: |
+          sysctl kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || true
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: Full workspace & TLS tests
+        run: |
+          cargo test --workspace -- --test-threads=1
+          cargo test -p wardline-mcp --features tls -- --test-threads=1
+      - name: Check all 11 fuzz targets compile
+        run: cargo check --manifest-path fuzz/Cargo.toml
+      - name: Build release binaries & verify 4-SDK live contract
+        run: |
+          cargo build --release --bins
+          python3 clients/contract_test_all.py --wardline-bin target/release/wardline
+
+  linux-arm64-native:
+    name: Linux ARM64 Native Build, Fuzz Check & Test
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+      - name: Build & test Linux ARM64 Zig engine
+        run: |
+          zig build linux-arm64
+          zig build test
+      - name: Cargo clippy (default + pure-Rust TLS)
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p wardline-mcp --features tls --all-targets -- -D warnings
+      - name: Enable unprivileged user namespaces for live Linux sandbox tests
+        run: |
+          sysctl kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || true
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: Full workspace & TLS tests
+        run: |
+          cargo test --workspace -- --test-threads=1
+          cargo test -p wardline-mcp --features tls -- --test-threads=1
+      - name: Check all 11 fuzz targets compile
+        run: cargo check --manifest-path fuzz/Cargo.toml
+      - name: Build release binaries & verify 4-SDK live contract
+        run: |
+          cargo build --release --bins
+          python3 clients/contract_test_all.py --wardline-bin target/release/wardline
+
+  macos-arm64-and-x64:
+    name: macOS Apple Silicon Native & x64 Cross-Clippy
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+          components: clippy
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Build macOS ARM64 & x64 Zig engines and cross-clippy x86_64-apple-darwin
+        run: |
+          zig build macos-arm64
+          zig build macos-x64
+          cargo clippy --target x86_64-apple-darwin --workspace --all-targets -- -D warnings
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p wardline-mcp --features tls --all-targets -- -D warnings
+      - name: Run native Apple Silicon workspace & TLS tests + release build
+        run: |
+          cargo test --workspace -- --test-threads=1
+          cargo test -p wardline-mcp --features tls -- --test-threads=1
+          cargo build --release --bins
+
+  bench-x64:
+    name: Linux x64 Release Performance & RSS Benchmarks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Build & test Linux x64 Zig engine
+        run: |
+          zig build linux-x64
+          zig build test
+      - name: Enable unprivileged user namespaces for live Linux sandbox demo
+        run: |
+          sysctl kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || true
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: Run release microbenchmarks & CLI latency suite
+        run: |
+          chmod +x ./scripts/bench.sh
+          ./scripts/bench.sh 1000
+
+  bench-arm64:
+    name: Linux ARM64 Release Performance & RSS Benchmarks
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Build & test Linux ARM64 Zig engine
+        run: |
+          zig build linux-arm64
+          zig build test
+      - name: Enable unprivileged user namespaces for live Linux sandbox demo
+        run: |
+          sysctl kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || true
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: Run release microbenchmarks & CLI latency suite
+        run: |
+          chmod +x ./scripts/bench.sh
+          ./scripts/bench.sh 1000
+
+  tier1-gvisor:
+    name: Linux Tier 1.5 gVisor (runsc) Probe & Tests (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            os: ubuntu-latest
+            zig_target: linux-x64
+          - arch: arm64
+            os: ubuntu-24.04-arm
+            zig_target: linux-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Install gVisor runsc runtime
+        run: |
+          set -euo pipefail
+          command -v zstd >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq zstd)
+          ARCH=$(uname -m)
+          URL="https://storage.googleapis.com/gvisor/releases/release/latest/${ARCH}"
+          curl -fsSL "${URL}/gvisor.tar.zstd" -o /tmp/gvisor.tar.zstd
+          curl -fsSL "${URL}/gvisor.tar.zstd.sha512" -o /tmp/gvisor.tar.zstd.sha512
+          (cd /tmp && sha512sum -c gvisor.tar.zstd.sha512)
+          sudo tar --zstd -xf /tmp/gvisor.tar.zstd -C /usr/local/bin
+          sudo chmod a+rx /usr/local/bin/runsc
+          rm -f /tmp/gvisor.tar.zstd /tmp/gvisor.tar.zstd.sha512
+          runsc --version
+      - name: Build Linux Zig engine
+        run: zig build ${{ matrix.zig_target }}
+      - name: Enable unprivileged user namespaces
+        run: |
+          sysctl kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || true
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: Probe doctor --json & run l15_gvisor tests
+        run: |
+          set -euo pipefail
+          DOCTOR_JSON=$(cargo run --release --bin wardline -- doctor --json)
+          echo "$DOCTOR_JSON"
+          python3 -c 'import json, sys; d = json.loads(sys.argv[1]); assert d.get("runsc_version"), f"missing runsc_version: {d}"' "$DOCTOR_JSON"
+          cargo test -p wardline-sandbox l15_gvisor -- --nocapture
+          cargo test -p wardline-sandbox --test live_vm gvisor -- --nocapture
+
+  tier2-firecracker:
+    name: Linux Tier 2 Firecracker & Jailer Probe & Tests (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            os: ubuntu-latest
+            zig_target: linux-x64
+          - arch: arm64
+            os: ubuntu-24.04-arm
+            zig_target: linux-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Install Firecracker and Jailer v1.10.1
+        run: |
+          set -euo pipefail
+          ARCH=$(uname -m)
+          VER="v1.10.1"
+          curl -fsSL "https://github.com/firecracker-microvm/firecracker/releases/download/${VER}/firecracker-${VER}-${ARCH}.tgz" -o /tmp/firecracker.tgz
+          tar -xzf /tmp/firecracker.tgz -C /tmp
+          sudo install -m 0755 "/tmp/release-${VER}-${ARCH}/firecracker-${VER}-${ARCH}" /usr/local/bin/firecracker
+          sudo install -m 0755 "/tmp/release-${VER}-${ARCH}/jailer-${VER}-${ARCH}" /usr/local/bin/jailer
+          rm -rf /tmp/firecracker.tgz "/tmp/release-${VER}-${ARCH}"
+          firecracker --version
+          jailer --version
+      - name: Build Linux Zig engine
+        run: zig build ${{ matrix.zig_target }}
+      - name: Probe doctor --json & run l2_firecracker tests
+        run: |
+          set -euo pipefail
+          DOCTOR_JSON=$(cargo run --release --bin wardline -- doctor --json)
+          echo "$DOCTOR_JSON"
+          python3 -c 'import json, sys; d = json.loads(sys.argv[1]); assert d.get("firecracker_version"), f"missing firecracker_version: {d}"' "$DOCTOR_JSON"
+          cargo test -p wardline-sandbox l2_firecracker -- --nocapture
+          cargo test -p wardline-sandbox --test live_vm firecracker -- --nocapture

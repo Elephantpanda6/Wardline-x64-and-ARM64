@@ -1,0 +1,1056 @@
+#![forbid(unsafe_code)]
+
+pub mod learn;
+pub mod registry;
+#[cfg(feature = "tls")]
+pub mod tls;
+pub mod wrap;
+
+use std::io::{BufRead, Write};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use uuid::Uuid;
+use wardline_cert::{CertAuthority, WardCertChain};
+use wardline_core::NetMethod;
+use wardline_guard::pipe_server::send_pipe_request;
+use wardline_guard::protocol::{compute_request_pop_digest, GuardRequest, GuardResponse};
+use wardline_policy::{PolicyManifest, SessionPhase};
+
+use crate::learn::LearnRecorder;
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub const MAX_RPC_FRAME_BYTES: usize = 1024 * 1024;
+pub const MAX_RPC_ID_LEN: usize = 256;
+
+/// Reads a single newline-delimited UTF-8 frame bounded strictly to `max_bytes`.
+/// Prevents unbounded memory allocation DoS on malformed streams without newlines.
+pub fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(nl_pos) = avail.iter().position(|&b| b == b'\n') {
+            if buf.len() + nl_pos > max_bytes {
+                let to_consume = nl_pos + 1;
+                reader.consume(to_consume);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("line exceeds bounded frame limit of {max_bytes} bytes"),
+                ));
+            }
+            buf.extend_from_slice(&avail[..nl_pos]);
+            reader.consume(nl_pos + 1);
+            break;
+        }
+        let chunk_len = avail.len();
+        if buf.len() + chunk_len > max_bytes {
+            reader.consume(chunk_len);
+            // Drain remaining bytes until newline or EOF so caller stream stays aligned.
+            loop {
+                let rest = reader.fill_buf()?;
+                if rest.is_empty() {
+                    break;
+                }
+                if let Some(p) = rest.iter().position(|&b| b == b'\n') {
+                    reader.consume(p + 1);
+                    break;
+                }
+                let n = rest.len();
+                reader.consume(n);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("line exceeds bounded frame limit of {max_bytes} bytes"),
+            ));
+        }
+        buf.extend_from_slice(avail);
+        reader.consume(chunk_len);
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+pub fn server_name() -> &'static str {
+    "wardline-mcp"
+}
+
+pub trait GuardTransport {
+    fn send(&mut self, req: GuardRequest) -> Result<GuardResponse, String>;
+}
+
+pub struct NamedPipeTransport {
+    pipe_name: String,
+}
+
+impl NamedPipeTransport {
+    pub fn new(pipe_name: impl Into<String>) -> Self {
+        Self {
+            pipe_name: pipe_name.into(),
+        }
+    }
+}
+
+impl GuardTransport for NamedPipeTransport {
+    fn send(&mut self, req: GuardRequest) -> Result<GuardResponse, String> {
+        send_pipe_request(&self.pipe_name, &req)
+            .map_err(|e| format!("pipe request failed '{}': {e}", self.pipe_name))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct JsonRpcRequest {
+    jsonrpc: String,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum JsonRpcResponse {
+    Ok {
+        jsonrpc: &'static str,
+        id: Value,
+        result: Value,
+    },
+    Err {
+        jsonrpc: &'static str,
+        id: Value,
+        error: JsonRpcError,
+    },
+}
+
+#[derive(Debug, Serialize)]
+struct JsonRpcError {
+    code: i32,
+    message: String,
+}
+
+fn rpc_ok(id: Value, result: Value) -> Value {
+    serde_json::to_value(JsonRpcResponse::Ok {
+        jsonrpc: "2.0",
+        id,
+        result,
+    })
+    .unwrap_or_default()
+}
+
+fn rpc_err(id: Value, code: i32, message: impl Into<String>) -> Value {
+    serde_json::to_value(JsonRpcResponse::Err {
+        jsonrpc: "2.0",
+        id,
+        error: JsonRpcError {
+            code,
+            message: message.into(),
+        },
+    })
+    .unwrap_or_default()
+}
+
+fn is_valid_rpc_id(id: &Value) -> bool {
+    match id {
+        Value::Null | Value::Number(_) => true,
+        Value::String(s) => s.len() <= MAX_RPC_ID_LEN,
+        Value::Bool(_) | Value::Array(_) | Value::Object(_) => false,
+    }
+}
+
+fn tool_catalog() -> Value {
+    json!({
+        "tools": [
+            {
+                "name": "wardline_exec",
+                "description": "Execute a native binary inside Wardline L0/L1/L1.5/L2 OS kernel isolation with policy, architecture, and resource enforcement.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["executable"],
+                    "properties": {
+                        "executable": { "type": "string" },
+                        "args": { "type": "array", "items": { "type": "string" } },
+                        "working_dir": { "type": "string" },
+                        "env_overrides": {
+                            "type": "array",
+                            "items": { "type": "array", "items": { "type": "string" }, "minItems": 2, "maxItems": 2 }
+                        },
+                        "cert_chain": { "type": "object" },
+                        "approval_ticket_id": { "type": "string" }
+                    }
+                }
+            },
+            {
+                "name": "wardline_fetch",
+                "description": "Perform an SSRF-pinned pure-Rust TLS HTTPS/HTTP request through the host proxy with optional destination-bound vault credential injection and output secret scrubbing.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["method", "url"],
+                    "properties": {
+                        "method": { "type": "string", "enum": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"] },
+                        "url": { "type": "string" },
+                        "headers": {
+                            "type": "array",
+                            "items": { "type": "array", "items": { "type": "string" }, "minItems": 2, "maxItems": 2 }
+                        },
+                        "body": { "type": "string" },
+                        "body_b64": { "type": "string" },
+                        "grant_id": { "type": "string" },
+                        "timeout_ms": { "type": "integer" },
+                        "cert_chain": { "type": "object" },
+                        "approval_ticket_id": { "type": "string" }
+                    }
+                }
+            },
+            {
+                "name": "wardline_fs_read",
+                "description": "Read a workspace file via the host symlink/reparse-safe file broker (optionally returning an opaque capability handle).",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["path"],
+                    "properties": {
+                        "path": { "type": "string" },
+                        "max_bytes": { "type": "integer" },
+                        "as_opaque_handle": { "type": "boolean" },
+                        "allowed_hosts": { "type": "array", "items": { "type": "string" } },
+                        "allow_fs_write": { "type": "boolean" },
+                        "cert_chain": { "type": "object" }
+                    }
+                }
+            },
+            {
+                "name": "wardline_fs_write",
+                "description": "Write a workspace file via the host symlink/reparse-safe file broker (supports CoW escrow and durable approval gating).",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["path"],
+                    "properties": {
+                        "path": { "type": "string" },
+                        "content": { "type": "string" },
+                        "content_b64": { "type": "string" },
+                        "append": { "type": "boolean" },
+                        "cert_chain": { "type": "object" },
+                        "approval_ticket_id": { "type": "string" }
+                    }
+                }
+            },
+            {
+                "name": "wardline_learn",
+                "description": "Inspect active host OS/architecture capabilities, sandbox isolation settings, and permitted capability roots/destinations (zero secret values exposed).",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "wardline_provenance_status",
+                "description": "Inspect current PE-OCH provenance taint label, session phase, opaque handle count, and escrow state.",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "wardline_session_advance",
+                "description": "Monotonically advance the guard session phase (setup -> run; never reversible).",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["target_phase"],
+                    "properties": {
+                        "target_phase": { "type": "string", "enum": ["setup", "run"] },
+                        "cert_chain": { "type": "object" }
+                    }
+                }
+            },
+            {
+                "name": "wardline_opaque_mint",
+                "description": "Mint a sink-confined opaque capability handle backed by host-held confidential bytes.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["content_b64"],
+                    "properties": {
+                        "content_b64": { "type": "string" },
+                        "allowed_hosts": { "type": "array", "items": { "type": "string" } },
+                        "allow_fs_write": { "type": "boolean" },
+                        "ttl_secs": { "type": "integer" },
+                        "cert_chain": { "type": "object" }
+                    }
+                }
+            },
+            {
+                "name": "wardline_opaque_inspect",
+                "description": "Inspect metadata of an active opaque capability handle without revealing its underlying bytes.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["handle"],
+                    "properties": { "handle": { "type": "string" } }
+                }
+            },
+            {
+                "name": "wardline_escrow_begin",
+                "description": "Begin a Copy-on-Write shadow workspace escrow transaction.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "label": { "type": "string" },
+                        "cert_chain": { "type": "object" }
+                    }
+                }
+            },
+            {
+                "name": "wardline_escrow_status",
+                "description": "Inspect the active CoW escrow transaction status and workspace diff.",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "wardline_escrow_commit",
+                "description": "Commit the active CoW escrow shadow workspace back to host workspace after re-validating policy and approvals.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "approval_ticket_id": { "type": "string" },
+                        "cert_chain": { "type": "object" }
+                    }
+                }
+            },
+            {
+                "name": "wardline_escrow_rollback",
+                "description": "Discard the active CoW escrow shadow workspace leaving host files untouched.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "cert_chain": { "type": "object" }
+                    }
+                }
+            },
+            {
+                "name": "wardline_policy_reload",
+                "description": "Trigger fail-closed hot-reload of the guard policy manifest preserving operator_forbid monotonicity.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "cert_chain": { "type": "object" }
+                    }
+                }
+            }
+        ]
+    })
+}
+
+fn tool_catalog_for(operator_bound_cert: bool) -> Value {
+    let mut catalog = tool_catalog();
+    if operator_bound_cert {
+        if let Some(tools) = catalog.get_mut("tools").and_then(Value::as_array_mut) {
+            for tool in tools {
+                if let Some(props) = tool
+                    .get_mut("inputSchema")
+                    .and_then(|s| s.get_mut("properties"))
+                    .and_then(Value::as_object_mut)
+                {
+                    props.remove("cert_chain");
+                }
+            }
+        }
+    }
+    catalog
+}
+
+#[derive(Deserialize)]
+struct ExecArgs {
+    executable: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    working_dir: Option<String>,
+    #[serde(default)]
+    env_overrides: Vec<(String, String)>,
+    #[serde(default)]
+    cert_chain: Option<WardCertChain>,
+    #[serde(default)]
+    approval_ticket_id: Option<Uuid>,
+}
+
+#[derive(Deserialize)]
+struct FetchArgs {
+    method: String,
+    url: String,
+    #[serde(default)]
+    headers: Vec<(String, String)>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    body_b64: Option<String>,
+    #[serde(default)]
+    grant_id: Option<String>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+    #[serde(default)]
+    cert_chain: Option<WardCertChain>,
+    #[serde(default)]
+    approval_ticket_id: Option<Uuid>,
+}
+
+#[derive(Deserialize)]
+struct ReadArgs {
+    path: String,
+    #[serde(default)]
+    max_bytes: Option<usize>,
+    #[serde(default)]
+    as_opaque_handle: bool,
+    #[serde(default)]
+    allowed_hosts: Vec<String>,
+    #[serde(default)]
+    allow_fs_write: Option<bool>,
+    #[serde(default)]
+    cert_chain: Option<WardCertChain>,
+}
+
+#[derive(Deserialize)]
+struct WriteArgs {
+    path: String,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    content_b64: Option<String>,
+    #[serde(default)]
+    append: bool,
+    #[serde(default)]
+    cert_chain: Option<WardCertChain>,
+    #[serde(default)]
+    approval_ticket_id: Option<Uuid>,
+}
+
+fn parse_method(m: &str) -> Result<NetMethod, String> {
+    match m.trim().to_ascii_uppercase().as_str() {
+        "GET" => Ok(NetMethod::Get),
+        "HEAD" => Ok(NetMethod::Head),
+        "POST" => Ok(NetMethod::Post),
+        "PUT" => Ok(NetMethod::Put),
+        "PATCH" => Ok(NetMethod::Patch),
+        "DELETE" => Ok(NetMethod::Delete),
+        other => Err(format!("unsupported HTTP method '{other}'")),
+    }
+}
+
+fn guard_response_to_mcp_tool_result(resp: GuardResponse) -> Value {
+    match resp {
+        GuardResponse::Ok { payload } => json!({
+            "content": [{
+                "type": "text",
+                "text": serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
+            }],
+            "isError": false
+        }),
+        GuardResponse::ApprovalRequired {
+            ticket_id,
+            action_digest_hex,
+            scope_key,
+            reason,
+        } => json!({
+            "content": [{
+                "type": "text",
+                "error_kind": "approval_required",
+                "text": serde_json::to_string_pretty(&json!({
+                    "status": "approval_required",
+                    "error_kind": "approval_required",
+                    "ticket_id": ticket_id,
+                    "action_digest_hex": action_digest_hex,
+                    "scope_key": scope_key,
+                    "reason": reason
+                })).unwrap_or_default()
+            }],
+            "error_kind": "approval_required",
+            "isError": true
+        }),
+        GuardResponse::Denied {
+            reason,
+            remediation,
+        } => json!({
+            "content": [{
+                "type": "text",
+                "error_kind": "denied",
+                "text": match remediation {
+                    Some(hint) => format!("DENIED: {reason}\nRemediation: {hint}"),
+                    None => format!("DENIED: {reason}"),
+                }
+            }],
+            "error_kind": "denied",
+            "isError": true
+        }),
+        GuardResponse::Error { code, message } => json!({
+            "content": [{
+                "type": "text",
+                "error_kind": "runtime_error",
+                "text": format!("ERROR ({code}): {message}")
+            }],
+            "error_kind": "runtime_error",
+            "isError": true
+        }),
+    }
+}
+
+pub struct McpServer<T: GuardTransport> {
+    transport: T,
+    learn: Option<LearnRecorder>,
+    operator_cert: Option<WardCertChain>,
+    holder_authority: Option<CertAuthority>,
+}
+
+impl<T: GuardTransport> McpServer<T> {
+    pub fn new(transport: T) -> Self {
+        Self {
+            transport,
+            learn: None,
+            operator_cert: None,
+            holder_authority: None,
+        }
+    }
+
+    pub fn with_learn(transport: T) -> Self {
+        Self {
+            transport,
+            learn: Some(LearnRecorder::default()),
+            operator_cert: None,
+            holder_authority: None,
+        }
+    }
+
+    pub fn with_operator_cert(
+        mut self,
+        cert: WardCertChain,
+        holder_seed: Option<[u8; 32]>,
+    ) -> Self {
+        self.operator_cert = Some(cert);
+        self.holder_authority = holder_seed.map(CertAuthority::from_seed);
+        self
+    }
+
+    fn attach_operator_cert_and_pop(&self, mut req: GuardRequest) -> Result<GuardRequest, String> {
+        let Some(ref cert) = self.operator_cert else {
+            return Ok(req);
+        };
+        let is_cert_bearing = match &mut req {
+            GuardRequest::RunTool { cert_chain, .. }
+            | GuardRequest::HttpFetch { cert_chain, .. }
+            | GuardRequest::BrokerFileRead { cert_chain, .. }
+            | GuardRequest::BrokerFileWrite { cert_chain, .. }
+            | GuardRequest::OpaqueMint { cert_chain, .. }
+            | GuardRequest::EscrowBegin { cert_chain, .. }
+            | GuardRequest::EscrowCommit { cert_chain, .. }
+            | GuardRequest::EscrowRollback { cert_chain }
+            | GuardRequest::SessionAdvancePhase { cert_chain, .. }
+            | GuardRequest::PolicyReload { cert_chain } => {
+                *cert_chain = Some(cert.clone());
+                true
+            }
+            GuardRequest::Health
+            | GuardRequest::CapabilityLearn
+            | GuardRequest::ProvenanceStatus
+            | GuardRequest::OpaqueInspect { .. }
+            | GuardRequest::EscrowStatus
+            | GuardRequest::Authenticated { .. } => false,
+        };
+        if !is_cert_bearing {
+            return Ok(req);
+        }
+        if let Some(ref holder) = self.holder_authority {
+            let leaf_cert_id = cert
+                .nodes
+                .last()
+                .map(|n| n.claim.cert_id)
+                .ok_or_else(|| "operator WardCert chain is empty".to_string())?;
+            let digest = compute_request_pop_digest(&req)?;
+            let proof = holder.sign_request_proof(leaf_cert_id, &digest, unix_now_secs());
+            return Ok(GuardRequest::Authenticated {
+                request: Box::new(req),
+                cert_proof: proof,
+            });
+        }
+        Ok(req)
+    }
+
+    pub fn render_learn_diff_toml(&self, baseline: Option<&PolicyManifest>) -> Option<String> {
+        self.learn.as_ref().map(|r| r.render_toml_diff(baseline))
+    }
+
+    fn build_guard_request(&self, tool_name: &str, args: Value) -> Result<GuardRequest, String> {
+        match tool_name {
+            "wardline_exec" => {
+                let a: ExecArgs =
+                    serde_json::from_value(args).map_err(|e| format!("invalid params: {e}"))?;
+                Ok(GuardRequest::RunTool {
+                    executable: a.executable,
+                    args: a.args,
+                    working_dir: a.working_dir,
+                    env_overrides: a.env_overrides,
+                    cert_chain: a.cert_chain,
+                    approval_ticket_id: a.approval_ticket_id,
+                })
+            }
+            "wardline_fetch" => {
+                let a: FetchArgs =
+                    serde_json::from_value(args).map_err(|e| format!("invalid params: {e}"))?;
+                let body_b64 = match (a.body_b64, a.body) {
+                    (Some(b64), _) => Some(b64),
+                    (None, Some(txt)) => Some(B64.encode(txt.as_bytes())),
+                    (None, None) => None,
+                };
+                Ok(GuardRequest::HttpFetch {
+                    method: parse_method(&a.method)?,
+                    url: a.url,
+                    headers: a.headers,
+                    body_b64,
+                    grant_id: a.grant_id,
+                    timeout_ms: a.timeout_ms,
+                    cert_chain: a.cert_chain,
+                    approval_ticket_id: a.approval_ticket_id,
+                })
+            }
+            "wardline_fs_read" => {
+                let a: ReadArgs =
+                    serde_json::from_value(args).map_err(|e| format!("invalid params: {e}"))?;
+                Ok(GuardRequest::BrokerFileRead {
+                    path: a.path,
+                    max_bytes: a.max_bytes,
+                    as_opaque_handle: a.as_opaque_handle,
+                    allowed_hosts: a.allowed_hosts,
+                    allow_fs_write: a.allow_fs_write,
+                    cert_chain: a.cert_chain,
+                })
+            }
+            "wardline_fs_write" => {
+                let a: WriteArgs =
+                    serde_json::from_value(args).map_err(|e| format!("invalid params: {e}"))?;
+                let content_b64 = match (a.content_b64, a.content) {
+                    (Some(b64), _) => b64,
+                    (None, Some(txt)) => B64.encode(txt.as_bytes()),
+                    (None, None) => {
+                        return Err("wardline_fs_write requires 'content' or 'content_b64'".into())
+                    }
+                };
+                Ok(GuardRequest::BrokerFileWrite {
+                    path: a.path,
+                    content_b64,
+                    append: a.append,
+                    cert_chain: a.cert_chain,
+                    approval_ticket_id: a.approval_ticket_id,
+                })
+            }
+            "wardline_learn" => Ok(GuardRequest::CapabilityLearn),
+            "wardline_provenance_status" => Ok(GuardRequest::ProvenanceStatus),
+            "wardline_session_advance" => {
+                let phase = args
+                    .get("target_phase")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "missing 'target_phase'".to_string())?;
+                let target_phase = match phase.to_ascii_lowercase().as_str() {
+                    "setup" => SessionPhase::Setup,
+                    "run" => SessionPhase::Run,
+                    other => return Err(format!("invalid session phase '{other}'")),
+                };
+                let cert_chain = args
+                    .get("cert_chain")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|e| format!("invalid cert_chain: {e}"))?;
+                Ok(GuardRequest::SessionAdvancePhase {
+                    target_phase,
+                    cert_chain,
+                })
+            }
+            "wardline_opaque_mint" => {
+                #[derive(Deserialize)]
+                struct MintArgs {
+                    content_b64: String,
+                    #[serde(default)]
+                    allowed_hosts: Vec<String>,
+                    #[serde(default = "default_true_val")]
+                    allow_fs_write: bool,
+                    #[serde(default)]
+                    ttl_secs: Option<u64>,
+                    #[serde(default)]
+                    cert_chain: Option<WardCertChain>,
+                }
+                fn default_true_val() -> bool {
+                    true
+                }
+                let a: MintArgs =
+                    serde_json::from_value(args).map_err(|e| format!("invalid params: {e}"))?;
+                Ok(GuardRequest::OpaqueMint {
+                    content_b64: a.content_b64,
+                    allowed_hosts: a.allowed_hosts,
+                    allow_fs_write: a.allow_fs_write,
+                    ttl_secs: a.ttl_secs,
+                    cert_chain: a.cert_chain,
+                })
+            }
+            "wardline_opaque_inspect" => {
+                let handle = args
+                    .get("handle")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "missing 'handle'".to_string())?
+                    .to_string();
+                Ok(GuardRequest::OpaqueInspect { handle })
+            }
+            "wardline_escrow_begin" => {
+                let label = args
+                    .get("label")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned);
+                let cert_chain = args
+                    .get("cert_chain")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|e| format!("invalid cert_chain: {e}"))?;
+                Ok(GuardRequest::EscrowBegin { label, cert_chain })
+            }
+            "wardline_escrow_status" => Ok(GuardRequest::EscrowStatus),
+            "wardline_escrow_commit" => {
+                let approval_ticket_id = args
+                    .get("approval_ticket_id")
+                    .and_then(|v| v.as_str())
+                    .map(Uuid::parse_str)
+                    .transpose()
+                    .map_err(|e| format!("invalid approval_ticket_id: {e}"))?;
+                let cert_chain = args
+                    .get("cert_chain")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|e| format!("invalid cert_chain: {e}"))?;
+                Ok(GuardRequest::EscrowCommit {
+                    approval_ticket_id,
+                    cert_chain,
+                })
+            }
+            "wardline_escrow_rollback" => {
+                let cert_chain = args
+                    .get("cert_chain")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|e| format!("invalid cert_chain: {e}"))?;
+                Ok(GuardRequest::EscrowRollback { cert_chain })
+            }
+            "wardline_policy_reload" => {
+                let cert_chain = args
+                    .get("cert_chain")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|e| format!("invalid cert_chain: {e}"))?;
+                Ok(GuardRequest::PolicyReload { cert_chain })
+            }
+            other => Err(format!("unknown tool '{other}'")),
+        }
+    }
+
+    pub fn handle_json_line(&mut self, line: &str) -> Option<Value> {
+        if line.len() > MAX_RPC_FRAME_BYTES {
+            return Some(rpc_err(
+                Value::Null,
+                -32600,
+                format!("JSON-RPC frame exceeds {MAX_RPC_FRAME_BYTES} byte limit"),
+            ));
+        }
+        // Parse as generic Value first so we distinguish absent "id" (notification)
+        // from explicit `"id": null` (valid JSON-RPC 2.0 request requiring a response).
+        let raw_val: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(e) => return Some(rpc_err(Value::Null, -32700, format!("parse error: {e}"))),
+        };
+        let Some(obj) = raw_val.as_object() else {
+            return Some(rpc_err(
+                Value::Null,
+                -32600,
+                "JSON-RPC payload must be an object",
+            ));
+        };
+        let has_id = obj.contains_key("id");
+        let raw_id = obj.get("id").cloned();
+
+        let req: JsonRpcRequest = match serde_json::from_value(raw_val) {
+            Ok(r) => r,
+            Err(e) => {
+                return Some(rpc_err(
+                    raw_id.filter(is_valid_rpc_id).unwrap_or(Value::Null),
+                    -32600,
+                    format!("invalid request: {e}"),
+                ))
+            }
+        };
+        if let Some(ref id_val) = raw_id {
+            if !is_valid_rpc_id(id_val) {
+                return Some(rpc_err(
+                    Value::Null,
+                    -32600,
+                    "JSON-RPC id must be null, number, or string <= 256 bytes",
+                ));
+            }
+        }
+        if req.jsonrpc != "2.0" {
+            let id = raw_id.unwrap_or(Value::Null);
+            return Some(rpc_err(id, -32600, "jsonrpc must be '2.0'"));
+        }
+
+        if !has_id {
+            return None;
+        }
+        let id = raw_id.unwrap_or(Value::Null);
+
+        match req.method.as_str() {
+            "initialize" => Some(rpc_ok(
+                id,
+                json!({
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": { "tools": {} },
+                    "serverInfo": {
+                        "name": server_name(),
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }),
+            )),
+            "ping" => Some(rpc_ok(id, json!({}))),
+            "tools/list" => Some(rpc_ok(id, tool_catalog_for(self.operator_cert.is_some()))),
+            "tools/call" => {
+                let name = match req.params.get("name").and_then(|v| v.as_str()) {
+                    Some(n) => n.to_string(),
+                    None => return Some(rpc_err(id, -32602, "missing tool 'name'")),
+                };
+                let args = req
+                    .params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                if self.operator_cert.is_some()
+                    && args
+                        .as_object()
+                        .is_some_and(|m| m.contains_key("cert_chain"))
+                {
+                    return Some(rpc_ok(
+                        id,
+                        guard_response_to_mcp_tool_result(GuardResponse::denied(
+                            "cert_chain is operator-bound for this session and cannot be overridden by the model",
+                            None,
+                        )),
+                    ));
+                }
+                let guard_req = match self.build_guard_request(&name, args) {
+                    Ok(g) => g,
+                    Err(msg) => return Some(rpc_err(id, -32602, msg)),
+                };
+                let guard_req = match self.attach_operator_cert_and_pop(guard_req) {
+                    Ok(g) => g,
+                    Err(msg) => {
+                        return Some(rpc_ok(
+                            id,
+                            guard_response_to_mcp_tool_result(GuardResponse::Error {
+                                code: "cert_pop_error".into(),
+                                message: msg,
+                            }),
+                        ))
+                    }
+                };
+                if let Some(ref mut rec) = self.learn {
+                    rec.record_guard_request(&guard_req);
+                }
+                let resp = match self.transport.send(guard_req) {
+                    Ok(r) => r,
+                    Err(msg) => GuardResponse::Error {
+                        code: "guard_transport".into(),
+                        message: msg,
+                    },
+                };
+                Some(rpc_ok(id, guard_response_to_mcp_tool_result(resp)))
+            }
+            other => Some(rpc_err(id, -32601, format!("method not found: {other}"))),
+        }
+    }
+
+    pub fn run_stdio_loop<R: BufRead, W: Write>(
+        &mut self,
+        mut reader: R,
+        mut writer: W,
+    ) -> std::io::Result<()> {
+        loop {
+            match read_line_bounded(&mut reader, MAX_RPC_FRAME_BYTES) {
+                Ok(None) => break,
+                Ok(Some(line)) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Some(resp) = self.handle_json_line(trimmed) {
+                        let raw = serde_json::to_string(&resp)
+                            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                        writer.write_all(raw.as_bytes())?;
+                        writer.write_all(b"\n")?;
+                        writer.flush()?;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    let resp = rpc_err(Value::Null, -32600, e.to_string());
+                    let raw = serde_json::to_string(&resp)
+                        .map_err(|se| std::io::Error::new(std::io::ErrorKind::InvalidData, se))?;
+                    writer.write_all(raw.as_bytes())?;
+                    writer.write_all(b"\n")?;
+                    writer.flush()?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::io::Cursor;
+
+    struct MockTransport {
+        seen: Vec<GuardRequest>,
+        replies: VecDeque<GuardResponse>,
+    }
+
+    impl GuardTransport for MockTransport {
+        fn send(&mut self, req: GuardRequest) -> Result<GuardResponse, String> {
+            self.seen.push(req);
+            Ok(self
+                .replies
+                .pop_front()
+                .unwrap_or_else(|| GuardResponse::Error {
+                    code: "empty".into(),
+                    message: "no reply queued".into(),
+                }))
+        }
+    }
+
+    #[test]
+    fn mcp_stdio_loop_handles_handshake_tools_approval_and_errors() {
+        let ticket = Uuid::new_v4();
+        let mock = MockTransport {
+            seen: Vec::new(),
+            replies: VecDeque::from([
+                GuardResponse::Ok {
+                    payload: json!({"policy_name": "p1"}),
+                },
+                GuardResponse::ApprovalRequired {
+                    ticket_id: ticket,
+                    action_digest_hex: "deadbeef".into(),
+                    scope_key: "fs_write:out.txt".into(),
+                    reason: "write gate".into(),
+                },
+                GuardResponse::Denied {
+                    reason: "LOLBin powershell.exe blocked".into(),
+                    remediation: None,
+                },
+            ]),
+        };
+        let mut srv = McpServer::new(mock);
+
+        let input = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"wardline_learn","arguments":{}}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"wardline_fs_write","arguments":{"path":"out.txt","content":"hi"}}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"wardline_exec","arguments":{"executable":"powershell.exe"}}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":6,"method":"nonexistent/method"}"#,
+            "\n",
+        );
+
+        let mut out = Vec::new();
+        srv.run_stdio_loop(Cursor::new(input.as_bytes()), &mut out)
+            .unwrap();
+        let lines: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+
+        assert_eq!(lines.len(), 6);
+        assert_eq!(lines[0]["id"], 1);
+        assert_eq!(lines[0]["result"]["serverInfo"]["name"], "wardline-mcp");
+        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 14);
+        assert_eq!(lines[2]["result"]["isError"], false);
+        assert_eq!(lines[3]["result"]["isError"], true);
+        assert!(lines[3]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&ticket.to_string()));
+        assert_eq!(lines[4]["result"]["isError"], true);
+        assert!(lines[4]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("LOLBin"));
+        assert_eq!(lines[5]["error"]["code"], -32601);
+        assert_eq!(srv.transport.seen.len(), 3);
+    }
+
+    #[test]
+    fn jsonrpc_rejects_oversized_frames_invalid_ids_and_learns() {
+        let mut srv = McpServer::with_learn(MockTransport {
+            seen: Vec::new(),
+            replies: VecDeque::from([GuardResponse::Ok { payload: json!({}) }]),
+        });
+
+        let huge = "x".repeat(MAX_RPC_FRAME_BYTES + 1);
+        let huge_resp = srv.handle_json_line(&huge).unwrap();
+        assert_eq!(huge_resp["error"]["code"], -32600);
+        assert!(huge_resp.get("result").is_none());
+
+        let array_id = r#"{"jsonrpc":"2.0","id":[1,2],"method":"ping"}"#;
+        let bad_id_resp = srv.handle_json_line(array_id).unwrap();
+        assert_eq!(bad_id_resp["error"]["code"], -32600);
+
+        let long_id = format!(
+            r#"{{"jsonrpc":"2.0","id":"{}","method":"ping"}}"#,
+            "a".repeat(300)
+        );
+        assert_eq!(
+            srv.handle_json_line(&long_id).unwrap()["error"]["code"],
+            -32600
+        );
+
+        let notif = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{}}"#;
+        assert!(srv.handle_json_line(notif).is_none());
+
+        // JSON-RPC 2.0 `"id": null` is a valid request and MUST receive a response (not dropped as notification!)
+        let null_id = r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#;
+        let null_resp = srv
+            .handle_json_line(null_id)
+            .expect("null id must get reply");
+        assert_eq!(null_resp["id"], Value::Null);
+        assert!(null_resp.get("result").is_some());
+
+        let learn_call = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"wardline_fs_read","arguments":{"path":"src/main.rs"}}}"#;
+        let call_resp = srv.handle_json_line(learn_call).unwrap();
+        assert!(call_resp.get("result").is_some());
+        assert!(call_resp.get("error").is_none());
+        let diff = srv.render_learn_diff_toml(None).unwrap();
+        assert!(diff.contains("workspace_read"));
+    }
+}

@@ -1,0 +1,17 @@
+[package]
+name = "wardline-log"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description.workspace = true
+
+[dependencies]
+wardline-core.workspace = true
+wardline-platform.workspace = true
+blake3.workspace = true
+ciborium.workspace = true
+ed25519-dalek.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+hex.workspace = true

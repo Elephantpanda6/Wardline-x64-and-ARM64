@@ -1,0 +1,38 @@
+[package]
+name = "wardline-guard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description.workspace = true
+
+[[bin]]
+name = "wardline-guard"
+path = "src/main.rs"
+
+[features]
+default = []
+cedar = ["wardline-policy/cedar"]
+
+[dependencies]
+wardline-core.workspace = true
+wardline-platform.workspace = true
+wardline-policy.workspace = true
+wardline-cert.workspace = true
+wardline-approval.workspace = true
+wardline-log.workspace = true
+wardline-vault.workspace = true
+wardline-egress.workspace = true
+wardline-sandbox.workspace = true
+base64.workspace = true
+blake3.workspace = true
+ciborium.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+hex.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+url.workspace = true
+uuid.workspace = true
+zeroize.workspace = true

@@ -1,0 +1,83 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/wardline-core",
+    "crates/wardline-platform",
+    "crates/wardline-policy",
+    "crates/wardline-cert",
+    "crates/wardline-approval",
+    "crates/wardline-log",
+    "crates/wardline-verify",
+    "crates/wardline-vault",
+    "crates/wardline-egress",
+    "crates/wardline-sandbox",
+    "crates/wardline-guard",
+    "crates/wardline-mcp",
+    "crates/wardline-guest-agent",
+    "crates/wardline-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Elephantpanda6/Wardline-x64-and-ARM64"
+description = "Zero-secret, capability-isolated execution guard for AI agents across x86_64 and ARM64"
+
+[workspace.dependencies]
+wardline-core = { version = "0.1.0", path = "crates/wardline-core" }
+wardline-platform = { version = "0.1.0", path = "crates/wardline-platform" }
+wardline-policy = { version = "0.1.0", path = "crates/wardline-policy" }
+wardline-cert = { version = "0.1.0", path = "crates/wardline-cert" }
+wardline-approval = { version = "0.1.0", path = "crates/wardline-approval" }
+wardline-log = { version = "0.1.0", path = "crates/wardline-log" }
+wardline-verify = { version = "0.1.0", path = "crates/wardline-verify" }
+wardline-vault = { version = "0.1.0", path = "crates/wardline-vault" }
+wardline-egress = { version = "0.1.0", path = "crates/wardline-egress" }
+wardline-sandbox = { version = "0.1.0", path = "crates/wardline-sandbox" }
+wardline-guard = { version = "0.1.0", path = "crates/wardline-guard" }
+wardline-mcp = { version = "0.1.0", path = "crates/wardline-mcp" }
+
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+ciborium = "0.2"
+blake3 = { version = "1", default-features = false, features = ["std", "pure"] }
+ed25519-dalek = { version = "3", features = ["zeroize"] }
+sha2 = "0.10"
+chacha20poly1305 = "0.10"
+zeroize = { version = "1", features = ["derive"] }
+rand = "0.8"
+redb = "2"
+clap = { version = "4", features = ["derive", "env"] }
+hex = "0.4"
+base64 = "0.22"
+uuid = { version = "1", features = ["v4", "serde"] }
+url = "2"
+httparse = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+rustls-pki-types = "1"
+clap_complete = "4"
+libc = "0.2"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = "symbols"
+panic = "abort"

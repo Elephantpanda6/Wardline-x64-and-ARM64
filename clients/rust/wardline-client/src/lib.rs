@@ -1,0 +1,846 @@
+#![forbid(unsafe_code)]
+
+use std::io::{Read, Write};
+use std::process::Command;
+use std::thread;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+use uuid::Uuid;
+
+pub const MAX_IPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
+pub const EXIT_APPROVAL_REQUIRED: i32 = 3;
+const WIN_ERROR_PIPE_BUSY: i32 = 231;
+const PIPE_BUSY_MAX_RETRIES: usize = 40;
+
+fn pipe_busy_backoff(attempt: usize) -> Duration {
+    match attempt {
+        0..=9 => Duration::from_millis(25),
+        10..=24 => Duration::from_millis(50),
+        _ => Duration::from_millis(100),
+    }
+}
+
+#[cfg(windows)]
+pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\wardline_guard";
+#[cfg(unix)]
+pub const DEFAULT_PIPE_NAME: &str = "/tmp/wardline_guard.sock";
+
+/// Encodes arbitrary bytes using standard RFC 4648 base64 with `=` padding.
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    if input.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum GuardResponse {
+    Ok {
+        payload: Value,
+    },
+    ApprovalRequired {
+        ticket_id: Uuid,
+        action_digest_hex: String,
+        scope_key: String,
+        reason: String,
+    },
+    Denied {
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remediation: Option<String>,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
+}
+
+#[derive(Debug, Error)]
+pub enum ClientError {
+    #[error("approval required ({ticket_id}, scope={scope_key}): {reason}")]
+    ApprovalRequired {
+        ticket_id: Uuid,
+        action_digest_hex: String,
+        scope_key: String,
+        reason: String,
+    },
+    #[error("action denied: {reason}")]
+    Denied {
+        reason: String,
+        remediation: Option<String>,
+    },
+    #[error("guard error ({code}): {message}")]
+    GuardError { code: String, message: String },
+    #[error("CLI exited with code {code}: {stderr}")]
+    CliExit { code: i32, stderr: String },
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("invalid IPC frame length {0}")]
+    InvalidFrame(usize),
+}
+
+pub fn encode_ipc_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, ClientError> {
+    let body = serde_json::to_vec(value)?;
+    if body.len() > MAX_IPC_FRAME_BYTES {
+        return Err(ClientError::InvalidFrame(body.len()));
+    }
+    let mut out = Vec::with_capacity(4 + body.len());
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+pub fn read_ipc_frame<R: Read>(reader: &mut R) -> Result<GuardResponse, ClientError> {
+    let mut hdr = [0u8; 4];
+    reader.read_exact(&mut hdr)?;
+    let len = u32::from_le_bytes(hdr) as usize;
+    if len == 0 || len > MAX_IPC_FRAME_BYTES {
+        return Err(ClientError::InvalidFrame(len));
+    }
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf)?;
+    Ok(serde_json::from_slice(&buf)?)
+}
+
+pub fn unwrap_checked(resp: GuardResponse) -> Result<Value, ClientError> {
+    match resp {
+        GuardResponse::Ok { payload } => Ok(payload),
+        GuardResponse::ApprovalRequired {
+            ticket_id,
+            action_digest_hex,
+            scope_key,
+            reason,
+        } => Err(ClientError::ApprovalRequired {
+            ticket_id,
+            action_digest_hex,
+            scope_key,
+            reason,
+        }),
+        GuardResponse::Denied {
+            reason,
+            remediation,
+        } => Err(ClientError::Denied {
+            reason,
+            remediation,
+        }),
+        GuardResponse::Error { code, message } => Err(ClientError::GuardError { code, message }),
+    }
+}
+
+pub fn with_cert_chain(mut req: Value, cert_chain: Option<&Value>) -> Value {
+    if let (Some(chain), Some(obj)) = (cert_chain, req.as_object_mut()) {
+        obj.insert("cert_chain".to_string(), chain.clone());
+    }
+    req
+}
+
+pub(crate) fn build_health_request() -> Value {
+    serde_json::json!({ "op": "health" })
+}
+
+pub(crate) fn build_learn_request() -> Value {
+    serde_json::json!({ "op": "capability_learn" })
+}
+
+pub(crate) fn build_run_tool_request(
+    executable: &str,
+    args: &[&str],
+    working_dir: Option<&str>,
+    env_overrides: &[(&str, &str)],
+    approval_ticket_id: Option<Uuid>,
+    cert_chain: Option<&Value>,
+) -> Value {
+    let env_pairs: Vec<[&str; 2]> = env_overrides.iter().map(|(k, v)| [*k, *v]).collect();
+    let mut req = serde_json::json!({
+        "op": "run_tool",
+        "executable": executable,
+        "args": args,
+        "env_overrides": env_pairs,
+    });
+    if let Some(wd) = working_dir {
+        req["working_dir"] = Value::String(wd.to_string());
+    }
+    if let Some(t) = approval_ticket_id {
+        req["approval_ticket_id"] = Value::String(t.to_string());
+    }
+    with_cert_chain(req, cert_chain)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_http_fetch_request(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    grant_id: Option<&str>,
+    timeout_ms: Option<u64>,
+    approval_ticket_id: Option<Uuid>,
+    cert_chain: Option<&Value>,
+) -> Value {
+    let header_pairs: Vec<[&str; 2]> = headers.iter().map(|(k, v)| [*k, *v]).collect();
+    let mut req = serde_json::json!({
+        "op": "http_fetch",
+        "method": method.trim().to_ascii_uppercase(),
+        "url": url,
+        "headers": header_pairs,
+    });
+    if let Some(b) = body {
+        req["body_b64"] = Value::String(encode_base64(b));
+    }
+    if let Some(g) = grant_id {
+        req["grant_id"] = Value::String(g.to_string());
+    }
+    if let Some(ms) = timeout_ms {
+        req["timeout_ms"] = Value::from(ms);
+    }
+    if let Some(t) = approval_ticket_id {
+        req["approval_ticket_id"] = Value::String(t.to_string());
+    }
+    with_cert_chain(req, cert_chain)
+}
+
+pub(crate) fn build_policy_reload_request() -> Value {
+    serde_json::json!({ "op": "policy_reload" })
+}
+
+pub(crate) fn build_fs_read_request(path: &str, max_bytes: Option<usize>) -> Value {
+    let mut req = serde_json::json!({
+        "op": "broker_file_read",
+        "path": path,
+    });
+    if let Some(m) = max_bytes {
+        req["max_bytes"] = Value::from(m);
+    }
+    req
+}
+
+pub(crate) fn build_fs_read_opaque_request(
+    path: &str,
+    allowed_hosts: &[&str],
+    allow_fs_write: bool,
+) -> Value {
+    serde_json::json!({
+        "op": "broker_file_read",
+        "path": path,
+        "as_opaque_handle": true,
+        "allowed_hosts": allowed_hosts,
+        "allow_fs_write": allow_fs_write,
+    })
+}
+
+pub(crate) fn build_fs_write_request(
+    path: &str,
+    content: &[u8],
+    append: bool,
+    approval_ticket_id: Option<Uuid>,
+) -> Value {
+    let mut req = serde_json::json!({
+        "op": "broker_file_write",
+        "path": path,
+        "content_b64": encode_base64(content),
+        "append": append,
+    });
+    if let Some(t) = approval_ticket_id {
+        req["approval_ticket_id"] = Value::String(t.to_string());
+    }
+    req
+}
+
+pub(crate) fn build_provenance_status_request() -> Value {
+    serde_json::json!({ "op": "provenance_status" })
+}
+
+pub(crate) fn build_session_advance_phase_request(target_phase: &str) -> Value {
+    serde_json::json!({
+        "op": "session_advance_phase",
+        "target_phase": target_phase,
+    })
+}
+
+pub(crate) fn build_opaque_mint_request(
+    bytes: &[u8],
+    allowed_hosts: &[&str],
+    allow_fs_write: bool,
+    ttl_secs: Option<u64>,
+) -> Value {
+    let mut req = serde_json::json!({
+        "op": "opaque_mint",
+        "content_b64": encode_base64(bytes),
+        "allowed_hosts": allowed_hosts,
+        "allow_fs_write": allow_fs_write,
+    });
+    if let Some(ttl) = ttl_secs {
+        req["ttl_secs"] = Value::from(ttl);
+    }
+    req
+}
+
+pub(crate) fn build_opaque_inspect_request(handle: &str) -> Value {
+    serde_json::json!({
+        "op": "opaque_inspect",
+        "handle": handle,
+    })
+}
+
+pub(crate) fn build_escrow_begin_request(label: Option<&str>) -> Value {
+    let mut req = serde_json::json!({ "op": "escrow_begin" });
+    if let Some(l) = label {
+        req["label"] = Value::String(l.to_string());
+    }
+    req
+}
+
+pub(crate) fn build_escrow_status_request() -> Value {
+    serde_json::json!({ "op": "escrow_status" })
+}
+
+pub(crate) fn build_escrow_commit_request(approval_ticket_id: Option<Uuid>) -> Value {
+    let mut req = serde_json::json!({ "op": "escrow_commit" });
+    if let Some(t) = approval_ticket_id {
+        req["approval_ticket_id"] = Value::String(t.to_string());
+    }
+    req
+}
+
+pub(crate) fn build_escrow_rollback_request() -> Value {
+    serde_json::json!({ "op": "escrow_rollback" })
+}
+
+#[derive(Debug, Clone)]
+pub struct WardlineClient {
+    pub wardline_bin: String,
+    pub pipe_name: String,
+}
+
+impl Default for WardlineClient {
+    fn default() -> Self {
+        Self {
+            wardline_bin: "wardline".to_string(),
+            pipe_name: DEFAULT_PIPE_NAME.to_string(),
+        }
+    }
+}
+
+impl WardlineClient {
+    pub fn new(wardline_bin: impl Into<String>, pipe_name: impl Into<String>) -> Self {
+        Self {
+            wardline_bin: wardline_bin.into(),
+            pipe_name: pipe_name.into(),
+        }
+    }
+
+    pub fn pipe_request(&self, req: &Value) -> Result<GuardResponse, ClientError> {
+        let frame = encode_ipc_frame(req)?;
+        #[cfg(unix)]
+        {
+            if !self.pipe_name.starts_with(r"\\") {
+                let mut stream = std::os::unix::net::UnixStream::connect(&self.pipe_name)?;
+                stream.write_all(&frame)?;
+                stream.flush()?;
+                return read_ipc_frame(&mut stream);
+            }
+        }
+        let mut last_err = None;
+        for attempt in 0..=PIPE_BUSY_MAX_RETRIES {
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&self.pipe_name)
+            {
+                Ok(mut fh) => {
+                    fh.write_all(&frame)?;
+                    fh.flush()?;
+                    return read_ipc_frame(&mut fh);
+                }
+                Err(err) => {
+                    let is_busy = err.raw_os_error() == Some(WIN_ERROR_PIPE_BUSY)
+                        || err.kind() == std::io::ErrorKind::WouldBlock;
+                    if is_busy && attempt < PIPE_BUSY_MAX_RETRIES {
+                        last_err = Some(err);
+                        thread::sleep(pipe_busy_backoff(attempt));
+                        continue;
+                    }
+                    return Err(ClientError::Io(err));
+                }
+            }
+        }
+        Err(ClientError::Io(last_err.unwrap_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "pipe busy")
+        })))
+    }
+
+    pub fn with_cert_chain(req: Value, cert_chain: Option<&Value>) -> Value {
+        crate::with_cert_chain(req, cert_chain)
+    }
+
+    pub fn pipe_request_with_cert(
+        &self,
+        req: Value,
+        cert_chain: Option<&Value>,
+    ) -> Result<GuardResponse, ClientError> {
+        let req = crate::with_cert_chain(req, cert_chain);
+        self.pipe_request(&req)
+    }
+
+    pub fn run_json_cli(&self, args: &[&str]) -> Result<Value, ClientError> {
+        let output = Command::new(&self.wardline_bin).args(args).output()?;
+        if !output.stdout.is_empty() {
+            if let Ok(parsed) = serde_json::from_slice::<Value>(&output.stdout) {
+                if output.status.success() || output.status.code() == Some(EXIT_APPROVAL_REQUIRED) {
+                    return Ok(parsed);
+                }
+            }
+        }
+        if output.status.success() {
+            return Ok(serde_json::json!({}));
+        }
+        Err(ClientError::CliExit {
+            code: output.status.code().unwrap_or(-1),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+
+    pub fn doctor(&self) -> Result<Value, ClientError> {
+        self.run_json_cli(&["doctor", "--json"])
+    }
+
+    pub fn policy_show(&self, policy: &str) -> Result<Value, ClientError> {
+        self.run_json_cli(&["policy", "show", "--policy", policy, "--json"])
+    }
+
+    pub fn audit_stats(&self, log_path: &str) -> Result<Value, ClientError> {
+        self.run_json_cli(&["audit", "stats", "--log", log_path, "--json"])
+    }
+
+    pub fn health(&self) -> Result<Value, ClientError> {
+        unwrap_checked(self.pipe_request(&build_health_request())?)
+    }
+
+    pub fn fs_read(&self, path: &str, max_bytes: Option<usize>) -> Result<Value, ClientError> {
+        unwrap_checked(self.pipe_request(&build_fs_read_request(path, max_bytes))?)
+    }
+
+    pub fn fs_read_opaque(
+        &self,
+        path: &str,
+        allowed_hosts: &[&str],
+        allow_fs_write: bool,
+    ) -> Result<Value, ClientError> {
+        unwrap_checked(self.pipe_request(&build_fs_read_opaque_request(
+            path,
+            allowed_hosts,
+            allow_fs_write,
+        ))?)
+    }
+
+    pub fn fs_write(
+        &self,
+        path: &str,
+        content: impl AsRef<[u8]>,
+        append: bool,
+        approval_ticket_id: Option<Uuid>,
+    ) -> Result<Value, ClientError> {
+        unwrap_checked(self.pipe_request(&build_fs_write_request(
+            path,
+            content.as_ref(),
+            append,
+            approval_ticket_id,
+        ))?)
+    }
+
+    pub fn learn(&self) -> Result<Value, ClientError> {
+        unwrap_checked(self.pipe_request(&build_learn_request())?)
+    }
+
+    pub fn provenance_status(&self) -> Result<Value, ClientError> {
+        unwrap_checked(self.pipe_request(&build_provenance_status_request())?)
+    }
+
+    pub fn session_advance_phase(&self, target_phase: &str) -> Result<Value, ClientError> {
+        unwrap_checked(self.pipe_request(&build_session_advance_phase_request(target_phase))?)
+    }
+
+    pub fn opaque_mint(
+        &self,
+        bytes: &[u8],
+        allowed_hosts: &[&str],
+        allow_fs_write: bool,
+        ttl_secs: Option<u64>,
+    ) -> Result<Value, ClientError> {
+        unwrap_checked(self.pipe_request(&build_opaque_mint_request(
+            bytes,
+            allowed_hosts,
+            allow_fs_write,
+            ttl_secs,
+        ))?)
+    }
+
+    pub fn opaque_inspect(&self, handle: &str) -> Result<Value, ClientError> {
+        unwrap_checked(self.pipe_request(&build_opaque_inspect_request(handle))?)
+    }
+
+    pub fn escrow_begin(&self, label: Option<&str>) -> Result<Value, ClientError> {
+        unwrap_checked(self.pipe_request(&build_escrow_begin_request(label))?)
+    }
+
+    pub fn escrow_status(&self) -> Result<Value, ClientError> {
+        unwrap_checked(self.pipe_request(&build_escrow_status_request())?)
+    }
+
+    pub fn escrow_commit(&self, approval_ticket_id: Option<Uuid>) -> Result<Value, ClientError> {
+        unwrap_checked(self.pipe_request(&build_escrow_commit_request(approval_ticket_id))?)
+    }
+
+    pub fn escrow_rollback(&self) -> Result<Value, ClientError> {
+        unwrap_checked(self.pipe_request(&build_escrow_rollback_request())?)
+    }
+
+    pub fn run_tool_ipc(
+        &self,
+        executable: &str,
+        args: &[&str],
+        working_dir: Option<&str>,
+        env_overrides: &[(&str, &str)],
+        approval_ticket_id: Option<Uuid>,
+        cert_chain: Option<&Value>,
+    ) -> Result<Value, ClientError> {
+        unwrap_checked(self.pipe_request(&build_run_tool_request(
+            executable,
+            args,
+            working_dir,
+            env_overrides,
+            approval_ticket_id,
+            cert_chain,
+        ))?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn http_fetch(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        grant_id: Option<&str>,
+        timeout_ms: Option<u64>,
+        approval_ticket_id: Option<Uuid>,
+        cert_chain: Option<&Value>,
+    ) -> Result<Value, ClientError> {
+        unwrap_checked(self.pipe_request(&build_http_fetch_request(
+            method,
+            url,
+            headers,
+            body,
+            grant_id,
+            timeout_ms,
+            approval_ticket_id,
+            cert_chain,
+        ))?)
+    }
+
+    pub fn policy_reload(&self) -> Result<Value, ClientError> {
+        unwrap_checked(self.pipe_request(&build_policy_reload_request())?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn rfc4648_base64_vectors() {
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(b"foob"), "Zm9vYg==");
+        assert_eq!(encode_base64(b"fooba"), "Zm9vYmE=");
+        assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+        assert_eq!(encode_base64(&[0x00, 0xff, 0x80]), "AP+A");
+    }
+
+    #[test]
+    fn ipc_framing_and_typed_errors() {
+        let resp = GuardResponse::Ok {
+            payload: serde_json::json!({"ok": true}),
+        };
+        let frame = encode_ipc_frame(&resp).unwrap();
+        let decoded = read_ipc_frame(&mut Cursor::new(frame)).unwrap();
+        assert_eq!(decoded, resp);
+
+        let tid = Uuid::new_v4();
+        let err = unwrap_checked(GuardResponse::ApprovalRequired {
+            ticket_id: tid,
+            action_digest_hex: "deadbeef".into(),
+            scope_key: "exec:cargo".into(),
+            reason: "gate".into(),
+        })
+        .unwrap_err();
+        assert!(matches!(err, ClientError::ApprovalRequired { .. }));
+
+        let den = unwrap_checked(GuardResponse::Denied {
+            reason: "blocked".into(),
+            remediation: Some("fix policy".into()),
+        })
+        .unwrap_err();
+        assert!(matches!(
+            den,
+            ClientError::Denied {
+                remediation: Some(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn wire_protocol_requests_use_op_and_content_b64() {
+        assert_eq!(build_health_request(), serde_json::json!({"op": "health"}));
+        assert_eq!(
+            build_learn_request(),
+            serde_json::json!({"op": "capability_learn"})
+        );
+        assert_eq!(
+            build_fs_read_request("notes.txt", Some(128)),
+            serde_json::json!({
+                "op": "broker_file_read",
+                "path": "notes.txt",
+                "max_bytes": 128
+            })
+        );
+        assert_eq!(
+            build_fs_read_opaque_request("secret.txt", &["api.example.com"], true),
+            serde_json::json!({
+                "op": "broker_file_read",
+                "path": "secret.txt",
+                "as_opaque_handle": true,
+                "allowed_hosts": ["api.example.com"],
+                "allow_fs_write": true
+            })
+        );
+
+        let tid = Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap();
+        assert_eq!(
+            build_fs_write_request("out.txt", b"foobar", true, Some(tid)),
+            serde_json::json!({
+                "op": "broker_file_write",
+                "path": "out.txt",
+                "content_b64": "Zm9vYmFy",
+                "append": true,
+                "approval_ticket_id": "11111111-1111-1111-1111-111111111111"
+            })
+        );
+
+        assert_eq!(
+            build_provenance_status_request(),
+            serde_json::json!({"op": "provenance_status"})
+        );
+        assert_eq!(
+            build_session_advance_phase_request("run"),
+            serde_json::json!({"op": "session_advance_phase", "target_phase": "run"})
+        );
+        assert_eq!(
+            build_opaque_mint_request(b"secret", &["api.github.com"], false, Some(60)),
+            serde_json::json!({
+                "op": "opaque_mint",
+                "content_b64": "c2VjcmV0",
+                "allowed_hosts": ["api.github.com"],
+                "allow_fs_write": false,
+                "ttl_secs": 60
+            })
+        );
+        assert_eq!(
+            build_opaque_inspect_request("wl://cap/0123456789abcdef0123456789abcdef"),
+            serde_json::json!({
+                "op": "opaque_inspect",
+                "handle": "wl://cap/0123456789abcdef0123456789abcdef"
+            })
+        );
+        assert_eq!(
+            build_escrow_begin_request(Some("tx-1")),
+            serde_json::json!({"op": "escrow_begin", "label": "tx-1"})
+        );
+        assert_eq!(
+            build_escrow_status_request(),
+            serde_json::json!({"op": "escrow_status"})
+        );
+        assert_eq!(
+            build_escrow_commit_request(Some(tid)),
+            serde_json::json!({
+                "op": "escrow_commit",
+                "approval_ticket_id": "11111111-1111-1111-1111-111111111111"
+            })
+        );
+        assert_eq!(
+            build_escrow_rollback_request(),
+            serde_json::json!({"op": "escrow_rollback"})
+        );
+
+        let cert = serde_json::json!({"nodes": []});
+        assert_eq!(
+            build_run_tool_request(
+                "git",
+                &["status", "--short"],
+                Some("."),
+                &[("RUST_LOG", "info")],
+                Some(tid),
+                Some(&cert),
+            ),
+            serde_json::json!({
+                "op": "run_tool",
+                "executable": "git",
+                "args": ["status", "--short"],
+                "working_dir": ".",
+                "env_overrides": [["RUST_LOG", "info"]],
+                "approval_ticket_id": "11111111-1111-1111-1111-111111111111",
+                "cert_chain": {"nodes": []}
+            })
+        );
+        assert_eq!(
+            build_http_fetch_request(
+                "post",
+                "https://api.example.com/v1/items",
+                &[("Accept", "application/json")],
+                Some(b"foobar"),
+                Some("grant-1"),
+                Some(5000),
+                Some(tid),
+                Some(&cert),
+            ),
+            serde_json::json!({
+                "op": "http_fetch",
+                "method": "POST",
+                "url": "https://api.example.com/v1/items",
+                "headers": [["Accept", "application/json"]],
+                "body_b64": "Zm9vYmFy",
+                "grant_id": "grant-1",
+                "timeout_ms": 5000,
+                "approval_ticket_id": "11111111-1111-1111-1111-111111111111",
+                "cert_chain": {"nodes": []}
+            })
+        );
+        assert_eq!(
+            build_policy_reload_request(),
+            serde_json::json!({"op": "policy_reload"})
+        );
+        assert_eq!(
+            with_cert_chain(build_escrow_begin_request(Some("tx-2")), None),
+            serde_json::json!({"op": "escrow_begin", "label": "tx-2"})
+        );
+        assert_eq!(
+            WardlineClient::with_cert_chain(build_escrow_begin_request(Some("tx-2")), Some(&cert)),
+            serde_json::json!({
+                "op": "escrow_begin",
+                "label": "tx-2",
+                "cert_chain": {"nodes": []}
+            })
+        );
+        assert_eq!(pipe_busy_backoff(0), Duration::from_millis(25));
+        assert_eq!(pipe_busy_backoff(15), Duration::from_millis(50));
+        assert_eq!(pipe_busy_backoff(30), Duration::from_millis(100));
+    }
+
+    #[test]
+    fn live_contract_pipe() {
+        let Ok(pipe) = std::env::var("WARDLINE_LIVE_TEST_PIPE") else {
+            return;
+        };
+        if pipe.is_empty() {
+            return;
+        }
+        let client = WardlineClient::new("wardline", pipe);
+        let health = client.health().expect("health failed");
+        assert!(
+            health.get("policy_name").is_some(),
+            "unexpected health: {health}"
+        );
+
+        let learn = client.learn().expect("learn failed");
+        assert!(
+            learn.get("policy_name").is_some(),
+            "unexpected learn: {learn}"
+        );
+
+        let prov = client
+            .provenance_status()
+            .expect("provenance_status failed");
+        assert!(
+            prov.get("session_phase").is_some() || prov.get("phase").is_some(),
+            "unexpected provenance: {prov}"
+        );
+
+        let minted = client
+            .opaque_mint(b"RUST_LIVE_SECRET_99", &[], true, Some(60))
+            .expect("opaque_mint failed");
+        let handle = minted
+            .get("handle")
+            .or_else(|| minted.get("opaque_handle"))
+            .and_then(|v| v.as_str())
+            .expect("missing handle in opaque_mint response");
+        assert!(handle.starts_with("wl://cap/"), "bad handle: {handle}");
+
+        let inspected = client
+            .opaque_inspect(handle)
+            .expect("opaque_inspect failed");
+        let inspected_json = inspected.to_string();
+        assert!(
+            !inspected_json.contains("RUST_LIVE_SECRET_99"),
+            "raw secret leaked in opaque_inspect: {inspected_json}"
+        );
+
+        let _ = client
+            .escrow_begin(Some("rust-live"))
+            .expect("escrow_begin failed");
+        let _ = client.escrow_status().expect("escrow_status failed");
+        let _ = client.escrow_rollback().expect("escrow_rollback failed");
+
+        let reloaded = client.policy_reload().expect("policy_reload failed");
+        assert!(
+            reloaded.get("outcome").is_some(),
+            "unexpected policy_reload payload: {reloaded}"
+        );
+
+        let fetch_err = client
+            .http_fetch(
+                "get",
+                "https://example.com/",
+                &[],
+                None,
+                None,
+                Some(2000),
+                None,
+                None,
+            )
+            .expect_err("expected http_fetch to be denied when egress is blocked");
+        assert!(
+            matches!(fetch_err, ClientError::Denied { .. }),
+            "expected ClientError::Denied from blocked http_fetch, got: {fetch_err:?}"
+        );
+    }
+}

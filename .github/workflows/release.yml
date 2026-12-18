@@ -1,0 +1,82 @@
+name: Release Cross-Platform Binaries
+
+permissions:
+  contents: read
+
+on:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: wardline-windows-x64
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            artifact: wardline-windows-arm64
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            artifact: wardline-linux-x64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            artifact: wardline-linux-arm64
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            artifact: wardline-macos-x64
+          - os: macos-15
+            target: aarch64-apple-darwin
+            artifact: wardline-macos-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Build Zig engines
+        run: zig build all-engines
+      - name: Build release binaries
+        run: cargo build --release --bins --target ${{ matrix.target }}
+      - name: Generate SHA256SUMS (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cd "target/${{ matrix.target }}/release"
+          sha256sum wardline wardline-guard wardline-mcp wardline-verify wardline-guest-agent > SHA256SUMS
+      - name: Generate SHA256SUMS (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          cd "target/${{ matrix.target }}/release"
+          shasum -a 256 wardline wardline-guard wardline-mcp wardline-verify wardline-guest-agent > SHA256SUMS
+      - name: Generate SHA256SUMS (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $releaseDir = "target/${{ matrix.target }}/release"
+          $bins = @("wardline.exe", "wardline-guard.exe", "wardline-mcp.exe", "wardline-verify.exe", "wardline-guest-agent.exe")
+          $lines = foreach ($bin in $bins) {
+            $full = Join-Path $releaseDir $bin
+            if (-not (Test-Path $full)) { throw "Missing release binary: $full" }
+            $hash = (Get-FileHash -Algorithm SHA256 -Path $full).Hash.ToLowerInvariant()
+            "$hash  $bin"
+          }
+          [System.IO.File]::WriteAllText(
+            (Join-Path $releaseDir "SHA256SUMS"),
+            (($lines -join "`n") + "`n"),
+            [System.Text.UTF8Encoding]::new($false)
+          )
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            target/${{ matrix.target }}/release/wardline*
+            target/${{ matrix.target }}/release/SHA256SUMS
+            !target/${{ matrix.target }}/release/*.d
+            !target/${{ matrix.target }}/release/*.pdb

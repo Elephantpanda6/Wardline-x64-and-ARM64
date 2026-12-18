@@ -1,0 +1,20 @@
+[package]
+name = "wardline-egress"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description.workspace = true
+
+[dependencies]
+wardline-core.workspace = true
+wardline-policy.workspace = true
+wardline-vault.workspace = true
+zeroize.workspace = true
+httparse.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+rustls-pki-types.workspace = true
+redb.workspace = true
+url.workspace = true
+serde.workspace = true
+thiserror.workspace = true
