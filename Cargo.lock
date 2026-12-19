@@ -1250,8 +1250,10 @@ dependencies = [
 name = "wardline-cert"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "ciborium",
  "ed25519-dalek",
+ "hex",
  "rand",
  "redb",
  "serde",
@@ -1383,6 +1385,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64",
+ "blake3",
  "ciborium",
  "clap",
  "hex",
@@ -1467,8 +1470,11 @@ name = "wardline-verify"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "blake3",
  "clap",
+ "ed25519-dalek",
  "hex",
+ "serde",
  "serde_json",
  "wardline-core",
  "wardline-log",

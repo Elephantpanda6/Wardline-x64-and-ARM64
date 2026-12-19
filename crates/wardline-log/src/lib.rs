@@ -4,6 +4,7 @@ pub mod freeze;
 pub mod lock;
 pub mod merkle;
 pub mod query;
+pub mod siem;
 pub mod tail;
 pub mod wal;
 
@@ -18,11 +19,27 @@ pub use query::{
     compute_stats, export_events, export_events_filtered, query_events, AuditStats, EventFilter,
     ExportFormat,
 };
+pub use siem::{
+    format_frames_as_cef, format_frames_as_ocsf, format_frames_as_otlp_json,
+    format_frames_as_syslog,
+};
 pub use tail::{tail_audit_log, TailOptions, TailSummary};
 pub use wal::{
     compute_argv_digest_hex, read_log_frames, verify_log_file, AuditEvent, AuditFrame,
     LogVerifyReport, WalWriter, WAL_MAGIC,
 };
+
+/// Recomputes the canonical BLAKE3 record digest for an in-memory [`AuditFrame`] using the same
+/// domain-separated CBOR serialization as [`verify_log_file`].
+pub fn compute_frame_record_hash(
+    seq: u64,
+    prev_hash: &[u8; 32],
+    timestamp_unix_ms: u64,
+    arch: wardline_core::TargetArch,
+    event: &AuditEvent,
+) -> Result<[u8; 32], LogError> {
+    wal::compute_record_hash(seq, prev_hash, timestamp_unix_ms, arch, event)
+}
 
 use thiserror::Error;
 

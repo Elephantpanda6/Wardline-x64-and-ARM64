@@ -1,11 +1,16 @@
 #![forbid(unsafe_code)]
 
 pub mod acl;
+pub mod detector;
 pub mod dpapi;
 pub mod scrub;
 pub mod store;
 
 pub use acl::{current_user_sid_string, protect_path_owner_only, verify_owner_only_file};
+pub use detector::{
+    redact_detected_secrets, scan_bytes, scan_workspace_dir, shannon_entropy_bits,
+    FileSecretFinding, SecretFinding, SecretKind, WorkspaceScanReport,
+};
 pub use dpapi::{dpapi_protect, dpapi_unprotect, SecretBytes};
 pub use scrub::StreamingScrubber;
 pub use store::{SecretGrant, VaultStore};

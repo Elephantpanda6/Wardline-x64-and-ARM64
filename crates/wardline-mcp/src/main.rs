@@ -11,6 +11,7 @@ use wardline_cert::{CertAuthority, WardCertChain};
 use wardline_core::IsolationLevel;
 use wardline_guard::{decode_hex_32, DEFAULT_PIPE_NAME};
 use wardline_mcp::http::{start_mcp_http_server, McpHttpConfig};
+use wardline_mcp::poisoning::ToolPinStore;
 use wardline_mcp::registry::{check_server_entry, McpRegistry, McpServerEntry};
 use wardline_mcp::wrap::{WrapConfig, WrappedMcpProxy};
 use wardline_mcp::{McpServer, NamedPipeTransport};
@@ -130,6 +131,29 @@ enum McpCommand {
     Servers {
         #[command(subcommand)]
         action: ServersAction,
+    },
+    /// Inspect or clear pinned MCP tool schema digests (rug-pull protection lockfile).
+    Pins {
+        #[command(subcommand)]
+        action: PinsAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum PinsAction {
+    /// List pinned MCP tool schema digests from a lockfile.
+    List {
+        #[arg(long, default_value = "wardline-mcp-pins.json")]
+        file: PathBuf,
+        #[arg(long)]
+        server: Option<String>,
+    },
+    /// Clear pinned MCP tool schema digests (all servers or a single --server).
+    Clear {
+        #[arg(long, default_value = "wardline-mcp-pins.json")]
+        file: PathBuf,
+        #[arg(long)]
+        server: Option<String>,
     },
 }
 
@@ -481,6 +505,37 @@ fn main() -> anyhow::Result<()> {
                 if !all_ok {
                     std::process::exit(2);
                 }
+                Ok(())
+            }
+        },
+        Some(McpCommand::Pins { action }) => match action {
+            PinsAction::List { file, server } => {
+                let store = ToolPinStore::load(&file, false).map_err(|e| anyhow::anyhow!(e))?;
+                let pins: Vec<_> = store
+                    .list_pins()
+                    .into_iter()
+                    .filter(|p| server.as_ref().is_none_or(|s| s == &p.server_name))
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&pins)?);
+                Ok(())
+            }
+            PinsAction::Clear { file, server } => {
+                let mut store = ToolPinStore::load(&file, false).map_err(|e| anyhow::anyhow!(e))?;
+                let removed = match server {
+                    Some(ref srv) => store.remove_server_pins(srv),
+                    None => store.clear(),
+                };
+                if removed > 0 || file.exists() {
+                    store.save().map_err(|e| anyhow::anyhow!(e))?;
+                }
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "file": file.display().to_string(),
+                        "removed": removed,
+                        "remaining": store.list_pins().len()
+                    }))?
+                );
                 Ok(())
             }
         },

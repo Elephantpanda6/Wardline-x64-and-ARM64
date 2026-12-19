@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -25,6 +27,10 @@ pub enum ExportFormat {
     Json,
     Csv,
     Jsonl,
+    Cef,
+    Ocsf,
+    Otlp,
+    Syslog,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -351,5 +357,9 @@ pub fn export_events_filtered(
             }
             Ok(out)
         }
+        ExportFormat::Cef => Ok(crate::siem::format_frames_as_cef(&frames)),
+        ExportFormat::Ocsf => crate::siem::format_frames_as_ocsf(&frames),
+        ExportFormat::Otlp => crate::siem::format_frames_as_otlp_json(&frames),
+        ExportFormat::Syslog => Ok(crate::siem::format_frames_as_syslog(&frames)),
     }
 }

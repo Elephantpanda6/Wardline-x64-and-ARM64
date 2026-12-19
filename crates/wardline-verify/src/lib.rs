@@ -1,7 +1,14 @@
 #![forbid(unsafe_code)]
 
+pub mod bundle;
+
 use std::path::{Path, PathBuf};
 
+pub use bundle::{
+    create_signed_incident_bundle, read_signed_incident_bundle, verify_signed_incident_bundle,
+    write_signed_incident_bundle, BundleVerifyReport, IncidentBundlePayload, IncidentProofEntry,
+    SignedIncidentBundle, INCIDENT_BUNDLE_FORMAT_VERSION,
+};
 pub use wardline_log::{
     read_log_frames, verify_checkpoint_against_log, verify_log_file, InclusionProof, LogError,
     LogVerifyReport, MerkleTree, SignedCheckpoint,

@@ -1,13 +1,20 @@
 #![forbid(unsafe_code)]
 
+pub mod gateway;
 pub mod http;
 pub mod learn;
+pub mod poisoning;
 pub mod registry;
 #[cfg(feature = "tls")]
 pub mod tls;
 pub mod wrap;
 
+pub use gateway::{GatewayDecisionLog, GatewayServerConfig, McpGateway, UpstreamMcpBackend};
 pub use http::{start_mcp_http_server, McpHttpConfig, McpHttpHandle, MCP_HTTP_PROTOCOL_VERSION};
+pub use poisoning::{
+    canonical_tool_digest, has_high_severity_findings, scan_tool_definition, PinVerification,
+    PoisonFinding, PoisonSeverity, ToolPinEntry, ToolPinStore, MAX_TOOL_DESCRIPTION_BYTES,
+};
 
 use std::io::{BufRead, Write};
 use std::time::{SystemTime, UNIX_EPOCH};

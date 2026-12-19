@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod anomaly;
 pub mod argv_shield;
 pub mod cedar;
 pub mod diff;
@@ -9,7 +10,12 @@ pub mod manifest;
 pub mod replay;
 pub mod schema;
 pub mod sessions;
+pub mod tester;
 
+pub use anomaly::{
+    AnomalyAction, AnomalyTripReason, BehavioralConfig, BehavioralGuard, BehavioralStatus,
+    MAX_EVENTS,
+};
 pub use argv_shield::{
     bin_matches, inspect_argv, method_is_token, normalize_bin_stem, request_target_is_clean,
     unwrap_command, UnwrappedCommand,
@@ -33,6 +39,10 @@ pub use schema::{
     generate_policy_schema_json, generate_starter_policy, validate_toml_against_schema,
 };
 pub use sessions::{SessionConfig, SessionPhase, SessionPhaseConfig, SessionState};
+pub use tester::{
+    parse_test_suite_toml, run_policy_test_suite, ExpectedDecision, PolicyTestCase,
+    PolicyTestCaseResult, PolicyTestReport, PolicyTestSuite, TestCaseKind,
+};
 
 use thiserror::Error;
 

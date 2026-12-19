@@ -2,6 +2,7 @@
 
 pub mod cert;
 pub mod crl;
+pub mod policy_sig;
 
 pub use cert::{
     chain_budget_constraints, subject_matches_prefix, verify_cert_chain,
@@ -9,6 +10,11 @@ pub use cert::{
     CertProof, WardCertChain, WardCertNode, MAX_CHAIN_DEPTH,
 };
 pub use crl::{CrlEntry, CrlStore, PrefixRevocationEntry, RevocationList};
+pub use policy_sig::{
+    compute_policy_blake3_hex, default_policy_sig_path, read_policy_envelope, sign_policy_bytes,
+    verify_policy_bytes, write_policy_envelope, SignedPolicyEnvelope, VerifiedPolicySignature,
+    SIGNED_POLICY_FORMAT_VERSION,
+};
 
 use thiserror::Error;
 
