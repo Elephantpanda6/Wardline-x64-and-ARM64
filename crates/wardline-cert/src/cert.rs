@@ -654,12 +654,19 @@ pub fn verify_cert_chain_with_revocations<'a>(
     for node in &chain.nodes {
         validate_scopes(&node.claim.scopes)?;
         validate_subject(&node.claim.subject)?;
+        if node.claim.lineage.len() > MAX_CHAIN_DEPTH {
+            return Err(CertError::AttenuationViolation(format!(
+                "certificate lineage length {} exceeds maximum {MAX_CHAIN_DEPTH}",
+                node.claim.lineage.len()
+            )));
+        }
+        verify_sig(&signer_pubkey, &node.claim, &node.signature)?;
+
         if node.claim.lineage != expected_lineage {
             return Err(CertError::AttenuationViolation(
                 "signed lineage ancestry does not match chain hierarchy".into(),
             ));
         }
-        verify_sig(&signer_pubkey, &node.claim, &node.signature)?;
 
         if !visited.insert(node.claim.cert_id) {
             return Err(CertError::AttenuationViolation(
@@ -1380,13 +1387,22 @@ mod tests {
             Err(CertError::AttenuationViolation(_))
         ));
 
-        // Mismatched lineage + bogus signature must fast-reject with AttenuationViolation before verify_sig.
-        let mut bad_lineage = child;
-        bad_lineage.nodes[1].claim.lineage = vec![Uuid::new_v4()];
-        bad_lineage.nodes[1].signature = vec![0u8; 64];
+        // Oversized lineage (> MAX_CHAIN_DEPTH) + bogus signature must fast-reject with
+        // AttenuationViolation before CBOR encoding / verify_sig.
+        let mut huge_lineage = child.clone();
+        huge_lineage.nodes[1].claim.lineage = vec![Uuid::new_v4(); MAX_CHAIN_DEPTH + 1];
+        huge_lineage.nodes[1].signature = vec![0u8; 64];
         assert!(matches!(
-            verify_cert_chain(&root.public_key_bytes(), &bad_lineage, None, 1500),
+            verify_cert_chain(&root.public_key_bytes(), &huge_lineage, None, 1500),
             Err(CertError::AttenuationViolation(_))
+        ));
+
+        // Tampered lineage within length bounds must fail cryptographic signature verification.
+        let mut tampered_lineage = child;
+        tampered_lineage.nodes[1].claim.lineage = vec![Uuid::new_v4()];
+        assert!(matches!(
+            verify_cert_chain(&root.public_key_bytes(), &tampered_lineage, None, 1500),
+            Err(CertError::InvalidSignature)
         ));
     }
 }
