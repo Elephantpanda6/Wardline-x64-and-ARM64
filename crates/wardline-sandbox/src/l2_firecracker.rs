@@ -1792,7 +1792,7 @@ mod tests {
             uuid::Uuid::new_v4().simple()
         ));
         fs::create_dir_all(&dir).unwrap();
-        let child = std::process::Command::new("sleep")
+        let mut child = std::process::Command::new("sleep")
             .arg("30")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -1811,6 +1811,7 @@ mod tests {
         // Process must be both killed AND reaped (not left as a zombie): kill(pid, 0) fails with ESRCH.
         let alive_rc = unsafe { kill(pid as i32, 0) };
         assert_eq!(alive_rc, -1, "expected child PID {pid} to be reaped");
+        let _ = child.wait();
         assert!(slot.torn_down);
         assert!(slot.pid.is_none());
         assert!(!dir.exists());
