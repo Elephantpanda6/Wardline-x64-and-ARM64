@@ -10,6 +10,7 @@ use crate::PlatformError;
 
 const DIFF_DOMAIN: &[u8] = b"wardline.pe_och.cow_diff.v1\0";
 const SKIPPED_ROOT_NAMES: &[&str] = &[".wardline", ".git", "target", "node_modules"];
+const HARDLINK_BLOCKED_MSG: &str = "hardlinked files (nlink > 1) are blocked";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -177,6 +178,9 @@ fn open_verified_regular_read(path: &Path) -> Result<fs::File, PlatformError> {
             path.display()
         )));
     }
+    if info.nNumberOfLinks > 1 {
+        return Err(PlatformError::Denied(HARDLINK_BLOCKED_MSG.into()));
+    }
     Ok(file)
 }
 
@@ -225,7 +229,78 @@ fn open_verified_regular_read(path: &Path) -> Result<fs::File, PlatformError> {
             path.display()
         )));
     }
+    #[allow(clippy::unnecessary_cast)]
+    let nlink = st.st_nlink as u64;
+    if nlink > 1 {
+        return Err(PlatformError::Denied(HARDLINK_BLOCKED_MSG.into()));
+    }
     Ok(file)
+}
+
+/// Returns `Ok(true)` if `path` is a regular (non-directory, non-reparse) file with
+/// more than one hard link (`nlink > 1`). Does not follow symlinks or reparse points.
+#[cfg(windows)]
+pub fn is_hardlinked_file(path: &Path) -> std::io::Result<bool> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+
+    let wpath: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let h = unsafe {
+        CreateFileW(
+            wpath.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::from_raw_os_error(
+            unsafe { GetLastError() } as i32
+        ));
+    }
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(h, &mut info) };
+    let err = if ok == 0 {
+        Some(unsafe { GetLastError() })
+    } else {
+        None
+    };
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+    if let Some(code) = err {
+        return Err(std::io::Error::from_raw_os_error(code as i32));
+    }
+    if (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0 {
+        return Ok(false);
+    }
+    Ok(info.nNumberOfLinks > 1)
+}
+
+/// Returns `Ok(true)` if `path` is a regular (non-directory, non-symlink) file with
+/// more than one hard link (`nlink > 1`). Does not follow symlinks.
+#[cfg(unix)]
+pub fn is_hardlinked_file(path: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.file_type().is_file() {
+        return Ok(false);
+    }
+    Ok(meta.nlink() > 1)
 }
 
 fn hash_file_blake3(path: &Path) -> Result<([u8; 32], u64), PlatformError> {
@@ -461,6 +536,9 @@ fn clone_file_cow_impl(src: &Path, dst: &Path) -> Result<CowStrategy, PlatformEr
             src.display()
         )));
     }
+    if is_hardlinked_file(src)? {
+        return Err(PlatformError::Denied(HARDLINK_BLOCKED_MSG.into()));
+    }
     if fs::symlink_metadata(dst).is_ok() {
         let dst_meta = assert_path_not_reparse(dst)?;
         if dst_meta.is_dir() {
@@ -468,6 +546,9 @@ fn clone_file_cow_impl(src: &Path, dst: &Path) -> Result<CowStrategy, PlatformEr
                 "clone_file_cow destination '{}' is a directory",
                 dst.display()
             )));
+        }
+        if is_hardlinked_file(dst)? {
+            return Err(PlatformError::Denied(HARDLINK_BLOCKED_MSG.into()));
         }
     }
 
@@ -509,6 +590,9 @@ fn clone_file_cow_impl(src: &Path, dst: &Path) -> Result<CowStrategy, PlatformEr
             src.display()
         )));
     }
+    if src_info.nNumberOfLinks > 1 {
+        return Err(PlatformError::Denied(HARDLINK_BLOCKED_MSG.into()));
+    }
     let src_len = ((src_info.nFileSizeHigh as u64) << 32) | (src_info.nFileSizeLow as u64);
 
     let wdst = to_wide_z(dst);
@@ -548,6 +632,9 @@ fn clone_file_cow_impl(src: &Path, dst: &Path) -> Result<CowStrategy, PlatformEr
             "destination '{}' is a directory",
             dst.display()
         )));
+    }
+    if dst_info.nNumberOfLinks > 1 {
+        return Err(PlatformError::Denied(HARDLINK_BLOCKED_MSG.into()));
     }
 
     if src_len == 0 {
@@ -646,12 +733,17 @@ fn unix_validate_clone_endpoints(
     src: &Path,
     dst: &Path,
 ) -> Result<(fs::Metadata, bool), PlatformError> {
+    use std::os::unix::fs::MetadataExt;
+
     let src_meta = assert_path_not_reparse(src)?;
     if !src_meta.is_file() {
         return Err(PlatformError::Denied(format!(
             "clone_file_cow source '{}' is not a regular file",
             src.display()
         )));
+    }
+    if src_meta.nlink() > 1 {
+        return Err(PlatformError::Denied(HARDLINK_BLOCKED_MSG.into()));
     }
     let dst_exists = match fs::symlink_metadata(dst) {
         Ok(_) => {
@@ -661,6 +753,15 @@ fn unix_validate_clone_endpoints(
                     "clone_file_cow destination '{}' is a directory",
                     dst.display()
                 )));
+            }
+            if !dst_meta.is_file() {
+                return Err(PlatformError::Denied(format!(
+                    "clone_file_cow destination '{}' is not a regular file",
+                    dst.display()
+                )));
+            }
+            if dst_meta.nlink() > 1 {
+                return Err(PlatformError::Denied(HARDLINK_BLOCKED_MSG.into()));
             }
             true
         }
@@ -678,7 +779,7 @@ fn unix_open_no_follow_pair(
 ) -> Result<(std::fs::File, std::fs::File, u64), PlatformError> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::io::{FromRawFd, RawFd};
+    use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 
     fn to_cstr(p: &Path) -> Result<CString, PlatformError> {
         CString::new(p.as_os_str().as_bytes())
@@ -695,13 +796,16 @@ fn unix_open_no_follow_pair(
         let fd = unsafe {
             libc::open(
                 cpath.as_ptr(),
-                flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                flags | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
                 mode as libc::c_uint,
             )
         };
         if fd < 0 {
             let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::ELOOP) {
+            let is_symlink_err = err.raw_os_error() == Some(libc::ELOOP);
+            #[cfg(target_os = "freebsd")]
+            let is_symlink_err = is_symlink_err || err.raw_os_error() == Some(libc::EMLINK);
+            if is_symlink_err {
                 return Err(PlatformError::ReparseBlocked(format!(
                     "symlink blocked by O_NOFOLLOW: '{}'",
                     label.display()
@@ -712,33 +816,64 @@ fn unix_open_no_follow_pair(
         Ok(fd)
     }
 
+    fn verify_regular_no_hardlink_fd(
+        fd: RawFd,
+        label: &Path,
+        role: &str,
+    ) -> Result<u64, PlatformError> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } != 0 {
+            return Err(PlatformError::Io(std::io::Error::last_os_error()));
+        }
+        let ftype = st.st_mode & libc::S_IFMT;
+        if ftype == libc::S_IFLNK {
+            return Err(PlatformError::ReparseBlocked(format!(
+                "symlink blocked: '{}'",
+                label.display()
+            )));
+        }
+        if ftype != libc::S_IFREG {
+            return Err(PlatformError::Denied(format!(
+                "clone_file_cow {role} '{}' is not a regular file",
+                label.display()
+            )));
+        }
+        #[allow(clippy::unnecessary_cast)]
+        let nlink = st.st_nlink as u64;
+        if nlink > 1 {
+            return Err(PlatformError::Denied(HARDLINK_BLOCKED_MSG.into()));
+        }
+        Ok(u64::try_from(st.st_size).unwrap_or(0))
+    }
+
+    fn clear_nonblock_fd(fd: RawFd) -> Result<(), PlatformError> {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(PlatformError::Io(std::io::Error::last_os_error()));
+        }
+        if (flags & libc::O_NONBLOCK) != 0
+            && unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0
+        {
+            return Err(PlatformError::Io(std::io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+
     let csrc = to_cstr(src)?;
     let cdst = to_cstr(dst)?;
 
     let src_fd = open_fd(&csrc, libc::O_RDONLY, 0, src)?;
     let src_file = unsafe { std::fs::File::from_raw_fd(src_fd) };
-    let src_meta = src_file.metadata()?;
-    if !src_meta.is_file() {
-        return Err(PlatformError::Denied(format!(
-            "clone_file_cow source '{}' is not a regular file",
-            src.display()
-        )));
-    }
-    let src_len = src_meta.len();
+    let src_len = verify_regular_no_hardlink_fd(src_file.as_raw_fd(), src, "source")?;
+    clear_nonblock_fd(src_file.as_raw_fd())?;
 
-    let dst_fd = open_fd(
-        &cdst,
-        libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
-        mode,
-        dst,
-    )?;
+    // Open dst WITHOUT O_TRUNC so post-open fstat verifies regular file & nlink <= 1
+    // BEFORE truncating or overwriting any bytes.
+    let dst_fd = open_fd(&cdst, libc::O_WRONLY | libc::O_CREAT, mode, dst)?;
     let dst_file = unsafe { std::fs::File::from_raw_fd(dst_fd) };
-    if !dst_file.metadata()?.is_file() {
-        return Err(PlatformError::Denied(format!(
-            "clone_file_cow destination '{}' is not a regular file",
-            dst.display()
-        )));
-    }
+    let _ = verify_regular_no_hardlink_fd(dst_file.as_raw_fd(), dst, "destination")?;
+    clear_nonblock_fd(dst_file.as_raw_fd())?;
+    dst_file.set_len(0)?;
     Ok((src_file, dst_file, src_len))
 }
 
@@ -768,6 +903,10 @@ fn clone_file_cow_impl(src: &Path, dst: &Path) -> Result<CowStrategy, PlatformEr
                 .map_err(|_| PlatformError::Denied("embedded NUL in temp dst path".into()))?;
             let rc = unsafe { clonefile(src_c.as_ptr(), tmp_c.as_ptr(), CLONE_NOFOLLOW) };
             if rc == 0 {
+                if let Err(e) = unix_validate_clone_endpoints(src, dst) {
+                    let _ = fs::remove_file(&tmp_dst);
+                    return Err(e);
+                }
                 if let Err(e) = fs::rename(&tmp_dst, dst) {
                     let _ = fs::remove_file(&tmp_dst);
                     return Err(PlatformError::Io(e));
@@ -953,7 +1092,16 @@ fn copy_tree_baseline(
                 observed_strategy,
             )?;
         } else if meta.is_file() {
-            let strat = clone_file_cow(&s_path, &d_path)?;
+            if is_hardlinked_file(&s_path)? {
+                continue;
+            }
+            let strat = match clone_file_cow(&s_path, &d_path) {
+                Ok(s) => s,
+                Err(PlatformError::Denied(ref msg)) if msg == HARDLINK_BLOCKED_MSG => {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             if strat != CowStrategy::SafeCopyFallback {
                 *observed_strategy = strat;
             }
@@ -1166,10 +1314,31 @@ impl ShadowWorkspace {
         })
     }
 
-    pub fn commit(mut self) -> Result<CommitReport, PlatformError> {
+    pub fn commit(self) -> Result<CommitReport, PlatformError> {
+        self.commit_inner(None)
+    }
+
+    pub fn commit_expected_digest(
+        self,
+        expected_diff_digest_hex: &str,
+    ) -> Result<CommitReport, PlatformError> {
+        self.commit_inner(Some(expected_diff_digest_hex))
+    }
+
+    fn commit_inner(
+        mut self,
+        expected_diff_digest_hex: Option<&str>,
+    ) -> Result<CommitReport, PlatformError> {
         // Re-verify entire shadow_dir tree + every affected base_dir path before touching base_dir.
         verify_tree_no_reparse(&self.shadow_dir)?;
         let diff = self.diff()?;
+        if let Some(expected) = expected_diff_digest_hex {
+            if diff.diff_digest_hex != expected {
+                return Err(PlatformError::Denied(
+                    "escrow diff mutated between validation and commit".into(),
+                ));
+            }
+        }
 
         let backup_dir = std::env::temp_dir().join(format!(
             "wardline_commit_bak_{}_{}",
@@ -1232,6 +1401,17 @@ impl ShadowWorkspace {
                             dst.display()
                         )));
                     }
+                    match is_hardlinked_file(&dst) {
+                        Ok(true) => {
+                            let _ = fs::remove_dir_all(&backup_dir);
+                            return Err(PlatformError::Denied(HARDLINK_BLOCKED_MSG.into()));
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            let _ = fs::remove_dir_all(&backup_dir);
+                            return Err(PlatformError::Io(e));
+                        }
+                    }
                     let bak_path = backup_dir.join(format!("bak_{}", backed_up.len()));
                     if let Err(e) = clone_file_cow(&dst, &bak_path) {
                         let _ = fs::remove_dir_all(&backup_dir);
@@ -1270,6 +1450,9 @@ impl ShadowWorkspace {
                     verify_rel_path_no_reparse(&self.base_dir, &entry.rel_path)?;
                     if fs::symlink_metadata(&dst).is_ok() {
                         let _ = assert_path_not_reparse(&dst)?;
+                        if is_hardlinked_file(&dst)? {
+                            return Err(PlatformError::Denied(HARDLINK_BLOCKED_MSG.into()));
+                        }
                         fs::remove_file(&dst)?;
                         files_deleted += 1;
                     }
@@ -1281,6 +1464,9 @@ impl ShadowWorkspace {
                 let src = join_rel(&self.shadow_dir, &entry.rel_path);
                 let dst = join_rel(&self.base_dir, &entry.rel_path);
                 let _ = assert_path_not_reparse(&src)?;
+                if is_hardlinked_file(&src)? {
+                    return Err(PlatformError::Denied(HARDLINK_BLOCKED_MSG.into()));
+                }
                 verify_rel_path_no_reparse(&self.base_dir, &entry.rel_path)?;
                 if let Some(parent) = dst.parent() {
                     ensure_dir_tracking_created(parent, &mut created_dirs)?;
@@ -1288,11 +1474,22 @@ impl ShadowWorkspace {
                 let existed = fs::symlink_metadata(&dst).is_ok();
                 if existed {
                     let _ = assert_path_not_reparse(&dst)?;
+                    if is_hardlinked_file(&dst)? {
+                        return Err(PlatformError::Denied(HARDLINK_BLOCKED_MSG.into()));
+                    }
                 } else {
                     // Record before clone_file_cow so a partial creation is always rolled back.
                     created_files.push(dst.clone());
                 }
                 let strat = clone_file_cow(&src, &dst)?;
+                if let Some(ref expected_after) = entry.after_blake3_hex {
+                    let (copied_hash, _) = hash_file_blake3(&dst)?;
+                    if hex::encode(copied_hash) != *expected_after {
+                        return Err(PlatformError::Denied(
+                            "escrow staged file mutated during commit".into(),
+                        ));
+                    }
+                }
                 if strat != CowStrategy::SafeCopyFallback {
                     commit_strategy = strat;
                 }
@@ -1307,6 +1504,9 @@ impl ShadowWorkspace {
                 verify_rel_path_no_reparse(&self.base_dir, &entry.rel_path)?;
                 if fs::symlink_metadata(&dst).is_ok() {
                     let _ = assert_path_not_reparse(&dst)?;
+                    if is_hardlinked_file(&dst)? {
+                        return Err(PlatformError::Denied(HARDLINK_BLOCKED_MSG.into()));
+                    }
                     fs::remove_file(&dst)?;
                     files_deleted += 1;
                 }
@@ -1762,5 +1962,104 @@ mod tests {
 
         ws.rollback().unwrap();
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn shadow_commit_expected_digest_succeeds_on_match_and_fails_closed_on_mutation() {
+        let base = fresh_test_dir("expected_digest");
+        fs::write(base.join("a.txt"), b"v1").unwrap();
+
+        // 1. Exact matching digest succeeds and applies the change.
+        let ws_ok = ShadowWorkspace::create(&base).unwrap();
+        fs::write(ws_ok.shadow_dir().join("a.txt"), b"v2").unwrap();
+        let diff_ok = ws_ok.diff().unwrap();
+        let report = ws_ok
+            .commit_expected_digest(&diff_ok.diff_digest_hex)
+            .unwrap();
+        assert_eq!(report.files_written, 1);
+        assert_eq!(report.diff_digest_hex, diff_ok.diff_digest_hex);
+        assert_eq!(fs::read(base.join("a.txt")).unwrap(), b"v2");
+
+        // 2. Post-diff mutation in shadow_dir fails closed with Denied and leaves base_dir untouched.
+        let ws_mut = ShadowWorkspace::create(&base).unwrap();
+        fs::write(ws_mut.shadow_dir().join("a.txt"), b"approved-v3").unwrap();
+        let approved_diff = ws_mut.diff().unwrap();
+
+        fs::write(ws_mut.shadow_dir().join("a.txt"), b"tampered-v3").unwrap();
+        fs::write(ws_mut.shadow_dir().join("evil.txt"), b"unapproved").unwrap();
+
+        let err = ws_mut
+            .commit_expected_digest(&approved_diff.diff_digest_hex)
+            .expect_err("mutated shadow_dir must fail closed");
+        assert!(matches!(err, PlatformError::Denied(_)));
+        assert_eq!(fs::read(base.join("a.txt")).unwrap(), b"v2");
+        assert!(!base.join("evil.txt").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cow_and_shadow_block_hardlinked_files() {
+        let dir = fresh_test_dir("hardlink_cow");
+        let outside_secret = dir.join("outside_secret.txt");
+        let linked_in_dir = dir.join("linked.txt");
+        let normal_src = dir.join("normal.txt");
+        fs::write(&outside_secret, b"outside-secret").unwrap();
+        fs::hard_link(&outside_secret, &linked_in_dir).unwrap();
+        fs::write(&normal_src, b"attacker-overwrite").unwrap();
+
+        assert!(!is_hardlinked_file(&dir).unwrap());
+        assert!(!is_hardlinked_file(&normal_src).unwrap());
+        assert!(is_hardlinked_file(&outside_secret).unwrap());
+        assert!(is_hardlinked_file(&linked_in_dir).unwrap());
+
+        // Hashing (open_verified_regular_read) rejects hardlinked files.
+        assert!(matches!(
+            hash_file_blake3(&linked_in_dir),
+            Err(PlatformError::Denied(_))
+        ));
+
+        // clone_file_cow rejects hardlinked source without creating destination.
+        let never_created = dir.join("never_created.txt");
+        assert!(matches!(
+            clone_file_cow(&linked_in_dir, &never_created),
+            Err(PlatformError::Denied(_))
+        ));
+        assert!(!never_created.exists());
+
+        // clone_file_cow rejects hardlinked destination without truncating or modifying it.
+        assert!(matches!(
+            clone_file_cow(&normal_src, &linked_in_dir),
+            Err(PlatformError::Denied(_))
+        ));
+        assert_eq!(fs::read(&outside_secret).unwrap(), b"outside-secret");
+
+        // ShadowWorkspace skips hardlinks on baseline creation and rejects hardlinked targets on commit.
+        let base = dir.join("ws");
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("safe.txt"), b"safe-v1").unwrap();
+        fs::hard_link(&outside_secret, base.join("leaked.txt")).unwrap();
+
+        let ws = ShadowWorkspace::create(&base).unwrap();
+        assert!(ws.shadow_dir().join("safe.txt").exists());
+        assert!(!ws.shadow_dir().join("leaked.txt").exists());
+
+        fs::write(ws.shadow_dir().join("safe.txt"), b"safe-v2").unwrap();
+        fs::write(ws.shadow_dir().join("leaked.txt"), b"overwrite-attempt").unwrap();
+        assert!(matches!(ws.commit(), Err(PlatformError::Denied(_))));
+        assert_eq!(fs::read(&outside_secret).unwrap(), b"outside-secret");
+        assert_eq!(fs::read(base.join("safe.txt")).unwrap(), b"safe-v1");
+
+        // Post-baseline hardlink planted on a deleted target in base_dir is also rejected before delete.
+        let base2 = dir.join("ws2");
+        fs::create_dir_all(&base2).unwrap();
+        fs::write(base2.join("target.txt"), b"v1").unwrap();
+        let ws2 = ShadowWorkspace::create(&base2).unwrap();
+        fs::remove_file(ws2.shadow_dir().join("target.txt")).unwrap();
+        fs::hard_link(base2.join("target.txt"), dir.join("target_alias.txt")).unwrap();
+        assert!(matches!(ws2.commit(), Err(PlatformError::Denied(_))));
+        assert_eq!(fs::read(base2.join("target.txt")).unwrap(), b"v1");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

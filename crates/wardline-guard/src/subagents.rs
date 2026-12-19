@@ -13,9 +13,11 @@
 //!   transitive descendant, purges all opaque handles, and rolls back active isolated escrows.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Path;
 
 use rand::rngs::OsRng;
 use rand::RngCore;
+use uuid::Uuid;
 use wardline_core::ProvenanceLabel;
 use wardline_policy::{SessionPhase, SessionState};
 
@@ -79,6 +81,8 @@ pub struct SubagentContext {
     pub actions_used: u64,
     pub max_actions: Option<u64>,
     pub isolated_escrow: bool,
+    pub owner_cert_id: Option<Uuid>,
+    pub owner_subject: Option<String>,
     exec: Option<SubagentExecState>,
 }
 
@@ -175,6 +179,55 @@ impl SubagentManager {
             .is_some_and(|e| e.active_escrow.is_some())
     }
 
+    pub fn active_escrow_shadow_dir(&self, agent_id: &str) -> Option<&Path> {
+        self.agents
+            .get(agent_id)
+            .filter(|a| a.active && !a.revoked && a.isolated_escrow)
+            .and_then(|a| a.exec.as_ref())
+            .and_then(|e| e.active_escrow.as_ref())
+            .map(|esc| esc.shadow.shadow_dir())
+    }
+
+    pub fn total_opaque_bytes(&self) -> usize {
+        self.agents
+            .values()
+            .filter(|a| a.active && !a.revoked)
+            .filter_map(|a| a.exec.as_ref())
+            .fold(0usize, |acc, exec| {
+                acc.saturating_add(exec.opaque_registry.total_bytes())
+            })
+    }
+
+    pub fn active_escrow_count(&self) -> usize {
+        self.agents
+            .values()
+            .filter(|a| a.active && !a.revoked)
+            .filter_map(|a| a.exec.as_ref())
+            .filter(|exec| exec.active_escrow.is_some())
+            .count()
+    }
+
+    /// Returns `(owner_cert_id, owner_subject)` for `agent_id` and every ancestor up to (excluding) `"root"`.
+    pub fn ancestor_owners(&self, agent_id: &str) -> Vec<(Option<Uuid>, Option<String>)> {
+        if agent_id == ROOT_AGENT_ID {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut cur = agent_id;
+        let mut visited = HashSet::new();
+        while cur != ROOT_AGENT_ID {
+            if !visited.insert(cur) || out.len() > (MAX_SUBAGENT_DEPTH as usize + 1) {
+                break;
+            }
+            let Some(ctx) = self.agents.get(cur) else {
+                break;
+            };
+            out.push((ctx.owner_cert_id, ctx.owner_subject.clone()));
+            cur = ctx.parent_agent_id.as_str();
+        }
+        out
+    }
+
     /// Computes `<tx_id>:<diff_digest_hex>` for a subagent's active isolated escrow, if any.
     pub fn active_escrow_diff_digest_hex(&self, agent_id: &str) -> Result<Option<String>, String> {
         let Some(escrow) = self
@@ -260,7 +313,7 @@ impl SubagentManager {
         Ok(())
     }
 
-    /// Spawns a new subagent with monotone provenance, phase, and action quota inheritance.
+    /// Spawns a new subagent with monotone provenance, phase, escrow, and action quota inheritance.
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         &mut self,
@@ -272,6 +325,36 @@ impl SubagentManager {
         root_provenance: &ProvenanceLabel,
         root_phase: SessionPhase,
         now_unix_s: u64,
+    ) -> Result<SubagentSummary, String> {
+        self.spawn_with_owner(
+            label,
+            parent_agent_id,
+            max_actions,
+            initial_phase,
+            isolated_escrow,
+            root_provenance,
+            root_phase,
+            now_unix_s,
+            None,
+            None,
+        )
+    }
+
+    /// Spawns a new subagent bound to an optional owning WardCert principal, enforcing monotone
+    /// provenance, phase, `isolated_escrow`, and action quota inheritance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with_owner(
+        &mut self,
+        label: String,
+        parent_agent_id: Option<String>,
+        max_actions: Option<u64>,
+        initial_phase: Option<SessionPhase>,
+        isolated_escrow: bool,
+        root_provenance: &ProvenanceLabel,
+        root_phase: SessionPhase,
+        now_unix_s: u64,
+        owner_cert_id: Option<Uuid>,
+        owner_subject: Option<String>,
     ) -> Result<SubagentSummary, String> {
         validate_subagent_label(&label)?;
         if matches!(max_actions, Some(0)) {
@@ -314,6 +397,12 @@ impl SubagentManager {
                 .agents
                 .get(&parent_id)
                 .ok_or_else(|| format!("unknown parent subagent '{parent_id}'"))?;
+            if isolated_escrow && !parent.isolated_escrow {
+                return Err(
+                    "child subagent cannot enable isolated_escrow=true when parent has isolated_escrow=false"
+                        .into(),
+                );
+            }
             let next_depth = parent.depth.saturating_add(1);
             if next_depth > MAX_SUBAGENT_DEPTH {
                 return Err(format!(
@@ -375,6 +464,8 @@ impl SubagentManager {
             actions_used: 0,
             max_actions: effective_max_actions,
             isolated_escrow,
+            owner_cert_id,
+            owner_subject,
             exec: Some(SubagentExecState {
                 session_state: SessionState::new(effective_phase),
                 provenance: child_prov,
@@ -544,6 +635,20 @@ impl SubagentManager {
         root_phase: SessionPhase,
         now_unix_s: u64,
     ) -> Vec<SubagentSummary> {
+        self.list_summaries_for_caller(root_provenance, root_phase, now_unix_s, None, true)
+    }
+
+    /// Returns creation-ordered summaries visible to the caller, syncing active lineages first.
+    /// Administrators (`is_admin == true`) and unauthenticated callers (`caller_cert_id.is_none()`)
+    /// see all subagents; non-admin cert callers see only subagents matching `caller_cert_id`.
+    pub fn list_summaries_for_caller(
+        &mut self,
+        root_provenance: &ProvenanceLabel,
+        root_phase: SessionPhase,
+        now_unix_s: u64,
+        caller_cert_id: Option<Uuid>,
+        is_admin: bool,
+    ) -> Vec<SubagentSummary> {
         let ids = self.order.clone();
         for id in &ids {
             let is_active = self
@@ -557,7 +662,11 @@ impl SubagentManager {
         let mut out = Vec::with_capacity(ids.len());
         for id in &ids {
             if let Some(agent) = self.agents.get_mut(id) {
-                out.push(agent.summary(now_unix_s));
+                let visible =
+                    is_admin || caller_cert_id.is_none() || agent.owner_cert_id == caller_cert_id;
+                if visible {
+                    out.push(agent.summary(now_unix_s));
+                }
             }
         }
         out
@@ -646,5 +755,143 @@ mod tests {
             .iter()
             .all(|s| s.provenance.integrity == IntegrityLevel::Untrusted
                 && s.session_phase == SessionPhase::Run));
+    }
+
+    #[test]
+    fn s4c_h9_m1_m5_monotone_isolated_escrow_owners_and_aggregate_helpers() {
+        let mut mgr = SubagentManager::new();
+        let root_prov = ProvenanceLabel::new_trusted();
+        let owner_a = Uuid::new_v4();
+        let owner_b = Uuid::new_v4();
+
+        // Parent with isolated_escrow = false cannot spawn child with isolated_escrow = true.
+        let parent_no_escrow = mgr
+            .spawn_with_owner(
+                "no-escrow-parent".into(),
+                None,
+                None,
+                None,
+                false,
+                &root_prov,
+                SessionPhase::Run,
+                1000,
+                Some(owner_a),
+                Some("org/team-a/worker".into()),
+            )
+            .unwrap();
+        let err = mgr
+            .spawn_with_owner(
+                "escalate-escrow-child".into(),
+                Some(parent_no_escrow.agent_id.clone()),
+                None,
+                None,
+                true,
+                &root_prov,
+                SessionPhase::Run,
+                1001,
+                Some(owner_a),
+                Some("org/team-a/worker".into()),
+            )
+            .unwrap_err();
+        assert!(err.contains("isolated_escrow"));
+
+        // Child with isolated_escrow = false under parent with isolated_escrow = false succeeds.
+        let child_no_escrow = mgr
+            .spawn_with_owner(
+                "ok-child".into(),
+                Some(parent_no_escrow.agent_id.clone()),
+                None,
+                None,
+                false,
+                &root_prov,
+                SessionPhase::Run,
+                1002,
+                Some(owner_b),
+                Some("org/team-b/sub".into()),
+            )
+            .unwrap();
+
+        // Parent with isolated_escrow = true CAN spawn child with isolated_escrow = true or false.
+        let parent_escrow = mgr
+            .spawn_with_owner(
+                "escrow-parent".into(),
+                None,
+                None,
+                None,
+                true,
+                &root_prov,
+                SessionPhase::Run,
+                1003,
+                Some(owner_b),
+                Some("org/team-b/lead".into()),
+            )
+            .unwrap();
+        assert!(mgr
+            .spawn_with_owner(
+                "escrow-child".into(),
+                Some(parent_escrow.agent_id.clone()),
+                None,
+                None,
+                true,
+                &root_prov,
+                SessionPhase::Run,
+                1004,
+                Some(owner_b),
+                Some("org/team-b/sub2".into()),
+            )
+            .is_ok());
+
+        // ancestor_owners walks child -> parent up to root.
+        let owners = mgr.ancestor_owners(&child_no_escrow.agent_id);
+        assert_eq!(
+            owners,
+            vec![
+                (Some(owner_b), Some("org/team-b/sub".into())),
+                (Some(owner_a), Some("org/team-a/worker".into())),
+            ]
+        );
+        assert!(mgr.ancestor_owners(ROOT_AGENT_ID).is_empty());
+
+        // list_summaries_for_caller filters non-admin cert callers to their own subagents.
+        let visible_a = mgr.list_summaries_for_caller(
+            &root_prov,
+            SessionPhase::Run,
+            1005,
+            Some(owner_a),
+            false,
+        );
+        assert_eq!(visible_a.len(), 1);
+        assert_eq!(visible_a[0].agent_id, parent_no_escrow.agent_id);
+
+        let visible_b = mgr.list_summaries_for_caller(
+            &root_prov,
+            SessionPhase::Run,
+            1005,
+            Some(owner_b),
+            false,
+        );
+        assert_eq!(visible_b.len(), 3);
+
+        let visible_admin =
+            mgr.list_summaries_for_caller(&root_prov, SessionPhase::Run, 1005, Some(owner_a), true);
+        assert_eq!(visible_admin.len(), 4);
+
+        // total_opaque_bytes aggregates across all active subagents.
+        assert_eq!(mgr.total_opaque_bytes(), 0);
+        assert_eq!(mgr.active_escrow_count(), 0);
+        let mut st = mgr.take_exec_state(&parent_no_escrow.agent_id).unwrap();
+        let _ = st
+            .opaque_registry
+            .mint(
+                vec![b'K'; 128],
+                ProvenanceLabel::new_trusted(),
+                vec![],
+                true,
+                1005,
+                Some(60),
+            )
+            .unwrap();
+        mgr.restore_exec_state(&parent_no_escrow.agent_id, st);
+        assert_eq!(mgr.total_opaque_bytes(), 128);
     }
 }

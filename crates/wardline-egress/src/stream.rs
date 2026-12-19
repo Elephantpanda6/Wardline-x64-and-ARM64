@@ -2,7 +2,7 @@
 
 use std::cmp::Reverse;
 use std::io::{ErrorKind, Read};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use wardline_core::NetMethod;
@@ -32,6 +32,7 @@ const MAX_CHUNK_TRAILER_BYTES: usize = 16 * 1024;
 /// split arbitrarily across chunk boundaries are completely redacted with [`REDACTED_MARKER`].
 pub struct StreamScrubber {
     secrets: Vec<Zeroizing<Vec<u8>>>,
+    first_byte_buckets: [Vec<usize>; 256],
     max_secret_len: usize,
     pending: Zeroizing<Vec<u8>>,
     redacted_prefix: usize,
@@ -106,9 +107,16 @@ impl StreamScrubber {
                 .then_with(|| a.as_slice().cmp(b.as_slice()))
         });
         filtered.dedup_by(|a, b| a.as_slice() == b.as_slice());
+        let mut first_byte_buckets: [Vec<usize>; 256] = std::array::from_fn(|_| Vec::new());
+        for (idx, secret) in filtered.iter().enumerate() {
+            if let Some(&first) = secret.first() {
+                first_byte_buckets[usize::from(first)].push(idx);
+            }
+        }
         let max_secret_len = filtered.iter().map(|b| b.len()).max().unwrap_or(0);
         Self {
             secrets: filtered,
+            first_byte_buckets,
             max_secret_len,
             pending: Zeroizing::new(Vec::new()),
             redacted_prefix: 0,
@@ -184,37 +192,38 @@ impl StreamScrubber {
             return Vec::new();
         }
 
-        let mut spans: Vec<(usize, usize)> = Vec::new();
+        let scan_limit = if final_flush { buf_len } else { safe_limit };
+        let mut merged: Vec<(usize, usize)> = Vec::new();
         let active_prefix = self.redacted_prefix.min(buf_len);
         if active_prefix > 0 {
-            spans.push((0, active_prefix));
-        }
-        for secret in &self.secrets {
-            let needle = secret.as_slice();
-            if needle.is_empty() || needle.len() > buf_len {
-                continue;
-            }
-            let mut pos = 0usize;
-            while pos + needle.len() <= buf_len {
-                if &self.pending[pos..pos + needle.len()] == needle {
-                    spans.push((pos, pos + needle.len()));
-                }
-                pos += 1;
-            }
+            merged.push((0, active_prefix));
         }
 
-        spans.sort_by_key(|&(s, e)| (s, Reverse(e)));
-        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
-        for (s, e) in spans {
-            if let Some(last) = merged.last_mut() {
-                if s < last.1 {
-                    if e > last.1 {
-                        last.1 = e;
+        // Single-pass scan bounded to `0..scan_limit` using first-byte dispatch buckets
+        // (sorted longest-first) and on-the-fly merging. Any secret starting at `>= safe_limit`
+        // stays in `pending` and merges via `active_prefix` if overlapping.
+        for pos in 0..scan_limit {
+            let bucket = &self.first_byte_buckets[usize::from(self.pending[pos])];
+            if bucket.is_empty() {
+                continue;
+            }
+            let remaining = buf_len - pos;
+            for &secret_idx in bucket {
+                let needle = self.secrets[secret_idx].as_slice();
+                if needle.len() <= remaining && &self.pending[pos..pos + needle.len()] == needle {
+                    let end = pos + needle.len();
+                    if let Some(last) = merged.last_mut() {
+                        if pos < last.1 {
+                            if end > last.1 {
+                                last.1 = end;
+                            }
+                            break;
+                        }
                     }
-                    continue;
+                    merged.push((pos, end));
+                    break;
                 }
             }
-            merged.push((s, e));
         }
 
         let mut out = Vec::with_capacity(safe_limit);
@@ -249,8 +258,10 @@ impl StreamScrubber {
         }
 
         if cursor > 0 {
-            self.pending[..cursor].zeroize();
-            self.pending.drain(0..cursor);
+            let rem = buf_len - cursor;
+            self.pending.copy_within(cursor..buf_len, 0);
+            self.pending[rem..buf_len].zeroize();
+            self.pending.truncate(rem);
         }
         self.redacted_prefix = if final_flush { 0 } else { next_redacted_prefix };
         self.in_redacted_span = !final_flush && next_in_redacted_span;
@@ -704,15 +715,13 @@ pub(crate) fn read_response_head_streaming(
     let mut total_read: u64 = 0;
 
     loop {
-        let now = Instant::now();
-        if now >= deadline {
+        if Instant::now() >= deadline {
             scratch.zeroize();
             return Err(HeadReadFailure::Error {
                 err: EgressError::Transport("upstream response header read timed out".into()),
                 total_read,
             });
         }
-        let _ = stream.set_read_timeout(Some((deadline - now).max(Duration::from_millis(1))));
         let n = match stream.read(&mut scratch[..]) {
             Ok(n) => n,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
@@ -742,6 +751,16 @@ pub(crate) fn read_response_head_streaming(
         let mut parsed = httparse::Response::new(&mut hdr_slots);
         match parsed.parse(&header_buf) {
             Ok(httparse::Status::Complete(body_offset)) => {
+                if body_offset > MAX_RESPONSE_HEADER_BYTES {
+                    scratch.zeroize();
+                    header_buf.zeroize();
+                    return Err(HeadReadFailure::Error {
+                        err: EgressError::Transport(
+                            "upstream HTTP response headers exceeded safe size limit".into(),
+                        ),
+                        total_read,
+                    });
+                }
                 let status = parsed.code.unwrap_or(502);
                 let is_chunked = match validate_response_encoding_headers(parsed.headers) {
                     Ok(c) => c,
@@ -819,6 +838,7 @@ pub(crate) fn scrub_headers(
     (clean, hits)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_sse_wire_body(
     slice: &[u8],
     decoder: &mut Option<IncrementalChunkedDecoder>,
@@ -826,6 +846,8 @@ fn process_sse_wire_body(
     sse: &mut SseParser,
     collected: &mut Vec<SseEvent>,
     cb: &mut dyn FnMut(&SseEvent),
+    scrubbed_bytes_emitted: &mut u64,
+    max_scrubbed_bytes: u64,
 ) -> Result<(), EgressError> {
     if slice.is_empty() {
         return Ok(());
@@ -842,6 +864,11 @@ fn process_sse_wire_body(
     }
     let scrubbed = scrubber.push(payload);
     if !scrubbed.is_empty() {
+        let next = scrubbed_bytes_emitted.saturating_add(scrubbed.len() as u64);
+        if next > max_scrubbed_bytes {
+            return Err(EgressError::ResponseTooLarge(max_scrubbed_bytes));
+        }
+        *scrubbed_bytes_emitted = next;
         for ev in sse.try_feed(&scrubbed)? {
             cb(&ev);
             collected.push(ev);
@@ -906,6 +933,8 @@ impl EgressClient {
 
         let (clean_headers, header_hits) = scrub_headers(&head.raw_headers, &opened.scrub_secrets);
         let mut body_scrubber = StreamScrubber::from_labeled_secrets(&opened.scrub_secrets);
+        let max_scrubbed_bytes = self.max_scrubbed_response_bytes();
+        let mut scrubbed_bytes_emitted: u64 = 0;
         let mut parser = SseParser::new();
         let mut events = Vec::new();
         let mut total_read = head.total_wire_read;
@@ -964,6 +993,8 @@ impl EgressClient {
                 &mut parser,
                 &mut events,
                 &mut *on_event,
+                &mut scrubbed_bytes_emitted,
+                max_scrubbed_bytes,
             ) {
                 if total_read > 0 {
                     let _ = self.record_stream_bytes(
@@ -990,8 +1021,7 @@ impl EgressClient {
 
             let mut scratch = Zeroizing::new([0u8; 4096]);
             while need_more {
-                let now = Instant::now();
-                if now >= opened.deadline {
+                if Instant::now() >= opened.deadline {
                     scratch.zeroize();
                     if total_read > 0 {
                         let _ = self.record_stream_bytes(
@@ -1006,9 +1036,6 @@ impl EgressClient {
                     in_flight.release_all();
                     return Err(EgressError::Transport("SSE stream read timed out".into()));
                 }
-                let _ = opened
-                    .stream
-                    .set_read_timeout(Some((opened.deadline - now).max(Duration::from_millis(1))));
                 let n = match opened.stream.read(&mut scratch[..]) {
                     Ok(n) => n,
                     Err(e) if e.kind() == ErrorKind::Interrupted => continue,
@@ -1065,6 +1092,8 @@ impl EgressClient {
                     &mut parser,
                     &mut events,
                     &mut *on_event,
+                    &mut scrubbed_bytes_emitted,
+                    max_scrubbed_bytes,
                 ) {
                     scratch.zeroize();
                     if total_read > 0 {
@@ -1125,6 +1154,9 @@ impl EgressClient {
 
         let (tail, body_hits) = body_scrubber.finish_with_hits();
         if !tail.is_empty() {
+            if scrubbed_bytes_emitted.saturating_add(tail.len() as u64) > max_scrubbed_bytes {
+                return Err(EgressError::ResponseTooLarge(max_scrubbed_bytes));
+            }
             for ev in parser.try_feed(&tail)? {
                 on_event(&ev);
                 events.push(ev);
@@ -1142,5 +1174,55 @@ impl EgressClient {
             bytes_transferred: total_read,
             scrubbed_hits: header_hits.saturating_add(body_hits),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn s4b_m1_stream_scrubber_avoids_quadratic_rescan_with_many_long_secrets_and_tiny_chunks() {
+        let mut secrets: Vec<Vec<u8>> = (0..128)
+            .map(|i| format!("tok_synthetic_{i:03}_{}", "x".repeat(500)).into_bytes())
+            .collect();
+        let needle_short = ["ward", "_mid_", "sec_42"].concat();
+        let needle_overlap = ["sec_42", "_tail_", "99"].concat();
+        secrets.push(needle_short.as_bytes().to_vec());
+        secrets.push(needle_overlap.as_bytes().to_vec());
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"hdr:");
+        payload.resize(payload.len() + 8192, b'a');
+        payload.extend_from_slice(needle_short.as_bytes());
+        payload.extend_from_slice(b"|");
+        payload.extend_from_slice(needle_short.as_bytes());
+        payload.extend_from_slice(b"_tail_99");
+        payload.resize(payload.len() + 8192, b'b');
+        payload.extend_from_slice(&secrets[77]);
+        payload.extend_from_slice(b":end");
+
+        let t0 = Instant::now();
+        let mut scrubber = StreamScrubber::new(secrets.iter().map(Vec::as_slice));
+        let mut out = Vec::new();
+        for ch in payload.chunks(4) {
+            out.extend_from_slice(&scrubber.push(ch));
+        }
+        let (tail, hits) = scrubber.finish_with_hits();
+        out.extend_from_slice(&tail);
+        let elapsed = t0.elapsed();
+
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected linear-time scrubbing, took {elapsed:?}"
+        );
+        assert_eq!(hits, 3);
+        assert!(!text.contains(&needle_short));
+        assert!(!text.contains(&needle_overlap));
+        assert!(!text.contains("tok_synthetic_077_"));
+        assert!(text.starts_with("hdr:"));
+        assert!(text.ends_with(":end"));
     }
 }

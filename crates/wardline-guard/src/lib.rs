@@ -11,6 +11,7 @@ pub mod protocol;
 pub mod reload;
 pub mod subagents;
 
+use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -22,6 +23,7 @@ use wardline_egress::BudgetStore;
 use wardline_log::WalWriter;
 use wardline_policy::{CedarEvaluator, CompiledPolicy, SessionPhase, SessionState};
 use wardline_vault::VaultStore;
+use zeroize::Zeroizing;
 
 pub use daemon::{GuardEngine, GuardRuntimeConfig, VerifiedCertInfo};
 pub use pipe_server::{send_pipe_request, serve_hardened_pipe, PipeClient};
@@ -36,6 +38,9 @@ pub use subagents::{
     SubagentManager, MAX_ACTIVE_SUBAGENTS, MAX_RETAINED_REVOKED_SUBAGENTS, MAX_SUBAGENT_DEPTH,
     MAX_SUBAGENT_LABEL_LEN, ROOT_AGENT_ID,
 };
+pub use wardline_platform::ipc::{
+    default_ipc_endpoint, install_shutdown_handler, shutdown_signal_received,
+};
 
 pub fn guard_banner() -> String {
     let (arch, abi) = wardline_sandbox::engine_identity();
@@ -43,9 +48,29 @@ pub fn guard_banner() -> String {
 }
 
 pub fn decode_hex_32(hex_str: &str, label: &str) -> Result<[u8; 32]> {
-    let raw = hex::decode(hex_str.trim()).with_context(|| format!("invalid hex for {label}"))?;
-    raw.try_into()
-        .map_err(|_| anyhow::anyhow!("{label} must be exactly 32 bytes (64 hex chars)"))
+    let raw = Zeroizing::new(
+        hex::decode(hex_str.trim()).with_context(|| format!("invalid hex for {label}"))?,
+    );
+    if raw.len() != 32 {
+        anyhow::bail!("{label} must be exactly 32 bytes (64 hex chars)");
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&raw);
+    Ok(out)
+}
+
+fn is_symlink_or_reparse(meta: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
 }
 
 pub struct GuardInitOptions<'a> {
@@ -104,16 +129,17 @@ pub fn init_guard_engine_with_policy_options(
         (None, None) => None,
     };
 
-    if sig_opts.preloaded_policy_bytes.is_none() {
-        if let Some(pk) = sig_opts.policy_pubkey {
-            let sig_path = sig_opts
-                .policy_sig_path
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| default_policy_sig_path(opts.policy_path));
+    let mut initial_sig_issued_unix_s: Option<u64> = None;
+    if let Some(pk) = sig_opts.policy_pubkey {
+        let sig_path = sig_opts
+            .policy_sig_path
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| default_policy_sig_path(opts.policy_path));
+        if sig_opts.preloaded_policy_bytes.is_none() {
             let envelope = read_policy_envelope(&sig_path).with_context(|| {
                 format!("reading policy signature envelope '{}'", sig_path.display())
             })?;
-            verify_policy_bytes(
+            let verified = verify_policy_bytes(
                 &policy_bytes,
                 cedar_bytes.as_deref(),
                 &envelope,
@@ -121,6 +147,17 @@ pub fn init_guard_engine_with_policy_options(
                 daemon::unix_now_secs(),
             )
             .with_context(|| format!("verifying signed policy '{}'", opts.policy_path.display()))?;
+            initial_sig_issued_unix_s = Some(verified.issued_unix_s);
+        } else if let Ok(envelope) = read_policy_envelope(&sig_path) {
+            if let Ok(verified) = verify_policy_bytes(
+                &policy_bytes,
+                cedar_bytes.as_deref(),
+                &envelope,
+                &pk,
+                daemon::unix_now_secs(),
+            ) {
+                initial_sig_issued_unix_s = Some(verified.issued_unix_s);
+            }
         }
     }
 
@@ -157,7 +194,32 @@ pub fn init_guard_engine_with_policy_options(
         Some(s) => s.to_path_buf(),
         None => base_dir.join(".wardline"),
     };
-    std::fs::create_dir_all(&state_dir)?;
+    match std::fs::symlink_metadata(&state_dir) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) {
+                anyhow::bail!(
+                    "refusing to use symlink or reparse point as state_dir '{}'",
+                    state_dir.display()
+                );
+            }
+            if !meta.is_dir() {
+                anyhow::bail!(
+                    "state_dir '{}' exists and is not a directory",
+                    state_dir.display()
+                );
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(&state_dir)?;
+        }
+        Err(e) => return Err(e.into()),
+    }
+    wardline_platform::acl::protect_path_owner_only(&state_dir).with_context(|| {
+        format!(
+            "applying owner-only permissions to state_dir '{}'",
+            state_dir.display()
+        )
+    })?;
 
     let vault = VaultStore::open(&state_dir.join("vault"))?;
     let approvals = ApprovalStore::open(&state_dir.join("approvals.redb"))?;
@@ -171,13 +233,13 @@ pub fn init_guard_engine_with_policy_options(
             base_dir.join(configured)
         }
     };
-    let seal_seed = opts
+    let seal_seed: Option<Zeroizing<[u8; 32]>> = opts
         .seal_key_hex
-        .map(|h| decode_hex_32(h, "seal-key"))
+        .map(|h| decode_hex_32(h, "seal-key").map(Zeroizing::new))
         .transpose()?;
     let wal = WalWriter::new(
         wal_path,
-        seal_seed,
+        seal_seed.as_deref().copied(),
         policy.manifest.audit.seal_interval_events,
     )?;
 
@@ -205,6 +267,9 @@ pub fn init_guard_engine_with_policy_options(
     if let Some(pk) = sig_opts.policy_pubkey {
         reloader =
             reloader.with_policy_signature(pk, sig_opts.policy_sig_path.map(Path::to_path_buf));
+        if let Some(issued) = initial_sig_issued_unix_s {
+            reloader = reloader.with_initial_sig_issued_unix_s(issued);
+        }
     }
     if let Some(cpath) = sig_opts.cedar_path {
         reloader = reloader.with_cedar(cpath, cedar_bytes.as_deref());

@@ -182,6 +182,13 @@ fn bsdPreExec(
     if (ctx.isolation_level == @intFromEnum(common.WlIsolationLevel.l0_restricted_job)) {
         return .{};
     }
+    if (ctx.isolation_level == @intFromEnum(common.WlIsolationLevel.l1_5_hardened)) {
+        return .{
+            .status = .isolation_unavailable,
+            .errno_val = 0,
+            .detail = "FreeBSD/BSD native engine does not support L1.5 hardened isolation",
+        };
+    }
 
     if (builtin.os.tag == .freebsd) {
         if (elfHasPtInterp(ctx.exe_path_z)) {
@@ -388,6 +395,13 @@ export fn wl_spawn_isolated(
     if (!common.validateSpawnReq(req, io, res)) {
         return res.status_code;
     }
+    if (req.isolation_level == @intFromEnum(common.WlIsolationLevel.l1_5_hardened)) {
+        res.* = std.mem.zeroes(common.WlSpawnResult);
+        res.struct_size = @sizeOf(common.WlSpawnResult);
+        common.writeDetail(io, res, "FreeBSD/BSD native engine does not support L1.5 hardened isolation");
+        res.status_code = @intFromEnum(common.WlStatusCode.isolation_unavailable);
+        return res.status_code;
+    }
 
     const exe_slice = if (req.executable_utf8) |p| p[0..req.executable_len] else "";
     const bin_info = px.inspectExecutableOnDisk(exe_slice);
@@ -428,6 +442,13 @@ export fn wl_spawn_streaming(
     const req = req_opt orelse return @intFromEnum(common.WlStatusCode.invalid_arg);
     const out_handle = out_handle_opt orelse return @intFromEnum(common.WlStatusCode.invalid_arg);
     if (!common.validateStreamReq(req, out_handle, detail_ptr, detail_cap, out_detail_len)) {
+        return out_handle.status_code;
+    }
+    if (req.isolation_level == @intFromEnum(common.WlIsolationLevel.l1_5_hardened)) {
+        out_handle.* = std.mem.zeroes(common.WlStreamHandle);
+        out_handle.struct_size = @sizeOf(common.WlStreamHandle);
+        out_handle.status_code = @intFromEnum(common.WlStatusCode.isolation_unavailable);
+        common.writeDetailBuf(detail_ptr, detail_cap, out_detail_len, "FreeBSD/BSD native engine does not support L1.5 hardened isolation");
         return out_handle.status_code;
     }
 
@@ -554,4 +575,31 @@ test "FreeBSD Capsicum rights layout and ELF64 phdr fail-closed bounds (S1A-H3, 
         },
         else => return error.TestUnexpectedResult,
     }
+}
+
+test "FreeBSD/BSD engine fails closed on direct L1.5 hardened requests (R1-M1)" {
+    var req = std.mem.zeroes(common.WlSpawnRequest);
+    req.struct_size = @sizeOf(common.WlSpawnRequest);
+    req.abi_version = common.abi_version;
+    req.isolation_level = @intFromEnum(common.WlIsolationLevel.l1_5_hardened);
+
+    var detail_buf: [128]u8 = @splat(0);
+    var io = common.WlIoBuffers{
+        .stdout_ptr = null,
+        .stdout_cap = 0,
+        .stderr_ptr = null,
+        .stderr_cap = 0,
+        .detail_ptr = &detail_buf,
+        .detail_cap = detail_buf.len,
+    };
+    var res = std.mem.zeroes(common.WlSpawnResult);
+    const st_iso = wl_spawn_isolated(&req, &io, &res);
+    try std.testing.expectEqual(@intFromEnum(common.WlStatusCode.isolation_unavailable), st_iso);
+    try std.testing.expectEqual(@intFromEnum(common.WlStatusCode.isolation_unavailable), res.status_code);
+
+    var stream_h = std.mem.zeroes(common.WlStreamHandle);
+    var detail_len: usize = 0;
+    const st_stream = wl_spawn_streaming(&req, &stream_h, &detail_buf, detail_buf.len, &detail_len);
+    try std.testing.expectEqual(@intFromEnum(common.WlStatusCode.isolation_unavailable), st_stream);
+    try std.testing.expectEqual(@intFromEnum(common.WlStatusCode.isolation_unavailable), stream_h.status_code);
 }

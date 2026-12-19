@@ -726,6 +726,90 @@ fn scope_matches(constraint: &ScopeConstraint, actual: &EntityUid) -> bool {
     }
 }
 
+fn collapse_slashes(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_slash = false;
+    for ch in raw.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                out.push('/');
+                prev_slash = true;
+            }
+        } else {
+            out.push(ch);
+            prev_slash = false;
+        }
+    }
+    out
+}
+
+fn normalize_cedar_path_like_pattern(pat: &str) -> String {
+    let slash = pat.replace('\\', "/");
+    let mut cleaned = collapse_slashes(&slash);
+    while cleaned.contains("/./") {
+        cleaned = cleaned.replace("/./", "/");
+    }
+    while let Some(rest) = cleaned.strip_prefix("./") {
+        if rest.is_empty() || rest.starts_with(['*', '?']) {
+            break;
+        }
+        cleaned = rest.to_string();
+    }
+    cleaned
+}
+
+fn format_canonical_destination(url: &str) -> Result<String, wardline_core::CoreError> {
+    let (scheme, host, port, path) = parse_canonical_destination(url)?;
+    let formatted_host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host
+    };
+    let is_default_port = (scheme == "https" && port == 443) || (scheme == "http" && port == 80);
+    if is_default_port {
+        Ok(format!("{scheme}://{formatted_host}{path}"))
+    } else {
+        Ok(format!("{scheme}://{formatted_host}:{port}{path}"))
+    }
+}
+
+fn normalize_cedar_destination_like_pattern(pat: &str) -> String {
+    let trimmed = pat.trim();
+    if let Some((scheme_raw, rest)) = trimmed.split_once("://") {
+        let scheme = scheme_raw.to_ascii_lowercase();
+        let (auth_raw, path_raw) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        };
+        let auth_lc = auth_raw.to_ascii_lowercase();
+        let auth_canon = if let Some(after_open) = auth_lc.strip_prefix('[') {
+            if let Some((addr_part, after_close)) = after_open.split_once(']') {
+                let host_part = if let Ok(v6) = addr_part.parse::<std::net::Ipv6Addr>() {
+                    format!("[{v6}]")
+                } else {
+                    format!("[{addr_part}]")
+                };
+                let port_part = match (scheme.as_str(), after_close) {
+                    ("https", ":443") | ("http", ":80") => "",
+                    _ => after_close,
+                };
+                format!("{host_part}{port_part}")
+            } else {
+                auth_lc
+            }
+        } else {
+            match (scheme.as_str(), auth_lc.rsplit_once(':')) {
+                ("https", Some((h, "443"))) | ("http", Some((h, "80"))) => h.to_string(),
+                _ => auth_lc,
+            }
+        };
+        let path_collapsed = collapse_slashes(path_raw);
+        format!("{scheme}://{auth_canon}{path_collapsed}")
+    } else {
+        collapse_slashes(trimmed)
+    }
+}
+
 fn cedar_like_matches(text: &str, pattern: &str) -> bool {
     let t: Vec<char> = text.chars().collect();
     let p: Vec<char> = pattern.chars().collect();
@@ -815,7 +899,37 @@ fn eval_expr(
         }
         Expr::Like(lhs, pat) => match eval_expr(lhs, principal, action, resource, ctx)? {
             EvalValue::Str(s) => Ok(EvalValue::Bool(cedar_like_matches(&s, pat))),
-            EvalValue::Entity(e) => Ok(EvalValue::Bool(cedar_like_matches(&e.id, pat))),
+            EvalValue::Entity(e) => match e.type_name.as_str() {
+                "Wardline::Path" => {
+                    let norm = normalize_cedar_path(&e.id)
+                        .map_err(|err| format!("invalid path '{}' in 'like': {err}", e.id))?;
+                    let text = norm.replace('\\', "/");
+                    let norm_pat = normalize_cedar_path_like_pattern(pat);
+                    let case_insensitive = cfg!(any(windows, target_os = "macos"))
+                        || looks_like_windows_style_path(&e.id)
+                        || looks_like_windows_style_path(pat);
+                    let matched = if case_insensitive {
+                        cedar_like_matches(
+                            &text.to_ascii_lowercase(),
+                            &norm_pat.to_ascii_lowercase(),
+                        )
+                    } else {
+                        cedar_like_matches(&text, &norm_pat)
+                    };
+                    Ok(EvalValue::Bool(matched))
+                }
+                "Wardline::Destination" => {
+                    let canonical_dest = format_canonical_destination(&e.id).map_err(|err| {
+                        format!("invalid destination '{}' in 'like': {err}", e.id)
+                    })?;
+                    let norm_pat = normalize_cedar_destination_like_pattern(pat);
+                    Ok(EvalValue::Bool(cedar_like_matches(
+                        &canonical_dest,
+                        &norm_pat,
+                    )))
+                }
+                _ => Ok(EvalValue::Bool(cedar_like_matches(&e.id, pat))),
+            },
             other => Err(format!(
                 "type error in 'like': expected string/entity, got {other:?}"
             )),
@@ -862,15 +976,43 @@ impl CedarEvaluator {
     pub fn evaluate(&self, action: &ActionRequest, ctx: &AbacContext) -> Decision {
         match action {
             ActionRequest::FsRead { path } => {
+                if let Err(err) = normalize_cedar_path(path) {
+                    return Decision::Deny {
+                        reason: format!(
+                            "denied by secondary Cedar ABAC policy (unsafe path fail-closed): {err}"
+                        ),
+                    };
+                }
                 self.evaluate_single("fs_read", "Wardline::Path", path, ctx)
             }
             ActionRequest::FsWrite { path } => {
+                if let Err(err) = normalize_cedar_path(path) {
+                    return Decision::Deny {
+                        reason: format!(
+                            "denied by secondary Cedar ABAC policy (unsafe path fail-closed): {err}"
+                        ),
+                    };
+                }
                 self.evaluate_single("fs_write", "Wardline::Path", path, ctx)
             }
             ActionRequest::FsDelete { path } => {
+                if let Err(err) = normalize_cedar_path(path) {
+                    return Decision::Deny {
+                        reason: format!(
+                            "denied by secondary Cedar ABAC policy (unsafe path fail-closed): {err}"
+                        ),
+                    };
+                }
                 self.evaluate_single("fs_delete", "Wardline::Path", path, ctx)
             }
             ActionRequest::NetworkRequest { url, .. } => {
+                if let Err(err) = parse_canonical_destination(url) {
+                    return Decision::Deny {
+                        reason: format!(
+                            "denied by secondary Cedar ABAC policy (invalid destination URL fail-closed): {err}"
+                        ),
+                    };
+                }
                 self.evaluate_single("net_fetch", "Wardline::Destination", url, ctx)
             }
             ActionRequest::ProcessExec { executable, args } => {
@@ -891,13 +1033,20 @@ impl CedarEvaluator {
                         };
                     }
                 };
-                let mut candidates: Vec<&str> =
-                    Vec::with_capacity(unwrapped.wrapper_chain.len() + 2);
+                let mut candidates: Vec<&str> = Vec::with_capacity(
+                    unwrapped.wrapper_chain.len() + unwrapped.wrapper_paths.len() + 2,
+                );
                 candidates.push(executable.as_str());
                 for wrapper in &unwrapped.wrapper_chain {
                     let w = wrapper.as_str();
                     if !candidates.contains(&w) {
                         candidates.push(w);
+                    }
+                }
+                for wrapper_path in &unwrapped.wrapper_paths {
+                    let wp = wrapper_path.as_str();
+                    if !candidates.contains(&wp) {
+                        candidates.push(wp);
                     }
                 }
                 let target = unwrapped.executable.as_str();
@@ -1623,5 +1772,210 @@ permit(
                 "expected principal '{denied_p}' to NOT match org hierarchy"
             );
         }
+    }
+
+    #[test]
+    fn r1_h2_prevalidates_unsafe_paths_and_urls_fail_closed_even_under_broad_permit() {
+        let broad_permit = CedarEvaluator::from_cedar_str(
+            r#"
+permit(principal, action, resource);
+"#,
+        )
+        .unwrap();
+        let ctx = AbacContext::default();
+
+        for unsafe_path in [
+            "../etc/passwd",
+            "workspace/../../etc/passwd",
+            r"C:\work\secret.txt:ads",
+            r"\\?\C:\Windows\System32\cmd.exe",
+            "/workspace/file\0.txt",
+            "//server/share/file.txt",
+        ] {
+            for req in [
+                ActionRequest::FsRead {
+                    path: unsafe_path.into(),
+                },
+                ActionRequest::FsWrite {
+                    path: unsafe_path.into(),
+                },
+                ActionRequest::FsDelete {
+                    path: unsafe_path.into(),
+                },
+            ] {
+                assert!(
+                    matches!(broad_permit.evaluate(&req, &ctx), Decision::Deny { .. }),
+                    "expected unsafe path '{unsafe_path}' to be denied fail-closed for {req:?}"
+                );
+            }
+        }
+
+        for invalid_url in [
+            "not-a-valid-url",
+            "https://user:pass@api.github.com/repos",
+            "https://api.github.com/repos/../admin",
+            "https://api.github.com/repos/%2e%2e/admin",
+            "https://api.github.com/ok\r\n",
+        ] {
+            let req = ActionRequest::NetworkRequest {
+                method: wardline_core::NetMethod::Get,
+                url: invalid_url.into(),
+                grant_id: None,
+            };
+            assert!(
+                matches!(broad_permit.evaluate(&req, &ctx), Decision::Deny { .. }),
+                "expected invalid destination '{invalid_url}' to be denied fail-closed"
+            );
+        }
+    }
+
+    #[test]
+    fn r1_h2_like_canonicalizes_paths_and_destinations_including_ipv6_and_ports() {
+        let cedar_src = r#"
+permit(principal, action == Wardline::Action::"fs_read", resource);
+forbid(principal, action == Wardline::Action::"fs_read", resource)
+when { resource like "/workspace/secrets/*" };
+forbid(principal, action == Wardline::Action::"fs_read", resource)
+when { resource like "workspace/private/*" };
+forbid(principal, action == Wardline::Action::"fs_read", resource)
+when { resource like "c:/work/vault/*" };
+
+permit(principal, action == Wardline::Action::"net_fetch", resource);
+forbid(principal, action == Wardline::Action::"net_fetch", resource)
+when { resource like "*/admin/*" };
+forbid(principal, action == Wardline::Action::"net_fetch", resource)
+when { resource like "HTTPS://Api.GitHub.COM:443/secret/*" };
+forbid(principal, action == Wardline::Action::"net_fetch", resource)
+when { resource like "https://api.github.com:8443/internal/*" };
+forbid(principal, action == Wardline::Action::"net_fetch", resource)
+when { resource like "https://[::1]/meta/*" };
+forbid(principal, action == Wardline::Action::"net_fetch", resource)
+when { resource like "https://[2001:0DB8::1]:8443/v1/*" };
+"#;
+        let eval = CedarEvaluator::from_cedar_str(cedar_src).unwrap();
+        let ctx = AbacContext::default();
+
+        for blocked_path in [
+            "/workspace/a/../secrets//prod.env",
+            "/workspace/./secrets/key.pem",
+            "./workspace/sub/../private/token.txt",
+            r"C:\work\a\..\vault\key.pem",
+        ] {
+            assert!(
+                matches!(
+                    eval.evaluate(
+                        &ActionRequest::FsRead {
+                            path: blocked_path.into(),
+                        },
+                        &ctx,
+                    ),
+                    Decision::Deny { .. }
+                ),
+                "expected path '{blocked_path}' to match canonicalized Expr::Like forbid"
+            );
+        }
+        assert_eq!(
+            eval.evaluate(
+                &ActionRequest::FsRead {
+                    path: "/workspace/public/readme.md".into(),
+                },
+                &ctx,
+            ),
+            Decision::Allow
+        );
+
+        let net_req = |url: &str| ActionRequest::NetworkRequest {
+            method: wardline_core::NetMethod::Get,
+            url: url.into(),
+            grant_id: None,
+        };
+        for blocked_url in [
+            "HTTPS://API.GITHUB.COM:443//admin/keys?token=1",
+            "https://api.github.com/secret/token",
+            "HTTPS://API.GITHUB.COM:8443//internal/keys",
+            "https://[0:0:0:0:0:0:0:1]:443//meta/latest",
+            "https://[2001:db8::1]:8443/v1/secret",
+        ] {
+            assert!(
+                matches!(
+                    eval.evaluate(&net_req(blocked_url), &ctx),
+                    Decision::Deny { .. }
+                ),
+                "expected URL '{blocked_url}' to match canonicalized Expr::Like forbid"
+            );
+        }
+        // Non-default port rule does not falsely block default-port URL, and benign URL stays allowed.
+        assert_eq!(
+            eval.evaluate(&net_req("https://api.github.com/internal/keys"), &ctx),
+            Decision::Allow
+        );
+        assert_eq!(
+            eval.evaluate(&net_req("https://api.github.com/repos/org/proj"), &ctx),
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn r1_h3_process_exec_evaluates_nested_wrapper_paths_against_path_forbid() {
+        let cedar_src = r#"
+permit(principal, action == Wardline::Action::"proc_exec", resource);
+forbid(
+    principal,
+    action == Wardline::Action::"proc_exec",
+    resource in Wardline::Executable::"/opt/untrusted"
+);
+"#;
+        let eval = CedarEvaluator::from_cedar_str(cedar_src).unwrap();
+        let ctx = AbacContext::default();
+
+        // Nested wrapper under /opt/untrusted is caught via unwrapped.wrapper_paths.
+        assert!(matches!(
+            eval.evaluate(
+                &ActionRequest::ProcessExec {
+                    executable: "/usr/bin/env".into(),
+                    args: vec![
+                        "/opt/untrusted/timeout".into(),
+                        "5".into(),
+                        "/usr/bin/git".into(),
+                        "status".into(),
+                    ],
+                },
+                &ctx,
+            ),
+            Decision::Deny { .. }
+        ));
+        assert!(matches!(
+            eval.evaluate(
+                &ActionRequest::ProcessExec {
+                    executable: "/usr/bin/env".into(),
+                    args: vec![
+                        "/opt/untrusted/sub/../nice".into(),
+                        "-n".into(),
+                        "5".into(),
+                        "/usr/bin/git".into(),
+                        "status".into(),
+                    ],
+                },
+                &ctx,
+            ),
+            Decision::Deny { .. }
+        ));
+
+        // Trusted nested wrapper chain remains allowed.
+        assert_eq!(
+            eval.evaluate(
+                &ActionRequest::ProcessExec {
+                    executable: "/usr/bin/env".into(),
+                    args: vec![
+                        "/usr/bin/timeout".into(),
+                        "5".into(),
+                        "/usr/bin/git".into(),
+                        "status".into(),
+                    ],
+                },
+                &ctx,
+            ),
+            Decision::Allow
+        );
     }
 }

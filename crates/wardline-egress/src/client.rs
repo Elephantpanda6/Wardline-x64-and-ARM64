@@ -14,13 +14,22 @@ use wardline_core::{ActionRequest, Decision, NetMethod};
 use wardline_policy::{
     evaluate_action, method_is_token, request_target_is_clean, CompiledPolicy, NetworkConfig,
 };
-use wardline_vault::{SecretBytes, StreamingScrubber, VaultStore};
+use wardline_vault::{expand_secret_scrub_variants, SecretBytes, StreamingScrubber, VaultStore};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::budgets::{BudgetStore, InFlightBudgetGuard, GLOBAL_BUDGET_KEY};
-use crate::ssrf::{resolve_and_pin_addresses, validate_ip_addr};
-use crate::stream::IncrementalChunkedDecoder;
+use crate::ssrf::{resolve_and_pin_addresses, validate_host_name, validate_ip_addr};
+use crate::stream::{read_response_head_streaming, HeadReadFailure, IncrementalChunkedDecoder};
 use crate::EgressError;
+
+const MAX_EFFECTIVE_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;
+
+pub(crate) fn compute_deadline(timeout: Duration) -> Instant {
+    let clamped = timeout.min(Duration::from_millis(MAX_EFFECTIVE_TIMEOUT_MS));
+    Instant::now()
+        .checked_add(clamped)
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600))
+}
 
 #[derive(Debug, Clone)]
 pub struct EgressRequest {
@@ -42,16 +51,75 @@ pub struct EgressResponse {
     pub registered_scrub_hits: usize,
 }
 
+pub(crate) struct DeadlineTcpStream {
+    inner: TcpStream,
+    deadline: Instant,
+    read_slice_cap: Option<Duration>,
+}
+
+impl DeadlineTcpStream {
+    pub(crate) fn new(inner: TcpStream, deadline: Instant) -> Self {
+        Self {
+            inner,
+            deadline,
+            read_slice_cap: None,
+        }
+    }
+
+    pub(crate) fn set_read_timeout_cap(&mut self, cap: Option<Duration>) {
+        self.read_slice_cap = cap;
+    }
+
+    fn remaining(&self) -> std::io::Result<Duration> {
+        let rem = self.deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "upstream I/O exceeded wall-clock deadline",
+            ));
+        }
+        Ok(rem)
+    }
+}
+
+impl Read for DeadlineTcpStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let rem = self.remaining()?;
+        let eff = match self.read_slice_cap {
+            Some(cap) => rem.min(cap).max(Duration::from_millis(1)),
+            None => rem.max(Duration::from_millis(1)),
+        };
+        self.inner.set_read_timeout(Some(eff))?;
+        self.inner.read(buf)
+    }
+}
+
+impl Write for DeadlineTcpStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let rem = self.remaining()?;
+        self.inner
+            .set_write_timeout(Some(rem.max(Duration::from_millis(1))))?;
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let rem = self.remaining()?;
+        self.inner
+            .set_write_timeout(Some(rem.max(Duration::from_millis(1))))?;
+        self.inner.flush()
+    }
+}
+
 pub(crate) enum TransportStream {
-    Plain(TcpStream),
-    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+    Plain(DeadlineTcpStream),
+    Tls(Box<StreamOwned<ClientConnection, DeadlineTcpStream>>),
 }
 
 impl TransportStream {
-    pub(crate) fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+    pub(crate) fn set_read_timeout_cap(&mut self, cap: Option<Duration>) {
         match self {
-            Self::Plain(s) => s.set_read_timeout(timeout),
-            Self::Tls(s) => s.get_ref().set_read_timeout(timeout),
+            Self::Plain(s) => s.set_read_timeout_cap(cap),
+            Self::Tls(s) => s.get_mut().set_read_timeout_cap(cap),
         }
     }
 }
@@ -116,15 +184,30 @@ pub(crate) fn connect_pinned(
     addrs: &[SocketAddr],
     connect_timeout: Duration,
     io_timeout: Duration,
+    deadline: Instant,
 ) -> Result<TcpStream, EgressError> {
     let mut last_err = None;
     for addr in addrs {
-        match TcpStream::connect_timeout(addr, connect_timeout) {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(EgressError::Transport(
+                "TCP connect exceeded wall-clock deadline".into(),
+            ));
+        }
+        let attempt_timeout = connect_timeout.min(rem).max(Duration::from_millis(1));
+        match TcpStream::connect_timeout(addr, attempt_timeout) {
             Ok(stream) => {
-                stream.set_read_timeout(Some(io_timeout)).map_err(|e| {
+                let io_rem = deadline.saturating_duration_since(Instant::now());
+                if io_rem.is_zero() {
+                    return Err(EgressError::Transport(
+                        "TCP connect exceeded wall-clock deadline".into(),
+                    ));
+                }
+                let eff_io = io_timeout.min(io_rem).max(Duration::from_millis(1));
+                stream.set_read_timeout(Some(eff_io)).map_err(|e| {
                     EgressError::Transport(format!("failed setting socket timeout: {e}"))
                 })?;
-                stream.set_write_timeout(Some(io_timeout)).map_err(|e| {
+                stream.set_write_timeout(Some(eff_io)).map_err(|e| {
                     EgressError::Transport(format!("failed setting socket timeout: {e}"))
                 })?;
                 return Ok(stream);
@@ -161,20 +244,17 @@ fn validate_grant_scope(
             "credential grant header_name is not a valid HTTP header token".into(),
         ));
     }
-    if grant
-        .value_prefix
-        .bytes()
-        .any(|b| matches!(b, b'\0' | b'\r' | b'\n'))
-    {
+    if is_reserved_request_header(&grant.header_name) {
+        return Err(EgressError::CredentialError(
+            "credential grant header_name uses a reserved HTTP framing or hop-by-hop header".into(),
+        ));
+    }
+    if !is_valid_http_header_value_bytes(grant.value_prefix.as_bytes()) {
         return Err(EgressError::CredentialError(
             "credential grant value_prefix contains forbidden control or CRLF bytes".into(),
         ));
     }
-    if secret
-        .as_bytes()
-        .iter()
-        .any(|&b| matches!(b, b'\0' | b'\r' | b'\n'))
-    {
+    if !is_valid_http_header_value_bytes(secret.as_bytes()) {
         return Err(EgressError::CredentialError(
             "credential secret contains forbidden control or CRLF bytes".into(),
         ));
@@ -226,6 +306,27 @@ pub(crate) fn is_valid_http_header_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 
+pub(crate) fn is_valid_http_header_value_bytes(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .all(|&b| b == b'\t' || (b >= 0x20 && b != 0x7F))
+}
+
+pub(crate) fn is_reserved_request_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("host")
+        || name.eq_ignore_ascii_case("connection")
+        || name.eq_ignore_ascii_case("keep-alive")
+        || name.eq_ignore_ascii_case("proxy-connection")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("accept-encoding")
+        || name.eq_ignore_ascii_case("content-length")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+        || name.eq_ignore_ascii_case("te")
+        || name.eq_ignore_ascii_case("trailer")
+        || name.eq_ignore_ascii_case("upgrade")
+        || name.eq_ignore_ascii_case("expect")
+}
+
 pub(crate) fn is_explicit_loopback_host(host: &str) -> bool {
     let clean = host
         .trim()
@@ -237,6 +338,19 @@ pub(crate) fn is_explicit_loopback_host(host: &str) -> bool {
         return true;
     }
     matches!(clean.parse::<IpAddr>(), Ok(ip) if ip.is_loopback())
+}
+
+pub(crate) fn validate_host_name_with_test_loopback(
+    host: &str,
+    cfg: &NetworkConfig,
+    allow_loopback_for_tests: bool,
+) -> Result<(), EgressError> {
+    if !allow_loopback_for_tests || cfg.allow_private_ips || !is_explicit_loopback_host(host) {
+        return validate_host_name(host, cfg);
+    }
+    let mut relaxed = cfg.clone();
+    relaxed.allow_private_ips = true;
+    validate_host_name(host, &relaxed)
 }
 
 pub(crate) fn resolve_and_pin_with_test_loopback(
@@ -417,6 +531,295 @@ fn record_cert_request_bytes(
     Ok(())
 }
 
+fn scrub_bytes_bounded(
+    scrubber: &mut StreamingScrubber,
+    input: &[u8],
+    cumulative: &mut u64,
+    max_scrubbed_bytes: u64,
+) -> Result<Zeroizing<Vec<u8>>, EgressError> {
+    let mut out = Zeroizing::new(Vec::with_capacity(input.len().min(64 * 1024)));
+    for slice in input.chunks(4096) {
+        let mut piece = scrubber.push_chunk(slice);
+        let next = cumulative.saturating_add(piece.len() as u64);
+        if next > max_scrubbed_bytes {
+            piece.zeroize();
+            return Err(EgressError::ResponseTooLarge(max_scrubbed_bytes));
+        }
+        *cumulative = next;
+        out.extend_from_slice(&piece);
+        piece.zeroize();
+    }
+    let mut tail = scrubber.finish();
+    let next = cumulative.saturating_add(tail.len() as u64);
+    if next > max_scrubbed_bytes {
+        tail.zeroize();
+        return Err(EgressError::ResponseTooLarge(max_scrubbed_bytes));
+    }
+    *cumulative = next;
+    out.extend_from_slice(&tail);
+    tail.zeroize();
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_and_scrub_buffered_response<F>(
+    stream: &mut TransportStream,
+    method: NetMethod,
+    live_cap: u64,
+    max_scrubbed_bytes: u64,
+    deadline: Instant,
+    in_flight: &mut InFlightBudgetGuard<&BudgetStore>,
+    scrub_secrets: Vec<(String, SecretBytes)>,
+    mut record_bytes: F,
+) -> Result<EgressResponse, EgressError>
+where
+    F: FnMut(u64, bool) -> Result<(), EgressError>,
+{
+    let head = match read_response_head_streaming(stream, live_cap, deadline, in_flight) {
+        Ok(h) => h,
+        Err(HeadReadFailure::BudgetTripped { total_read }) => {
+            let rec_res = record_bytes(total_read, true);
+            in_flight.release_all();
+            rec_res?;
+            return Err(EgressError::ByteBudgetExceeded(live_cap));
+        }
+        Err(HeadReadFailure::Error { err, total_read }) => {
+            if total_read > 0 {
+                let _ = record_bytes(total_read, false);
+            }
+            in_flight.release_all();
+            return Err(err);
+        }
+    };
+
+    let mut total_read = head.total_wire_read;
+    let mut body_wire_read: u64 = head.initial_body.len() as u64;
+    let expect_body = method != NetMethod::Head && !matches!(head.status, 100..=199 | 204 | 304);
+    let mut body_buf = Zeroizing::new(Vec::new());
+    let mut chunk_decoder = if head.is_chunked {
+        Some(IncrementalChunkedDecoder::new())
+    } else {
+        None
+    };
+    let mut budget_tripped = false;
+
+    if !expect_body {
+        if !head.initial_body.is_empty() {
+            if total_read > 0 {
+                let _ = record_bytes(total_read, false);
+            }
+            in_flight.release_all();
+            return Err(EgressError::Transport(
+                "unexpected response body on bodyless HTTP response".into(),
+            ));
+        }
+    } else {
+        if head.content_length.is_some_and(|cl| body_wire_read > cl) {
+            if total_read > 0 {
+                let _ = record_bytes(total_read, false);
+            }
+            in_flight.release_all();
+            return Err(EgressError::Transport(
+                "unexpected trailing bytes after upstream Content-Length".into(),
+            ));
+        }
+
+        if !head.initial_body.is_empty() {
+            if let Some(ref mut dec) = chunk_decoder {
+                match dec.push(head.initial_body.as_slice()) {
+                    Ok(mut decoded) => {
+                        body_buf.extend_from_slice(&decoded);
+                        decoded.zeroize();
+                    }
+                    Err(err) => {
+                        if total_read > 0 {
+                            let _ = record_bytes(total_read, false);
+                        }
+                        in_flight.release_all();
+                        return Err(err);
+                    }
+                }
+            } else {
+                body_buf.extend_from_slice(head.initial_body.as_slice());
+            }
+        }
+
+        let mut need_more = !chunk_decoder
+            .as_ref()
+            .is_some_and(IncrementalChunkedDecoder::is_done);
+        if let Some(cl) = head.content_length {
+            if body_wire_read >= cl {
+                need_more = false;
+            }
+        }
+
+        let mut chunk = Zeroizing::new([0u8; 8192]);
+        while need_more {
+            if Instant::now() >= deadline {
+                chunk.zeroize();
+                if total_read > 0 {
+                    let _ = record_bytes(total_read, false);
+                }
+                in_flight.release_all();
+                return Err(EgressError::Transport(
+                    "upstream HTTP response timed out".into(),
+                ));
+            }
+            let n = match stream.read(&mut chunk[..]) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    chunk.zeroize();
+                    if total_read > 0 {
+                        let _ = record_bytes(total_read, false);
+                    }
+                    in_flight.release_all();
+                    return Err(EgressError::Transport(e.to_string()));
+                }
+            };
+            total_read = total_read.saturating_add(n as u64);
+            if total_read > live_cap || in_flight.consume(n as u64).is_err() {
+                budget_tripped = true;
+                break;
+            }
+            body_wire_read = body_wire_read.saturating_add(n as u64);
+            if head.content_length.is_some_and(|cl| body_wire_read > cl) {
+                chunk.zeroize();
+                let _ = record_bytes(total_read, false);
+                in_flight.release_all();
+                return Err(EgressError::Transport(
+                    "unexpected trailing bytes after upstream Content-Length".into(),
+                ));
+            }
+
+            if let Some(ref mut dec) = chunk_decoder {
+                match dec.push(&chunk[..n]) {
+                    Ok(mut decoded) => {
+                        body_buf.extend_from_slice(&decoded);
+                        decoded.zeroize();
+                    }
+                    Err(err) => {
+                        chunk.zeroize();
+                        if total_read > 0 {
+                            let _ = record_bytes(total_read, false);
+                        }
+                        in_flight.release_all();
+                        return Err(err);
+                    }
+                }
+            } else {
+                body_buf.extend_from_slice(&chunk[..n]);
+            }
+
+            if chunk_decoder
+                .as_ref()
+                .is_some_and(IncrementalChunkedDecoder::is_done)
+            {
+                need_more = false;
+            } else if let Some(cl) = head.content_length {
+                if body_wire_read >= cl {
+                    need_more = false;
+                }
+            }
+        }
+        chunk.zeroize();
+    }
+
+    let rec_res = record_bytes(total_read, budget_tripped);
+    in_flight.release_all();
+    rec_res?;
+
+    if expect_body {
+        if let Some(ref dec) = chunk_decoder {
+            if !dec.is_done() {
+                return Err(EgressError::Transport(
+                    "truncated HTTP chunked response body".into(),
+                ));
+            }
+        }
+        if let Some(cl) = head.content_length {
+            if body_wire_read < cl {
+                return Err(EgressError::Transport(
+                    "truncated upstream HTTP response body before Content-Length".into(),
+                ));
+            }
+            if body_wire_read > cl {
+                return Err(EgressError::Transport(
+                    "unexpected trailing bytes after upstream Content-Length".into(),
+                ));
+            }
+        }
+    }
+
+    let mut scrubber = StreamingScrubber::from_secret_bytes(scrub_secrets);
+    let mut cumulative_scrubbed: u64 = 0;
+    let mut clean_headers = Vec::with_capacity(head.raw_headers.len());
+    for (name, value) in &head.raw_headers {
+        let scrubbed_name_bytes = scrub_bytes_bounded(
+            &mut scrubber,
+            name.as_bytes(),
+            &mut cumulative_scrubbed,
+            max_scrubbed_bytes,
+        )?;
+        let scrubbed_name = String::from_utf8_lossy(&scrubbed_name_bytes).into_owned();
+        let scrubbed_val_bytes = scrub_bytes_bounded(
+            &mut scrubber,
+            value.as_slice(),
+            &mut cumulative_scrubbed,
+            max_scrubbed_bytes,
+        )?;
+        let scrubbed_val = String::from_utf8_lossy(&scrubbed_val_bytes).into_owned();
+        clean_headers.push((scrubbed_name, scrubbed_val));
+    }
+
+    let body_len = body_buf.len() as u64;
+    let mut scrubbed_body = scrub_bytes_bounded(
+        &mut scrubber,
+        body_buf.as_slice(),
+        &mut cumulative_scrubbed,
+        max_scrubbed_bytes,
+    )?;
+    let registered_scrub_hits = scrubber.scrubbed_hits();
+    let body_utf8_lossy = String::from_utf8_lossy(&scrubbed_body).into_owned();
+    scrubbed_body.zeroize();
+    body_buf.zeroize();
+
+    Ok(EgressResponse {
+        status_code: head.status,
+        headers: clean_headers,
+        body_utf8_lossy,
+        bytes_received: body_len,
+        registered_scrub_hits,
+    })
+}
+
+fn append_expanded_secrets_for_scrubbing(
+    scrub_pairs: &mut Vec<(String, SecretBytes)>,
+    secrets: Vec<(String, SecretBytes)>,
+) {
+    if secrets.is_empty() {
+        return;
+    }
+    for (egid, esec) in expand_secret_scrub_variants(secrets) {
+        if !scrub_pairs
+            .iter()
+            .any(|(_, existing)| existing.as_bytes() == esec.as_bytes())
+        {
+            scrub_pairs.push((egid, esec));
+        }
+    }
+}
+
+fn append_injected_secret_for_scrubbing(
+    scrub_pairs: &mut Vec<(String, SecretBytes)>,
+    injected: Option<(String, SecretBytes)>,
+) {
+    if let Some(pair) = injected {
+        append_expanded_secrets_for_scrubbing(scrub_pairs, vec![pair]);
+    }
+}
+
 pub fn execute_egress_request(
     policy: &CompiledPolicy,
     vault: Option<&VaultStore>,
@@ -550,7 +953,7 @@ pub fn execute_egress_with_cert_budgets(
         ));
     }
 
-    // Fail-closed header validation before budget reservation, vault unsealing, or TCP dialing.
+    // Fail-closed header validation before vault unsealing, budget reservation, DNS, or TCP dialing.
     for (k, v) in &req.headers {
         let k_trim = k.trim();
         if !is_valid_http_header_name(k) || !is_valid_http_header_name(k_trim) {
@@ -558,7 +961,7 @@ pub fn execute_egress_with_cert_budgets(
                 "invalid HTTP request header name '{k}' rejected fail-closed"
             )));
         }
-        if v.contains(['\0', '\r', '\n']) {
+        if !is_valid_http_header_value_bytes(v.as_bytes()) {
             return Err(EgressError::PolicyDenied(format!(
                 "control/CRLF characters in HTTP request header '{k_trim}' rejected fail-closed"
             )));
@@ -607,36 +1010,69 @@ pub fn execute_egress_with_cert_budgets(
     let global_max_bytes = policy.manifest.network.max_bytes_total;
     let global_max_reqs = policy.manifest.network.max_requests;
 
+    // 1. Local validation checks BEFORE touching budgets or DNS (prevents budget burn on invalid
+    // grants, missing vault, blocked literal hostnames, or invalid TLS ServerName).
+    let mut injected_header: Option<(String, SecretBytes)> = None;
+    let mut injected_scrub_pair: Option<(String, SecretBytes)> = None;
+    let mut scrub_pairs: Vec<(String, SecretBytes)> = Vec::new();
+    if let Some(v) = vault {
+        if let Some(ref gid) = req.grant_id {
+            let (hdr, prefix, secret) =
+                validate_grant_scope(v, gid, req.method, &host, &canon_path, unix_now_secs())?;
+            let mut full_val = prefix.into_bytes();
+            full_val.extend_from_slice(secret.as_bytes());
+            injected_header = Some((hdr, SecretBytes::new(full_val)));
+            injected_scrub_pair = Some((gid.clone(), secret));
+        }
+        scrub_pairs = v
+            .all_secrets_for_scrubbing()
+            .map_err(|e| EgressError::CredentialError(format!("vault scrub load failed: {e}")))?;
+    } else if req.grant_id.is_some() {
+        return Err(EgressError::CredentialError(
+            "credential grant requested without an initialized vault".into(),
+        ));
+    }
+    append_injected_secret_for_scrubbing(&mut scrub_pairs, injected_scrub_pair);
+    append_expanded_secrets_for_scrubbing(&mut scrub_pairs, extra_scrub_secrets);
+
+    validate_host_name(&host, &policy.manifest.network)?;
+    let server_name = if scheme == "https" {
+        Some(ServerName::try_from(host.clone()).map_err(|_| {
+            EgressError::BlockedDestination(format!("invalid TLS ServerName '{host}'"))
+        })?)
+    } else {
+        None
+    };
+
+    // 2. Read-only budget precheck BEFORE DNS lookup (blocks exhausted/zero budgets without
+    // DNS side-channel or partial commits).
     if let Some(cap) = cert_budget_bytes {
         if outgoing_bytes > cap {
             return Err(EgressError::ByteBudgetExceeded(cap));
         }
     }
+    let mut budget_entries: Vec<(&str, u64, Option<u64>, Option<u64>)> =
+        Vec::with_capacity(2 + cert_budgets.len());
+    budget_entries.push((
+        budget_key.as_str(),
+        outgoing_bytes,
+        host_max_bytes,
+        host_max_reqs,
+    ));
+    if global_max_bytes.is_some() || global_max_reqs.is_some() {
+        budget_entries.push((
+            GLOBAL_BUDGET_KEY,
+            outgoing_bytes,
+            global_max_bytes,
+            global_max_reqs,
+        ));
+    }
+    for (ckey, cmax) in cert_budgets {
+        budget_entries.push((ckey.as_str(), outgoing_bytes, Some(*cmax), None));
+    }
 
     if let Some(b_store) = budgets {
-        for (ckey, cmax) in cert_budgets {
-            let (cur_bytes, _) = b_store.snapshot(ckey)?;
-            if cur_bytes.saturating_add(outgoing_bytes) > *cmax {
-                return Err(EgressError::ByteBudgetExceeded(*cmax));
-            }
-        }
-        b_store.check_and_reserve_request(
-            &budget_key,
-            outgoing_bytes,
-            host_max_bytes,
-            host_max_reqs,
-        )?;
-        if global_max_bytes.is_some() || global_max_reqs.is_some() {
-            b_store.check_and_reserve_request(
-                GLOBAL_BUDGET_KEY,
-                outgoing_bytes,
-                global_max_bytes,
-                global_max_reqs,
-            )?;
-        }
-        for (ckey, cmax) in cert_budgets {
-            b_store.check_and_reserve_request(ckey, outgoing_bytes, Some(*cmax), None)?;
-        }
+        b_store.precheck_request_many(&budget_entries)?;
     } else {
         if let Some(hmax) = host_max_bytes {
             if outgoing_bytes > hmax {
@@ -655,36 +1091,26 @@ pub fn execute_egress_with_cert_budgets(
         }
     }
 
-    let mut injected_header: Option<(String, SecretBytes)> = None;
-    let mut scrub_pairs: Vec<(String, SecretBytes)> = Vec::new();
-    if let Some(v) = vault {
-        if let Some(ref gid) = req.grant_id {
-            let (hdr, prefix, secret) =
-                validate_grant_scope(v, gid, req.method, &host, &canon_path, unix_now_secs())?;
-            let mut full_val = prefix.into_bytes();
-            full_val.extend_from_slice(secret.as_bytes());
-            injected_header = Some((hdr, SecretBytes::new(full_val)));
-        }
-        scrub_pairs = v
-            .all_secrets_for_scrubbing()
-            .map_err(|e| EgressError::CredentialError(format!("vault scrub load failed: {e}")))?;
-    } else if req.grant_id.is_some() {
-        return Err(EgressError::CredentialError(
-            "credential grant requested without an initialized vault".into(),
-        ));
-    }
-    scrub_pairs.extend(extra_scrub_secrets);
-
+    // 3. DNS resolution & anti-SSRF IP pinning.
     let addrs = resolve_and_pin_addresses(&host, port, &policy.manifest.network)?;
 
-    let max_ms = policy.manifest.network.max_timeout_ms.max(500);
+    // 4. Single atomic multi-bucket budget commit right before TCP dial.
+    if let Some(b_store) = budgets {
+        b_store.check_and_reserve_many(&budget_entries)?;
+    }
+
+    let max_ms = policy
+        .manifest
+        .network
+        .max_timeout_ms
+        .clamp(500, MAX_EFFECTIVE_TIMEOUT_MS);
     let eff_ms = if req.timeout_ms == 0 {
         max_ms
     } else {
         req.timeout_ms.clamp(500, max_ms)
     };
     let timeout = Duration::from_millis(eff_ms);
-    let deadline = Instant::now() + timeout;
+    let deadline = compute_deadline(timeout);
     let connect_ms = policy
         .manifest
         .network
@@ -692,17 +1118,15 @@ pub fn execute_egress_with_cert_budgets(
         .max(500)
         .min(eff_ms);
     let connect_timeout = Duration::from_millis(connect_ms);
-    let tcp = connect_pinned(&addrs, connect_timeout, timeout)?;
-    let mut stream = if scheme == "https" {
+    let tcp = connect_pinned(&addrs, connect_timeout, timeout, deadline)?;
+    let deadline_tcp = DeadlineTcpStream::new(tcp, deadline);
+    let mut stream = if let Some(server_name) = server_name {
         let tls_cfg = shared_tls_client_config()?;
-        let server_name = ServerName::try_from(host.clone()).map_err(|_| {
-            EgressError::BlockedDestination(format!("invalid TLS ServerName '{host}'"))
-        })?;
         let conn = ClientConnection::new(tls_cfg, server_name)
             .map_err(|e| EgressError::Transport(format!("TLS client init failed: {e}")))?;
-        TransportStream::Tls(Box::new(StreamOwned::new(conn, tcp)))
+        TransportStream::Tls(Box::new(StreamOwned::new(conn, deadline_tcp)))
     } else {
-        TransportStream::Plain(tcp)
+        TransportStream::Plain(deadline_tcp)
     };
 
     let mut wire = Zeroizing::new(Vec::with_capacity(512 + req.body.len()));
@@ -713,15 +1137,7 @@ pub fn execute_egress_with_cert_budgets(
     );
     for (k, v) in &req.headers {
         let k_trim = k.trim();
-        if k_trim.eq_ignore_ascii_case("host")
-            || k_trim.eq_ignore_ascii_case("connection")
-            || k_trim.eq_ignore_ascii_case("accept-encoding")
-            || k_trim.eq_ignore_ascii_case("content-length")
-            || k_trim.eq_ignore_ascii_case("transfer-encoding")
-            || k_trim.eq_ignore_ascii_case("te")
-            || k_trim.eq_ignore_ascii_case("trailer")
-            || k_trim.eq_ignore_ascii_case("upgrade")
-            || k_trim.eq_ignore_ascii_case("proxy-authorization")
+        if is_reserved_request_header(k_trim)
             || injected_header
                 .as_ref()
                 .is_some_and(|(ih, _)| ih.eq_ignore_ascii_case(k_trim))
@@ -745,7 +1161,9 @@ pub fn execute_egress_with_cert_budgets(
     let write_res = stream.write_all(&wire);
     wire.zeroize();
     write_res.map_err(|e| EgressError::Transport(e.to_string()))?;
-    let _ = stream.flush();
+    stream
+        .flush()
+        .map_err(|e| EgressError::Transport(e.to_string()))?;
 
     // Clamp live socket read budget to the tightest active cap so over-budget responses abort
     // mid-stream rather than buffering unbounded memory.
@@ -789,174 +1207,28 @@ pub fn execute_egress_with_cert_budgets(
     }
     let mut in_flight = InFlightBudgetGuard::new(budgets, &budget_candidates);
 
-    let mut raw_resp = Zeroizing::new(Vec::new());
-    let mut chunk = Zeroizing::new([0u8; 8192]);
-    let mut total_read: u64 = 0;
-    let mut budget_tripped = false;
-    loop {
-        let now = Instant::now();
-        if now >= deadline {
-            chunk.zeroize();
-            if total_read > 0 {
-                let _ = record_cert_request_bytes(
-                    budgets,
-                    &budget_key,
-                    host_max_bytes,
-                    global_max_bytes,
-                    cert_budgets,
-                    total_read,
-                    false,
-                    live_cap,
-                );
-            }
-            in_flight.release_all();
-            return Err(EgressError::Transport(
-                "upstream HTTP response timed out".into(),
-            ));
-        }
-        let _ = stream.set_read_timeout(Some(
-            deadline
-                .saturating_duration_since(now)
-                .max(Duration::from_millis(1)),
-        ));
-        let n = match stream.read(&mut chunk[..]) {
-            Ok(n) => n,
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => {
-                chunk.zeroize();
-                if total_read > 0 {
-                    let _ = record_cert_request_bytes(
-                        budgets,
-                        &budget_key,
-                        host_max_bytes,
-                        global_max_bytes,
-                        cert_budgets,
-                        total_read,
-                        false,
-                        live_cap,
-                    );
-                }
-                in_flight.release_all();
-                return Err(EgressError::Transport(e.to_string()));
-            }
-        };
-        if n == 0 {
-            break;
-        }
-        total_read = total_read.saturating_add(n as u64);
-        if total_read > live_cap || in_flight.consume(n as u64).is_err() {
-            budget_tripped = true;
-            break;
-        }
-        raw_resp.extend_from_slice(&chunk[..n]);
-    }
-    chunk.zeroize();
-
-    let rec_res = record_cert_request_bytes(
-        budgets,
-        &budget_key,
-        host_max_bytes,
-        global_max_bytes,
-        cert_budgets,
-        total_read,
-        budget_tripped,
+    let record_bytes = |total_read: u64, budget_tripped: bool| {
+        record_cert_request_bytes(
+            budgets,
+            &budget_key,
+            host_max_bytes,
+            global_max_bytes,
+            cert_budgets,
+            total_read,
+            budget_tripped,
+            live_cap,
+        )
+    };
+    read_and_scrub_buffered_response(
+        &mut stream,
+        req.method,
         live_cap,
-    );
-    in_flight.release_all();
-    rec_res?;
-
-    let mut hdr_buf = [httparse::EMPTY_HEADER; 256];
-    let mut parsed_resp = httparse::Response::new(&mut hdr_buf);
-    let body_offset = match parsed_resp
-        .parse(&raw_resp)
-        .map_err(|e| EgressError::Transport(format!("HTTP parse error: {e}")))?
-    {
-        httparse::Status::Complete(off) => off,
-        httparse::Status::Partial => {
-            return Err(EgressError::Transport(
-                "incomplete HTTP response headers".into(),
-            ))
-        }
-    };
-    let status_code = parsed_resp.code.unwrap_or(502);
-    let is_chunked = validate_response_encoding_headers(parsed_resp.headers)?;
-    let content_length = parse_content_length_strict(parsed_resp.headers)?;
-
-    let mut scrubber = StreamingScrubber::from_secret_bytes(scrub_pairs);
-    let mut clean_headers = Vec::new();
-    for h in parsed_resp.headers.iter() {
-        let mut scrubbed_name_bytes = scrubber.push_chunk(h.name.as_bytes());
-        scrubbed_name_bytes.extend_from_slice(&scrubber.finish());
-        let scrubbed_name = String::from_utf8_lossy(&scrubbed_name_bytes).into_owned();
-        scrubbed_name_bytes.zeroize();
-        let mut scrubbed_val_bytes = scrubber.push_chunk(h.value);
-        scrubbed_val_bytes.extend_from_slice(&scrubber.finish());
-        let scrubbed_val = String::from_utf8_lossy(&scrubbed_val_bytes).into_owned();
-        scrubbed_val_bytes.zeroize();
-        clean_headers.push((scrubbed_name, scrubbed_val));
-    }
-
-    let body_raw = &raw_resp[body_offset..];
-    let expect_body =
-        req.method != NetMethod::Head && !matches!(status_code, 100..=199 | 204 | 304);
-    let decoded_body: Zeroizing<Vec<u8>>;
-    let body_slice: &[u8] = if !expect_body {
-        if !body_raw.is_empty() {
-            return Err(EgressError::Transport(
-                "unexpected response body on bodyless HTTP response".into(),
-            ));
-        }
-        &[]
-    } else if is_chunked {
-        decoded_body = decode_chunked_body(body_raw)?;
-        decoded_body.as_slice()
-    } else {
-        if let Some(cl) = content_length {
-            let actual = body_raw.len() as u64;
-            if actual < cl {
-                return Err(EgressError::Transport(
-                    "truncated upstream HTTP response body before Content-Length".into(),
-                ));
-            }
-            if actual > cl {
-                return Err(EgressError::Transport(
-                    "unexpected trailing bytes after upstream Content-Length".into(),
-                ));
-            }
-        }
-        body_raw
-    };
-    let body_len = body_slice.len() as u64;
-    let mut scrubbed_body = Zeroizing::new(Vec::with_capacity(body_slice.len().min(64 * 1024)));
-    for slice in body_slice.chunks(4096) {
-        let mut out_chunk = scrubber.push_chunk(slice);
-        if (scrubbed_body.len().saturating_add(out_chunk.len()) as u64) > max_scrubbed_bytes {
-            out_chunk.zeroize();
-            return Err(EgressError::ResponseTooLarge(max_scrubbed_bytes));
-        }
-        scrubbed_body.extend_from_slice(&out_chunk);
-        out_chunk.zeroize();
-    }
-    let mut tail_chunk = scrubber.finish();
-    if (scrubbed_body.len().saturating_add(tail_chunk.len()) as u64) > max_scrubbed_bytes {
-        tail_chunk.zeroize();
-        return Err(EgressError::ResponseTooLarge(max_scrubbed_bytes));
-    }
-    scrubbed_body.extend_from_slice(&tail_chunk);
-    tail_chunk.zeroize();
-
-    let registered_scrub_hits = scrubber.scrubbed_hits();
-    let body_utf8_lossy = String::from_utf8_lossy(&scrubbed_body).into_owned();
-    scrubbed_body.zeroize();
-    raw_resp.zeroize();
-
-    Ok(EgressResponse {
-        status_code,
-        headers: clean_headers,
-        body_utf8_lossy,
-        bytes_received: body_len,
-        registered_scrub_hits,
-    })
+        max_scrubbed_bytes,
+        deadline,
+        &mut in_flight,
+        scrub_pairs,
+        record_bytes,
+    )
 }
 
 pub(crate) struct OpenedUpstream {
@@ -1131,7 +1403,7 @@ impl EgressClient {
                     "invalid HTTP request header name '{k}' rejected fail-closed"
                 )));
             }
-            if v.contains(['\0', '\r', '\n']) {
+            if !is_valid_http_header_value_bytes(v.as_bytes()) {
                 return Err(EgressError::PolicyDenied(format!(
                     "control/CRLF characters in HTTP request header '{k_trim}' rejected fail-closed"
                 )));
@@ -1181,21 +1453,67 @@ impl EgressClient {
         let global_max_bytes = self.policy.manifest.network.max_bytes_total;
         let global_max_reqs = self.policy.manifest.network.max_requests;
 
-        if let Some(b_store) = self.budgets.as_deref() {
-            b_store.check_and_reserve_request(
-                &budget_key,
-                outgoing_bytes,
-                host_max_bytes,
-                host_max_reqs,
-            )?;
-            if global_max_bytes.is_some() || global_max_reqs.is_some() {
-                b_store.check_and_reserve_request(
-                    GLOBAL_BUDGET_KEY,
-                    outgoing_bytes,
-                    global_max_bytes,
-                    global_max_reqs,
-                )?;
+        // 1. Local validation checks BEFORE budget precheck/reservation or DNS.
+        let mut injected_header: Option<(String, SecretBytes)> = None;
+        let mut injected_scrub_pair: Option<(String, SecretBytes)> = None;
+        let mut scrub_pairs: Vec<(String, SecretBytes)> = Vec::new();
+        if let Some(v) = self.vault.as_deref() {
+            if let Some(ref gid) = req.grant_id {
+                let (hdr, prefix, secret) =
+                    validate_grant_scope(v, gid, req.method, &host, &canon_path, unix_now_secs())?;
+                let mut full_val = prefix.into_bytes();
+                full_val.extend_from_slice(secret.as_bytes());
+                injected_header = Some((hdr, SecretBytes::new(full_val)));
+                injected_scrub_pair = Some((gid.clone(), secret));
             }
+            scrub_pairs = v.all_secrets_for_scrubbing().map_err(|e| {
+                EgressError::CredentialError(format!("vault scrub load failed: {e}"))
+            })?;
+        } else if req.grant_id.is_some() {
+            return Err(EgressError::CredentialError(
+                "credential grant requested without an initialized vault".into(),
+            ));
+        }
+        append_injected_secret_for_scrubbing(&mut scrub_pairs, injected_scrub_pair);
+        let extra_cloned: Vec<(String, SecretBytes)> = self
+            .extra_scrub_secrets
+            .iter()
+            .map(|(gid, sb)| (gid.clone(), SecretBytes::new(sb.as_bytes().to_vec())))
+            .collect();
+        append_expanded_secrets_for_scrubbing(&mut scrub_pairs, extra_cloned);
+
+        validate_host_name_with_test_loopback(
+            &host,
+            &self.policy.manifest.network,
+            self.allow_loopback_upstream_for_tests,
+        )?;
+        let server_name = if scheme == "https" {
+            Some(ServerName::try_from(host.clone()).map_err(|_| {
+                EgressError::BlockedDestination(format!("invalid TLS ServerName '{host}'"))
+            })?)
+        } else {
+            None
+        };
+
+        // 2. Read-only budget precheck BEFORE DNS lookup.
+        let mut budget_entries: Vec<(&str, u64, Option<u64>, Option<u64>)> = Vec::with_capacity(2);
+        budget_entries.push((
+            budget_key.as_str(),
+            outgoing_bytes,
+            host_max_bytes,
+            host_max_reqs,
+        ));
+        if global_max_bytes.is_some() || global_max_reqs.is_some() {
+            budget_entries.push((
+                GLOBAL_BUDGET_KEY,
+                outgoing_bytes,
+                global_max_bytes,
+                global_max_reqs,
+            ));
+        }
+
+        if let Some(b_store) = self.budgets.as_deref() {
+            b_store.precheck_request_many(&budget_entries)?;
         } else {
             if let Some(hmax) = host_max_bytes {
                 if outgoing_bytes > hmax {
@@ -1209,28 +1527,7 @@ impl EgressClient {
             }
         }
 
-        let mut injected_header: Option<(String, SecretBytes)> = None;
-        let mut scrub_pairs: Vec<(String, SecretBytes)> = Vec::new();
-        if let Some(v) = self.vault.as_deref() {
-            if let Some(ref gid) = req.grant_id {
-                let (hdr, prefix, secret) =
-                    validate_grant_scope(v, gid, req.method, &host, &canon_path, unix_now_secs())?;
-                let mut full_val = prefix.into_bytes();
-                full_val.extend_from_slice(secret.as_bytes());
-                injected_header = Some((hdr, SecretBytes::new(full_val)));
-            }
-            scrub_pairs = v.all_secrets_for_scrubbing().map_err(|e| {
-                EgressError::CredentialError(format!("vault scrub load failed: {e}"))
-            })?;
-        } else if req.grant_id.is_some() {
-            return Err(EgressError::CredentialError(
-                "credential grant requested without an initialized vault".into(),
-            ));
-        }
-        for (gid, sb) in self.extra_scrub_secrets.iter() {
-            scrub_pairs.push((gid.clone(), SecretBytes::new(sb.as_bytes().to_vec())));
-        }
-
+        // 3. DNS resolution & anti-SSRF IP pinning.
         let addrs = resolve_and_pin_with_test_loopback(
             &host,
             port,
@@ -1238,14 +1535,24 @@ impl EgressClient {
             self.allow_loopback_upstream_for_tests,
         )?;
 
-        let max_ms = self.policy.manifest.network.max_timeout_ms.max(500);
+        // 4. Single atomic multi-bucket budget commit right before TCP dial.
+        if let Some(b_store) = self.budgets.as_deref() {
+            b_store.check_and_reserve_many(&budget_entries)?;
+        }
+
+        let max_ms = self
+            .policy
+            .manifest
+            .network
+            .max_timeout_ms
+            .clamp(500, MAX_EFFECTIVE_TIMEOUT_MS);
         let eff_ms = if req.timeout_ms == 0 {
             max_ms
         } else {
             req.timeout_ms.clamp(500, max_ms)
         };
         let timeout = Duration::from_millis(eff_ms);
-        let deadline = Instant::now() + timeout;
+        let deadline = compute_deadline(timeout);
         let connect_ms = self
             .policy
             .manifest
@@ -1254,17 +1561,15 @@ impl EgressClient {
             .max(500)
             .min(eff_ms);
         let connect_timeout = Duration::from_millis(connect_ms);
-        let tcp = connect_pinned(&addrs, connect_timeout, timeout)?;
-        let mut stream = if scheme == "https" {
+        let tcp = connect_pinned(&addrs, connect_timeout, timeout, deadline)?;
+        let deadline_tcp = DeadlineTcpStream::new(tcp, deadline);
+        let mut stream = if let Some(server_name) = server_name {
             let tls_cfg = shared_tls_client_config()?;
-            let server_name = ServerName::try_from(host.clone()).map_err(|_| {
-                EgressError::BlockedDestination(format!("invalid TLS ServerName '{host}'"))
-            })?;
             let conn = ClientConnection::new(tls_cfg, server_name)
                 .map_err(|e| EgressError::Transport(format!("TLS client init failed: {e}")))?;
-            TransportStream::Tls(Box::new(StreamOwned::new(conn, tcp)))
+            TransportStream::Tls(Box::new(StreamOwned::new(conn, deadline_tcp)))
         } else {
-            TransportStream::Plain(tcp)
+            TransportStream::Plain(deadline_tcp)
         };
 
         let mut wire = Zeroizing::new(Vec::with_capacity(512 + req.body.len()));
@@ -1278,17 +1583,8 @@ impl EgressClient {
         }
         for (k, v) in &req.headers {
             let k_trim = k.trim();
-            if k_trim.eq_ignore_ascii_case("host")
-                || k_trim.eq_ignore_ascii_case("connection")
-                || k_trim.eq_ignore_ascii_case("accept-encoding")
+            if is_reserved_request_header(k_trim)
                 || (sse_mode && k_trim.eq_ignore_ascii_case("accept"))
-                || k_trim.eq_ignore_ascii_case("content-length")
-                || k_trim.eq_ignore_ascii_case("transfer-encoding")
-                || k_trim.eq_ignore_ascii_case("te")
-                || k_trim.eq_ignore_ascii_case("trailer")
-                || k_trim.eq_ignore_ascii_case("upgrade")
-                || k_trim.eq_ignore_ascii_case("proxy-authorization")
-                || k_trim.eq_ignore_ascii_case("proxy-connection")
                 || injected_header
                     .as_ref()
                     .is_some_and(|(ih, _)| ih.eq_ignore_ascii_case(k_trim))
@@ -1312,17 +1608,11 @@ impl EgressClient {
         let write_res = stream.write_all(&wire);
         wire.zeroize();
         write_res.map_err(|e| EgressError::Transport(e.to_string()))?;
-        let _ = stream.flush();
+        stream
+            .flush()
+            .map_err(|e| EgressError::Transport(e.to_string()))?;
 
-        let mut live_cap = self
-            .policy
-            .manifest
-            .credentials
-            .max_bytes_per_request
-            .max(4096);
-        if let Some(cap) = self.max_response_bytes_override {
-            live_cap = live_cap.min(cap);
-        }
+        let mut live_cap = self.max_scrubbed_response_bytes();
         if let Some(b_store) = self.budgets.as_deref() {
             if let Some(rem) = b_store.remaining_bytes(&budget_key, host_max_bytes)? {
                 live_cap = live_cap.min(rem);
@@ -1350,6 +1640,19 @@ impl EgressClient {
             outgoing_bytes,
             injected_secret: injected_header.is_some(),
         })
+    }
+
+    pub(crate) fn max_scrubbed_response_bytes(&self) -> u64 {
+        let policy_cap = self
+            .policy
+            .manifest
+            .credentials
+            .max_bytes_per_request
+            .max(4096);
+        match self.max_response_bytes_override {
+            Some(ov) => policy_cap.min(ov),
+            None => policy_cap,
+        }
     }
 
     pub(crate) fn record_stream_bytes(
@@ -1382,186 +1685,44 @@ impl EgressClient {
     /// Executes a buffered HTTP/HTTPS request enforcing policy, DNS SSRF pinning, budgets,
     /// vault secret injection, and response secret scrubbing.
     pub fn execute(&self, req: &EgressRequest) -> Result<EgressResponse, EgressError> {
-        let mut opened = self.open_upstream(req, false)?;
+        let OpenedUpstream {
+            mut stream,
+            scrub_secrets,
+            budget_key,
+            host_max_bytes,
+            global_max_bytes,
+            live_cap,
+            deadline,
+            ..
+        } = self.open_upstream(req, false)?;
         let mut in_flight = InFlightBudgetGuard::new(
             self.budgets(),
             &[
-                (opened.budget_key.as_str(), opened.host_max_bytes),
-                (GLOBAL_BUDGET_KEY, opened.global_max_bytes),
+                (budget_key.as_str(), host_max_bytes),
+                (GLOBAL_BUDGET_KEY, global_max_bytes),
             ],
         );
-
-        let mut raw_resp = Zeroizing::new(Vec::new());
-        let mut chunk = Zeroizing::new([0u8; 8192]);
-        let mut total_read: u64 = 0;
-        let mut budget_tripped = false;
-        loop {
-            let now = Instant::now();
-            if now >= opened.deadline {
-                chunk.zeroize();
-                if total_read > 0 {
-                    let _ = self.record_stream_bytes(
-                        &opened.budget_key,
-                        opened.host_max_bytes,
-                        opened.global_max_bytes,
-                        total_read,
-                        false,
-                        opened.live_cap,
-                    );
-                }
-                in_flight.release_all();
-                return Err(EgressError::Transport(
-                    "upstream HTTP response timed out".into(),
-                ));
-            }
-            let _ = opened
-                .stream
-                .set_read_timeout(Some((opened.deadline - now).max(Duration::from_millis(1))));
-            let n = match opened.stream.read(&mut chunk[..]) {
-                Ok(n) => n,
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => {
-                    chunk.zeroize();
-                    if total_read > 0 {
-                        let _ = self.record_stream_bytes(
-                            &opened.budget_key,
-                            opened.host_max_bytes,
-                            opened.global_max_bytes,
-                            total_read,
-                            false,
-                            opened.live_cap,
-                        );
-                    }
-                    in_flight.release_all();
-                    return Err(EgressError::Transport(e.to_string()));
-                }
-            };
-            if n == 0 {
-                break;
-            }
-            total_read = total_read.saturating_add(n as u64);
-            if total_read > opened.live_cap || in_flight.consume(n as u64).is_err() {
-                budget_tripped = true;
-                break;
-            }
-            raw_resp.extend_from_slice(&chunk[..n]);
-        }
-        chunk.zeroize();
-
-        let rec_res = self.record_stream_bytes(
-            &opened.budget_key,
-            opened.host_max_bytes,
-            opened.global_max_bytes,
-            total_read,
-            budget_tripped,
-            opened.live_cap,
-        );
-        in_flight.release_all();
-        rec_res?;
-
-        let mut hdr_buf = [httparse::EMPTY_HEADER; 256];
-        let mut parsed_resp = httparse::Response::new(&mut hdr_buf);
-        let body_offset = match parsed_resp
-            .parse(&raw_resp)
-            .map_err(|e| EgressError::Transport(format!("HTTP parse error: {e}")))?
-        {
-            httparse::Status::Complete(off) => off,
-            httparse::Status::Partial => {
-                return Err(EgressError::Transport(
-                    "incomplete HTTP response headers".into(),
-                ))
-            }
+        let max_scrubbed_bytes = self.max_scrubbed_response_bytes();
+        let record_bytes = |total_read: u64, budget_tripped: bool| {
+            self.record_stream_bytes(
+                &budget_key,
+                host_max_bytes,
+                global_max_bytes,
+                total_read,
+                budget_tripped,
+                live_cap,
+            )
         };
-        let status_code = parsed_resp.code.unwrap_or(502);
-        let is_chunked = validate_response_encoding_headers(parsed_resp.headers)?;
-        let content_length = parse_content_length_strict(parsed_resp.headers)?;
-
-        let mut scrubber = StreamingScrubber::from_secret_bytes(opened.scrub_secrets);
-        let mut clean_headers = Vec::new();
-        for h in parsed_resp.headers.iter() {
-            let mut scrubbed_name_bytes = scrubber.push_chunk(h.name.as_bytes());
-            scrubbed_name_bytes.extend_from_slice(&scrubber.finish());
-            let scrubbed_name = String::from_utf8_lossy(&scrubbed_name_bytes).into_owned();
-            scrubbed_name_bytes.zeroize();
-            let mut scrubbed_val_bytes = scrubber.push_chunk(h.value);
-            scrubbed_val_bytes.extend_from_slice(&scrubber.finish());
-            let scrubbed_val = String::from_utf8_lossy(&scrubbed_val_bytes).into_owned();
-            scrubbed_val_bytes.zeroize();
-            clean_headers.push((scrubbed_name, scrubbed_val));
-        }
-
-        let body_raw = &raw_resp[body_offset..];
-        let expect_body =
-            req.method != NetMethod::Head && !matches!(status_code, 100..=199 | 204 | 304);
-        let decoded_body: Zeroizing<Vec<u8>>;
-        let body_slice: &[u8] = if !expect_body {
-            if !body_raw.is_empty() {
-                return Err(EgressError::Transport(
-                    "unexpected response body on bodyless HTTP response".into(),
-                ));
-            }
-            &[]
-        } else if is_chunked {
-            decoded_body = decode_chunked_body(body_raw)?;
-            decoded_body.as_slice()
-        } else {
-            if let Some(cl) = content_length {
-                let actual = body_raw.len() as u64;
-                if actual < cl {
-                    return Err(EgressError::Transport(
-                        "truncated upstream HTTP response body before Content-Length".into(),
-                    ));
-                }
-                if actual > cl {
-                    return Err(EgressError::Transport(
-                        "unexpected trailing bytes after upstream Content-Length".into(),
-                    ));
-                }
-            }
-            body_raw
-        };
-
-        let policy_cap = self
-            .policy
-            .manifest
-            .credentials
-            .max_bytes_per_request
-            .max(4096);
-        let max_scrubbed_bytes = match self.max_response_bytes_override {
-            Some(ov) => policy_cap.min(ov),
-            None => policy_cap,
-        };
-        let body_len = body_slice.len() as u64;
-        let mut scrubbed_body = Zeroizing::new(Vec::with_capacity(body_slice.len().min(64 * 1024)));
-        for slice in body_slice.chunks(4096) {
-            let mut out_chunk = scrubber.push_chunk(slice);
-            if (scrubbed_body.len().saturating_add(out_chunk.len()) as u64) > max_scrubbed_bytes {
-                out_chunk.zeroize();
-                return Err(EgressError::ResponseTooLarge(max_scrubbed_bytes));
-            }
-            scrubbed_body.extend_from_slice(&out_chunk);
-            out_chunk.zeroize();
-        }
-        let mut tail_chunk = scrubber.finish();
-        if (scrubbed_body.len().saturating_add(tail_chunk.len()) as u64) > max_scrubbed_bytes {
-            tail_chunk.zeroize();
-            return Err(EgressError::ResponseTooLarge(max_scrubbed_bytes));
-        }
-        scrubbed_body.extend_from_slice(&tail_chunk);
-        tail_chunk.zeroize();
-
-        let registered_scrub_hits = scrubber.scrubbed_hits();
-        let body_utf8_lossy = String::from_utf8_lossy(&scrubbed_body).into_owned();
-        scrubbed_body.zeroize();
-        raw_resp.zeroize();
-
-        Ok(EgressResponse {
-            status_code,
-            headers: clean_headers,
-            body_utf8_lossy,
-            bytes_received: body_len,
-            registered_scrub_hits,
-        })
+        read_and_scrub_buffered_response(
+            &mut stream,
+            req.method,
+            live_cap,
+            max_scrubbed_bytes,
+            deadline,
+            &mut in_flight,
+            scrub_secrets,
+            record_bytes,
+        )
     }
 }
 
@@ -1804,5 +1965,94 @@ allowed_destinations = ["http://127.0.0.1:{}/**"]
         assert!(!resp.body_utf8_lossy.contains("opaque_secret_999!"));
         assert!(resp.body_utf8_lossy.contains("WARDLINE_REDACTED"));
         assert_eq!(resp.registered_scrub_hits, 1);
+    }
+
+    #[test]
+    fn s4a_h5_injected_secret_is_always_retained_in_scrub_pairs_after_rotation() {
+        let old_secret = ["ward", "_old_rot_", "12345678"].concat();
+        let new_secret = ["ward", "_new_rot_", "87654321"].concat();
+        let mut scrub_pairs = vec![(
+            "rot_tok".to_string(),
+            SecretBytes::new(new_secret.as_bytes().to_vec()),
+        )];
+        append_injected_secret_for_scrubbing(
+            &mut scrub_pairs,
+            Some((
+                "rot_tok".to_string(),
+                SecretBytes::new(old_secret.as_bytes().to_vec()),
+            )),
+        );
+
+        let mut scrubber = StreamingScrubber::from_secret_bytes(scrub_pairs);
+        let input = format!("old={old_secret} new={new_secret}");
+        let mut out = scrubber.push_chunk(input.as_bytes());
+        out.extend_from_slice(&scrubber.finish());
+        let txt = String::from_utf8_lossy(&out);
+        assert!(!txt.contains(&old_secret));
+        assert!(!txt.contains(&new_secret));
+        assert_eq!(scrubber.scrubbed_hits(), 2);
+    }
+
+    #[test]
+    fn extra_scrub_secrets_expand_base64_and_percent_variants() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let b64_variant = "b3BhcXVlX3NlY3JldF85OTkh";
+        let pct_variant = "opaque_secret_999%21";
+        let echo_body = format!("b64={b64_variant} pct={pct_variant}");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 2048];
+            let _ = conn.read(&mut req_buf).unwrap();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{echo_body}",
+                echo_body.len()
+            );
+            conn.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let policy = CompiledPolicy::from_toml_str(&format!(
+            r#"
+version = 1
+name = "loopback-scrub-variants"
+[execution]
+isolation = "L1"
+[network]
+egress_mode = "proxy_only"
+allow_private_ips = true
+allowed_destinations = ["http://127.0.0.1:{}/**"]
+"#,
+            addr.port()
+        ))
+        .unwrap();
+
+        let req = EgressRequest {
+            method: NetMethod::Get,
+            url: format!("http://127.0.0.1:{}/echo", addr.port()),
+            headers: vec![],
+            body: vec![],
+            grant_id: None,
+            timeout_ms: 2000,
+        };
+        let resp = execute_egress_request_full(
+            &policy,
+            None,
+            None,
+            &req,
+            false,
+            vec![(
+                "wl://cap/0123".into(),
+                SecretBytes::new(b"opaque_secret_999!".to_vec()),
+            )],
+        )
+        .unwrap();
+        srv.join().unwrap();
+        assert!(!resp.body_utf8_lossy.contains(b64_variant));
+        assert!(!resp.body_utf8_lossy.contains(pct_variant));
+        assert_eq!(resp.registered_scrub_hits, 2);
     }
 }

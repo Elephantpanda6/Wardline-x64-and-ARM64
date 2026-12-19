@@ -13,8 +13,22 @@ pub struct UnwrappedCommand {
 }
 
 pub fn normalize_bin_stem(raw: &str) -> String {
-    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
-    let lower = base
+    let trimmed = raw
+        .trim()
+        .trim_end_matches(|c: char| c.is_whitespace() || c == '/' || c == '\\');
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let without_drive = {
+        let bytes = base.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            &base[2..]
+        } else {
+            base
+        }
+    };
+    let without_ads = without_drive
+        .split_once(':')
+        .map_or(without_drive, |(head, _)| head);
+    let lower = without_ads
         .trim()
         .trim_end_matches(['.', ' '])
         .to_ascii_lowercase();
@@ -1222,6 +1236,9 @@ fn has_awk_system_call(lower: &str) -> bool {
 }
 
 fn is_shell_inline_flag(stem: &str, arg: &str) -> bool {
+    if arg == "-" {
+        return true;
+    }
     let al = arg.to_ascii_lowercase();
     if (stem == "cmd" || bin_matches(stem, "cmd"))
         && (al.starts_with("/c") || al.starts_with("/k") || al.starts_with("/r"))
@@ -1319,7 +1336,7 @@ fn is_interpreter_inline_flag(
     let is_php = bin_matches(exe, "php");
     let is_perl = bin_matches(exe, "perl");
     let is_lua = bin_matches(exe, "lua") || bin_matches(exe, "luajit");
-    if is_first_non_flag
+    if (is_first_non_flag || !secondary_scan)
         && is_deno_or_bun
         && (arg.eq_ignore_ascii_case("eval") || arg.eq_ignore_ascii_case("repl"))
     {
@@ -1443,22 +1460,17 @@ pub fn inspect_argv(
     }
 
     if is_interpreter_binary(exe) {
-        let mut seen_non_flag = false;
         for arg in &cmd.args {
             if arg == "--" {
                 break;
             }
-            let is_first_non_flag = !seen_non_flag && !arg.starts_with('-');
-            if is_interpreter_inline_flag(exe, arg, is_first_non_flag, false) {
+            if is_interpreter_inline_flag(exe, arg, !arg.starts_with('-'), false) {
                 return Err((
                     format!(
                         "interpreter '{stem}' inline-execution flag '{arg}' blocked by argv shield"
                     ),
                     "Invoke an audited script path instead of inline code execution or Python -m CWD imports.".into(),
                 ));
-            }
-            if !arg.starts_with('-') {
-                seen_non_flag = true;
             }
         }
     }
@@ -1514,6 +1526,7 @@ pub fn inspect_argv(
 
         if is_interpreter_binary(tok) {
             let mut seen_non_flag = false;
+            let mut prev_was_long_flag = false;
             for next_arg in &cmd.args[k + 1..] {
                 let is_first_non_flag = !seen_non_flag && !next_arg.starts_with('-');
                 if is_interpreter_inline_flag(tok, next_arg, is_first_non_flag, true) {
@@ -1524,8 +1537,15 @@ pub fn inspect_argv(
                         "Invoke an audited script path directly without wrapping inline interpreter code.".into(),
                     ));
                 }
-                if !next_arg.starts_with('-') {
-                    seen_non_flag = true;
+                if next_arg.starts_with("--") && next_arg.len() > 2 && !next_arg.contains('=') {
+                    prev_was_long_flag = true;
+                } else if prev_was_long_flag && !next_arg.starts_with('-') {
+                    prev_was_long_flag = false;
+                } else {
+                    prev_was_long_flag = false;
+                    if !next_arg.starts_with('-') {
+                        seen_non_flag = true;
+                    }
                 }
             }
         }
@@ -1966,5 +1986,95 @@ mod tests {
                 "expected 'grep {benign} README.md' to remain allowed"
             );
         }
+    }
+
+    #[test]
+    fn r1_h4_deno_bun_eval_repl_shell_bare_dash_and_normalize_bin_stem_hardening() {
+        // Direct and secondary deno/bun eval & repl behind --flag values are blocked.
+        for (exe, args) in [
+            ("deno", vec!["--config", "deno.json", "eval", "1+1"]),
+            ("deno", vec!["--config", "deno.json", "repl"]),
+            ("bun", vec!["--cwd", ".", "eval", "console.log(1)"]),
+            ("bun", vec!["--cwd", ".", "repl"]),
+            (
+                "eatmydata",
+                vec!["deno", "--config", "deno.json", "eval", "1+1"],
+            ),
+            (
+                "eatmydata",
+                vec!["bun", "--cwd", ".", "eval", "console.log(1)"],
+            ),
+            ("eatmydata", vec!["bun", "--cwd", ".", "repl"]),
+        ] {
+            let cmd = UnwrappedCommand {
+                executable: exe.into(),
+                args: args.into_iter().map(String::from).collect(),
+                wrapper_chain: vec![],
+                wrapper_paths: vec![],
+            };
+            assert!(
+                inspect_argv(&cmd, false).is_err(),
+                "expected {exe} {:?} to be blocked by argv shield",
+                cmd.args
+            );
+        }
+
+        // Benign deno/bun invocations (including literal "eval" after "--") remain allowed.
+        for (exe, args) in [
+            ("deno", vec!["run", "script.ts", "--", "eval"]),
+            ("bun", vec!["run", "build"]),
+            ("grep", vec!["deno", "README.md", "eval"]),
+        ] {
+            let cmd = UnwrappedCommand {
+                executable: exe.into(),
+                args: args.into_iter().map(String::from).collect(),
+                wrapper_chain: vec![],
+                wrapper_paths: vec![],
+            };
+            assert!(
+                inspect_argv(&cmd, false).is_ok(),
+                "expected benign {exe} {:?} to stay allowed",
+                cmd.args
+            );
+        }
+
+        // Bare "-" shell stdin / POSIX end-of-options bypasses are blocked (direct & secondary).
+        for (exe, args) in [
+            ("sh", vec!["-", "-foo"]),
+            ("sh", vec!["-"]),
+            ("bash", vec!["-e", "-", "-foo"]),
+            ("eatmydata", vec!["sh", "-", "-foo"]),
+            ("eatmydata", vec!["sh", "-"]),
+        ] {
+            let cmd = UnwrappedCommand {
+                executable: exe.into(),
+                args: args.into_iter().map(String::from).collect(),
+                wrapper_chain: vec![],
+                wrapper_paths: vec![],
+            };
+            assert!(
+                inspect_argv(&cmd, false).is_err(),
+                "expected {exe} {:?} to be blocked by shell bare '-' guard",
+                cmd.args
+            );
+        }
+
+        // normalize_bin_stem strips trailing slashes/whitespace, drive-relative prefix, and NTFS ADS.
+        assert_eq!(normalize_bin_stem("/usr/bin/env/"), "env");
+        assert_eq!(normalize_bin_stem("/usr/bin/env/  "), "env");
+        assert_eq!(
+            normalize_bin_stem(r"C:\Python312\python.exe::$DATA"),
+            "python"
+        );
+        assert_eq!(normalize_bin_stem("C:curl.exe"), "curl");
+        assert_eq!(normalize_bin_stem("C:python.exe . ::$DATA"), "python");
+        assert!(bin_matches("/usr/bin/env/", "env"));
+        assert!(bin_matches(r"C:\Python312\python.exe::$DATA", "python"));
+        assert!(bin_matches("C:curl.exe", "curl"));
+
+        // Wrapper unwrapping works through trailing-slash executable path too.
+        let unwrapped = unwrap_command("/usr/bin/env/", &["sh".into(), "-".into()]).unwrap();
+        assert_eq!(unwrapped.executable, "sh");
+        assert!(inspect_argv(&unwrapped, false).is_err());
     }
 }

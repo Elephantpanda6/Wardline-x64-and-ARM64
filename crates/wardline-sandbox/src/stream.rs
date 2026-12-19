@@ -70,15 +70,24 @@ fn os_handle_to_file(raw: usize) -> Option<File> {
 }
 
 fn validate_streaming_isolation_for_os(
-    is_linux: bool,
+    target_os: &str,
     isolation: IsolationLevel,
 ) -> Result<(), SandboxError> {
-    if is_linux && isolation >= IsolationLevel::L1_5 {
+    if isolation == IsolationLevel::L2 {
         return Err(SandboxError::Engine {
             status: EngineStatus::IsolationUnavailable,
             win32_error: 0,
             detail: format!(
-                "Linux streaming spawn does not support {isolation:?} (prevents silent downgrade to L1; use GvisorBackend or L2 MicroVM driver)"
+                "{target_os} native C-ABI streaming spawn does not support {isolation:?} (use dedicated L2 MicroVM driver)"
+            ),
+        });
+    }
+    if isolation == IsolationLevel::L1_5 && !matches!(target_os, "windows" | "macos") {
+        return Err(SandboxError::Engine {
+            status: EngineStatus::IsolationUnavailable,
+            win32_error: 0,
+            detail: format!(
+                "{target_os} streaming spawn does not support {isolation:?} (prevents silent downgrade to L1)"
             ),
         });
     }
@@ -86,7 +95,7 @@ fn validate_streaming_isolation_for_os(
 }
 
 pub fn spawn_streaming(cfg: &SpawnConfig) -> Result<SandboxedChild, SandboxError> {
-    validate_streaming_isolation_for_os(cfg!(target_os = "linux"), cfg.isolation)?;
+    validate_streaming_isolation_for_os(std::env::consts::OS, cfg.isolation)?;
     let bufs =
         build_spawn_request_buffers(cfg).map_err(|(status, detail)| SandboxError::Engine {
             status,
@@ -255,25 +264,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn linux_streaming_rejects_l1_5_and_l2_while_permitting_l0_and_l1() {
-        assert!(validate_streaming_isolation_for_os(true, IsolationLevel::L0).is_ok());
-        assert!(validate_streaming_isolation_for_os(true, IsolationLevel::L1).is_ok());
-        assert!(matches!(
-            validate_streaming_isolation_for_os(true, IsolationLevel::L1_5),
-            Err(SandboxError::Engine {
-                status: EngineStatus::IsolationUnavailable,
-                ..
-            })
-        ));
-        assert!(matches!(
-            validate_streaming_isolation_for_os(true, IsolationLevel::L2),
-            Err(SandboxError::Engine {
-                status: EngineStatus::IsolationUnavailable,
-                ..
-            })
-        ));
-        // Non-Linux keeps existing native streaming behavior.
-        assert!(validate_streaming_isolation_for_os(false, IsolationLevel::L1_5).is_ok());
+    fn streaming_isolation_validation_rejects_unsupported_l1_5_and_all_l2_across_oses() {
+        for os in ["linux", "freebsd", "openbsd", "netbsd"] {
+            assert!(validate_streaming_isolation_for_os(os, IsolationLevel::L0).is_ok());
+            assert!(validate_streaming_isolation_for_os(os, IsolationLevel::L1).is_ok());
+            assert!(matches!(
+                validate_streaming_isolation_for_os(os, IsolationLevel::L1_5),
+                Err(SandboxError::Engine {
+                    status: EngineStatus::IsolationUnavailable,
+                    ..
+                })
+            ));
+            assert!(matches!(
+                validate_streaming_isolation_for_os(os, IsolationLevel::L2),
+                Err(SandboxError::Engine {
+                    status: EngineStatus::IsolationUnavailable,
+                    ..
+                })
+            ));
+        }
+
+        // Windows (LPAC + L1.5 mitigations) and macOS (Seatbelt single-process L1.5) support L1.5
+        // streaming natively, while L2 MicroVMs remain rejected across all OSes.
+        for os in ["windows", "macos"] {
+            assert!(validate_streaming_isolation_for_os(os, IsolationLevel::L0).is_ok());
+            assert!(validate_streaming_isolation_for_os(os, IsolationLevel::L1).is_ok());
+            assert!(validate_streaming_isolation_for_os(os, IsolationLevel::L1_5).is_ok());
+            assert!(matches!(
+                validate_streaming_isolation_for_os(os, IsolationLevel::L2),
+                Err(SandboxError::Engine {
+                    status: EngineStatus::IsolationUnavailable,
+                    ..
+                })
+            ));
+        }
     }
 
     #[test]
@@ -292,7 +316,20 @@ mod tests {
             })
         ));
 
-        #[cfg(target_os = "linux")]
+        let l2_cfg = SpawnConfig {
+            executable: "/bin/true".into(),
+            isolation: IsolationLevel::L2,
+            ..Default::default()
+        };
+        assert!(matches!(
+            spawn_streaming(&l2_cfg),
+            Err(SandboxError::Engine {
+                status: EngineStatus::IsolationUnavailable,
+                ..
+            })
+        ));
+
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
             let l15_cfg = SpawnConfig {
                 executable: "/bin/true".into(),

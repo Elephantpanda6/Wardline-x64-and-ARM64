@@ -10,6 +10,7 @@ pub mod wal;
 
 pub use freeze::{
     check_not_frozen, is_tainted_marker_present, tainted_marker_path, trigger_panic_freeze,
+    write_tainted_marker_only,
 };
 pub use merkle::{
     create_signed_checkpoint, default_checkpoint_path, verify_checkpoint_against_frames,
@@ -27,7 +28,7 @@ pub use siem::{
 pub use tail::{tail_audit_log, TailOptions, TailSummary};
 pub use wal::{
     compute_argv_digest_hex, read_log_frames, verify_and_read_log_frames, verify_log_file,
-    AuditEvent, AuditFrame, LogVerifyReport, WalWriter, WAL_MAGIC,
+    verify_log_file_tail_window, AuditEvent, AuditFrame, LogVerifyReport, WalWriter, WAL_MAGIC,
 };
 
 /// Recomputes the canonical BLAKE3 record digest for an in-memory [`AuditFrame`] using the same

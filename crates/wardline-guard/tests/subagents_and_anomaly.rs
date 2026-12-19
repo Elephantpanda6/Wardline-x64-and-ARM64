@@ -3142,3 +3142,633 @@ forbid(principal, action == Wardline::Action::"fs_read", resource == Wardline::P
         GuardResponse::Ok { .. }
     ));
 }
+
+#[test]
+fn s4d_m3_m5_unauthenticated_dos_disclosure_and_behavioral_wal_audit() {
+    let tmp = TempDirGuard::new("s4d_m3_m5");
+    std::fs::create_dir_all(tmp.path().join("allowed")).unwrap();
+    std::fs::create_dir_all(tmp.path().join("out")).unwrap();
+    std::fs::write(tmp.path().join("allowed/ok.txt"), b"ok-content").unwrap();
+    std::fs::write(tmp.path().join("outside.txt"), b"denied-by-policy").unwrap();
+    let log_dir = TempDirGuard::new("s4d_m3_m5_wal");
+    let log_path = log_dir.path().join("audit.wlog");
+
+    let root = CertAuthority::generate();
+    let holder_r = CertAuthority::generate();
+    let holder_w = CertAuthority::generate();
+    let now = now_secs();
+
+    let cert_r = root
+        .issue_root(
+            "org/agents/reader",
+            holder_r.public_key_bytes(),
+            now.saturating_sub(10),
+            now + 600,
+            IsolationLevel::L0,
+            None,
+            1,
+            vec![CapabilityScope::FsRead { root: ".".into() }],
+        )
+        .unwrap();
+    let cert_w = root
+        .issue_root(
+            "org/agents/writer",
+            holder_w.public_key_bytes(),
+            now.saturating_sub(10),
+            now + 600,
+            IsolationLevel::L0,
+            None,
+            1,
+            vec![CapabilityScope::FsWrite { root: ".".into() }],
+        )
+        .unwrap();
+
+    let policy = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "s4d-m3-m5"
+[execution]
+isolation = "L0"
+[filesystem]
+workspace_read = ["./allowed"]
+workspace_write = ["./out"]
+[approvals]
+require_on_write = false
+[provenance]
+enabled = false
+"#,
+    )
+    .unwrap();
+
+    let mut engine = GuardEngine::new(GuardRuntimeConfig {
+        policy,
+        base_dir: tmp.path().to_path_buf(),
+        vault: None,
+        approvals: None,
+        crl: None,
+        revocation_list: None,
+        budgets: None,
+        session_state: Some(SessionState::new(SessionPhase::Run)),
+        wal: Some(WalWriter::new(&log_path, None, 1).unwrap()),
+        cert_root_pubkey: Some(root.public_key_bytes()),
+        require_cert: true,
+    })
+    .with_behavioral_config(BehavioralConfig {
+        window_secs: 60,
+        max_denies_in_window: 2,
+        max_identical_denies_in_window: 2,
+        max_distinct_denied_hosts_in_window: 5,
+        max_secret_scrub_hits_in_window: 5,
+        cooldown_secs: 120,
+        trip_action: AnomalyAction::Lockdown,
+    });
+
+    // Spawn a subagent with cert_r so we can test unauthenticated Scoped { ProvenanceStatus }.
+    let sa_id = match engine.handle_request(GuardRequest::SubagentSpawn {
+        label: "m3-sa".into(),
+        parent_agent_id: None,
+        max_actions: None,
+        initial_phase: None,
+        isolated_escrow: false,
+        cert_chain: Some(cert_r.clone()),
+    }) {
+        GuardResponse::Ok { payload } => {
+            serde_json::from_value::<SubagentSpawnPayload>(payload)
+                .unwrap()
+                .subagent
+                .agent_id
+        }
+        other => panic!("expected SubagentSpawn Ok, got {other:?}"),
+    };
+
+    // 1. S4D-M3: Flooding unauthenticated cert-less requests MUST NOT trip BehavioralGuard Lockdown!
+    for _ in 0..5 {
+        assert!(matches!(
+            engine.handle_request(GuardRequest::BrokerFileRead {
+                path: "allowed/ok.txt".into(),
+                max_bytes: None,
+                as_opaque_handle: false,
+                allowed_hosts: vec![],
+                allow_fs_write: None,
+                cert_chain: None,
+            }),
+            GuardResponse::Denied { .. }
+        ));
+    }
+    assert!(
+        !engine.behavioral_status().unwrap().tripped,
+        "unauthenticated denials must not trip BehavioralGuard Lockdown"
+    );
+
+    // 2. S4D-M3: Unauthenticated CapabilityLearn, OpaqueInspect, and Scoped(ProvenanceStatus) denied.
+    assert!(matches!(
+        engine.handle_request(GuardRequest::CapabilityLearn),
+        GuardResponse::Denied { .. }
+    ));
+    assert!(matches!(
+        engine.handle_request(GuardRequest::OpaqueInspect {
+            handle: "wl_opaque_0123456789abcdef0123456789abcdef".into(),
+        }),
+        GuardResponse::Denied { .. }
+    ));
+    assert!(matches!(
+        engine.handle_request(GuardRequest::Scoped {
+            agent_id: sa_id,
+            request: Box::new(GuardRequest::ProvenanceStatus),
+        }),
+        GuardResponse::Denied { .. }
+    ));
+    assert!(!engine.behavioral_status().unwrap().tripped);
+
+    // Authenticated reader still succeeds!
+    assert!(matches!(
+        engine.handle_request(GuardRequest::BrokerFileRead {
+            path: "allowed/ok.txt".into(),
+            max_bytes: None,
+            as_opaque_handle: false,
+            allowed_hosts: vec![],
+            allow_fs_write: None,
+            cert_chain: Some(cert_r.clone()),
+        }),
+        GuardResponse::Ok { .. }
+    ));
+
+    // 3. S4D-M3: Unauthenticated EscrowStatus redacts label and diff while cert is required!
+    assert!(matches!(
+        engine.handle_request(GuardRequest::EscrowBegin {
+            label: Some("secret-tx-label".into()),
+            cert_chain: Some(cert_w.clone()),
+        }),
+        GuardResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        engine.handle_request(GuardRequest::BrokerFileWrite {
+            path: "out/staged.txt".into(),
+            content_b64: B64.encode(b"staged"),
+            append: false,
+            cert_chain: Some(cert_w.clone()),
+            approval_ticket_id: None,
+        }),
+        GuardResponse::Ok { .. }
+    ));
+    let st: EscrowStatusPayload = match engine.handle_request(GuardRequest::EscrowStatus) {
+        GuardResponse::Ok { payload } => serde_json::from_value(payload).unwrap(),
+        other => panic!("expected EscrowStatus Ok, got {other:?}"),
+    };
+    assert!(st.active);
+    assert!(
+        st.label.is_none(),
+        "unauthenticated EscrowStatus must redact label"
+    );
+    assert!(
+        st.diff.is_none(),
+        "unauthenticated EscrowStatus must redact diff"
+    );
+    assert!(matches!(
+        engine.handle_request(GuardRequest::EscrowRollback {
+            cert_chain: Some(cert_w),
+        }),
+        GuardResponse::Ok { .. }
+    ));
+
+    // 4. S4D-M5: Authenticated policy denials trip BehavioralGuard, and circuit-breaker block is logged to WAL!
+    for _ in 0..2 {
+        assert!(matches!(
+            engine.handle_request(GuardRequest::BrokerFileRead {
+                path: "outside.txt".into(),
+                max_bytes: None,
+                as_opaque_handle: false,
+                allowed_hosts: vec![],
+                allow_fs_write: None,
+                cert_chain: Some(cert_r.clone()),
+            }),
+            GuardResponse::Denied { .. }
+        ));
+    }
+    assert!(engine.behavioral_status().unwrap().tripped);
+
+    let blocked = engine.handle_request(GuardRequest::BrokerFileRead {
+        path: "allowed/ok.txt".into(),
+        max_bytes: None,
+        as_opaque_handle: false,
+        allowed_hosts: vec![],
+        allow_fs_write: None,
+        cert_chain: Some(cert_r),
+    });
+    assert!(matches!(blocked, GuardResponse::Denied { .. }));
+
+    drop(engine);
+    let cb_events = query_events(
+        &log_path,
+        &EventFilter {
+            rule_id: Some("behavioral.circuit_breaker".into()),
+            ..EventFilter::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        !cb_events.is_empty(),
+        "behavioral circuit-breaker denial must emit PolicyDecision to WAL"
+    );
+    let missing_events = query_events(
+        &log_path,
+        &EventFilter {
+            rule_id: Some("cert.missing".into()),
+            ..EventFilter::default()
+        },
+    )
+    .unwrap();
+    assert!(!missing_events.is_empty());
+}
+
+#[test]
+fn s4c_m1_subagent_principal_ownership_and_revoked_owner_blocking() {
+    use wardline_cert::CrlStore;
+
+    let tmp = TempDirGuard::new("s4c_m1");
+    std::fs::write(tmp.path().join("note.txt"), b"owner-only").unwrap();
+    let state_dir = TempDirGuard::new("s4c_m1_state");
+    let crl_path = state_dir.path().join("crl.redb");
+    let log_path = state_dir.path().join("audit.wlog");
+
+    let root = CertAuthority::generate();
+    let holder_a = CertAuthority::generate();
+    let holder_b = CertAuthority::generate();
+    let admin_holder = CertAuthority::generate();
+    let now = now_secs();
+
+    let cert_a = root
+        .issue_root(
+            "org/agents/owner-a",
+            holder_a.public_key_bytes(),
+            now.saturating_sub(10),
+            now + 600,
+            IsolationLevel::L0,
+            None,
+            1,
+            vec![CapabilityScope::FsRead { root: ".".into() }],
+        )
+        .unwrap();
+    let cert_b = root
+        .issue_root(
+            "org/agents/other-b",
+            holder_b.public_key_bytes(),
+            now.saturating_sub(10),
+            now + 600,
+            IsolationLevel::L0,
+            None,
+            1,
+            vec![CapabilityScope::FsRead { root: ".".into() }],
+        )
+        .unwrap();
+    let admin_cert = root
+        .issue_root(
+            "org/ops/admin",
+            admin_holder.public_key_bytes(),
+            now.saturating_sub(10),
+            now + 600,
+            IsolationLevel::L0,
+            None,
+            1,
+            vec![
+                CapabilityScope::OperatorAdmin,
+                CapabilityScope::FsRead { root: ".".into() },
+            ],
+        )
+        .unwrap();
+    let leaf_a_id = cert_a.nodes[0].claim.cert_id;
+
+    let mut engine = GuardEngine::new(GuardRuntimeConfig {
+        policy: basic_policy(None),
+        base_dir: tmp.path().to_path_buf(),
+        vault: None,
+        approvals: None,
+        crl: Some(CrlStore::open(&crl_path).unwrap()),
+        revocation_list: None,
+        budgets: None,
+        session_state: Some(SessionState::new(SessionPhase::Run)),
+        wal: Some(WalWriter::new(&log_path, None, 1).unwrap()),
+        cert_root_pubkey: Some(root.public_key_bytes()),
+        require_cert: true,
+    });
+
+    // 1. Cert A spawns subagent sa_a and can execute scoped reads under sa_a.
+    let sa_a = match engine.handle_request(GuardRequest::SubagentSpawn {
+        label: "owner-a-sa".into(),
+        parent_agent_id: None,
+        max_actions: None,
+        initial_phase: None,
+        isolated_escrow: false,
+        cert_chain: Some(cert_a.clone()),
+    }) {
+        GuardResponse::Ok { payload } => {
+            serde_json::from_value::<SubagentSpawnPayload>(payload)
+                .unwrap()
+                .subagent
+                .agent_id
+        }
+        other => panic!("expected SubagentSpawn Ok, got {other:?}"),
+    };
+    assert!(matches!(
+        engine.handle_request(GuardRequest::Scoped {
+            agent_id: sa_a.clone(),
+            request: Box::new(GuardRequest::BrokerFileRead {
+                path: "note.txt".into(),
+                max_bytes: None,
+                as_opaque_handle: false,
+                allowed_hosts: vec![],
+                allow_fs_write: None,
+                cert_chain: Some(cert_a.clone()),
+            }),
+        }),
+        GuardResponse::Ok { .. }
+    ));
+
+    // 2. Non-admin Cert B CANNOT execute under sa_a OR spawn a child under sa_a!
+    assert!(matches!(
+        engine.handle_request(GuardRequest::Scoped {
+            agent_id: sa_a.clone(),
+            request: Box::new(GuardRequest::BrokerFileRead {
+                path: "note.txt".into(),
+                max_bytes: None,
+                as_opaque_handle: false,
+                allowed_hosts: vec![],
+                allow_fs_write: None,
+                cert_chain: Some(cert_b.clone()),
+            }),
+        }),
+        GuardResponse::Denied { .. }
+    ));
+    assert!(matches!(
+        engine.handle_request(GuardRequest::SubagentSpawn {
+            label: "hijack-child".into(),
+            parent_agent_id: Some(sa_a.clone()),
+            max_actions: None,
+            initial_phase: None,
+            isolated_escrow: false,
+            cert_chain: Some(cert_b),
+        }),
+        GuardResponse::Denied { .. }
+    ));
+
+    // Cert A spawns child sa_a_child under sa_a -> Ok.
+    let sa_a_child = match engine.handle_request(GuardRequest::SubagentSpawn {
+        label: "owner-a-child".into(),
+        parent_agent_id: Some(sa_a.clone()),
+        max_actions: None,
+        initial_phase: None,
+        isolated_escrow: false,
+        cert_chain: Some(cert_a),
+    }) {
+        GuardResponse::Ok { payload } => {
+            serde_json::from_value::<SubagentSpawnPayload>(payload)
+                .unwrap()
+                .subagent
+                .agent_id
+        }
+        other => panic!("expected child SubagentSpawn Ok, got {other:?}"),
+    };
+
+    // 3. Revoking Cert A in CRL blocks EVEN OperatorAdmin from using or spawning under sa_a_child!
+    CrlStore::open(&crl_path)
+        .unwrap()
+        .revoke(leaf_a_id, now, "compromised owner cert")
+        .unwrap();
+
+    assert!(matches!(
+        engine.handle_request(GuardRequest::Scoped {
+            agent_id: sa_a_child.clone(),
+            request: Box::new(GuardRequest::BrokerFileRead {
+                path: "note.txt".into(),
+                max_bytes: None,
+                as_opaque_handle: false,
+                allowed_hosts: vec![],
+                allow_fs_write: None,
+                cert_chain: Some(admin_cert.clone()),
+            }),
+        }),
+        GuardResponse::Denied { .. }
+    ));
+    assert!(matches!(
+        engine.handle_request(GuardRequest::SubagentSpawn {
+            label: "after-revoke-child".into(),
+            parent_agent_id: Some(sa_a_child),
+            max_actions: None,
+            initial_phase: None,
+            isolated_escrow: false,
+            cert_chain: Some(admin_cert),
+        }),
+        GuardResponse::Denied { .. }
+    ));
+
+    drop(engine);
+    let mismatch = query_events(
+        &log_path,
+        &EventFilter {
+            rule_id: Some("subagent.owner_mismatch".into()),
+            ..EventFilter::default()
+        },
+    )
+    .unwrap();
+    assert!(!mismatch.is_empty());
+    let revoked = query_events(
+        &log_path,
+        &EventFilter {
+            rule_id: Some("cert.revoked".into()),
+            ..EventFilter::default()
+        },
+    )
+    .unwrap();
+    assert!(!revoked.is_empty());
+}
+
+#[test]
+fn s4c_m5_s4d_l1_aggregate_opaque_and_escrow_caps_and_scoped_escrow_commit_guard() {
+    let tmp = TempDirGuard::new("s4c_m5_l1");
+    std::fs::create_dir_all(tmp.path().join("out")).unwrap();
+    let log_dir = TempDirGuard::new("s4c_m5_l1_wal");
+    let log_path = log_dir.path().join("audit.wlog");
+
+    let policy = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "s4c-m5-s4d-l1"
+[execution]
+isolation = "L0"
+[filesystem]
+workspace_read = ["."]
+workspace_write = ["./out"]
+workspace_mode = "escrow"
+[approvals]
+require_on_write = false
+[provenance]
+enabled = false
+"#,
+    )
+    .unwrap();
+
+    let mut engine = make_engine(
+        policy,
+        tmp.path(),
+        Some(WalWriter::new(&log_path, None, 1).unwrap()),
+        None,
+        SessionPhase::Run,
+    );
+
+    // 1. S4C-M5: Concurrent active escrow cap = 4 (root + 3 isolated subagents OK; 4th denied).
+    assert!(matches!(
+        engine.handle_request(GuardRequest::EscrowBegin {
+            label: Some("root-tx".into()),
+            cert_chain: None,
+        }),
+        GuardResponse::Ok { .. }
+    ));
+    let iso1 = spawn_subagent_ok(&mut engine, "iso-1", None, None, None, true)
+        .subagent
+        .agent_id;
+    let iso2 = spawn_subagent_ok(&mut engine, "iso-2", None, None, None, true)
+        .subagent
+        .agent_id;
+    let iso3 = spawn_subagent_ok(&mut engine, "iso-3", None, None, None, true)
+        .subagent
+        .agent_id;
+    let iso4 = spawn_subagent_ok(&mut engine, "iso-4", None, None, None, true)
+        .subagent
+        .agent_id;
+
+    for aid in [&iso1, &iso2, &iso3] {
+        assert!(matches!(
+            engine.handle_request(GuardRequest::Scoped {
+                agent_id: aid.clone(),
+                request: Box::new(GuardRequest::EscrowBegin {
+                    label: Some("iso-tx".into()),
+                    cert_chain: None,
+                }),
+            }),
+            GuardResponse::Ok { .. }
+        ));
+    }
+    let fifth_escrow = engine.handle_request(GuardRequest::Scoped {
+        agent_id: iso4,
+        request: Box::new(GuardRequest::EscrowBegin {
+            label: Some("over-cap".into()),
+            cert_chain: None,
+        }),
+    });
+    assert!(
+        matches!(fifth_escrow, GuardResponse::Denied { .. }),
+        "5th concurrent escrow must be denied by MAX_CONCURRENT_ESCROWS, got {fifth_escrow:?}"
+    );
+
+    // 2. S4D-L1: Scoped { EscrowCommit } MUST be denied while root escrow is active!
+    assert!(matches!(
+        engine.handle_request(GuardRequest::Scoped {
+            agent_id: iso1.clone(),
+            request: Box::new(GuardRequest::BrokerFileWrite {
+                path: "out/from_iso1.txt".into(),
+                content_b64: B64.encode(b"isolated-commit"),
+                append: false,
+                cert_chain: None,
+                approval_ticket_id: None,
+            }),
+        }),
+        GuardResponse::Ok { .. }
+    ));
+    let blocked_commit = engine.handle_request(GuardRequest::Scoped {
+        agent_id: iso1.clone(),
+        request: Box::new(GuardRequest::EscrowCommit {
+            approval_ticket_id: None,
+            cert_chain: None,
+        }),
+    });
+    assert!(
+        matches!(blocked_commit, GuardResponse::Denied { .. }),
+        "Scoped EscrowCommit while root escrow is active must be denied, got {blocked_commit:?}"
+    );
+    assert!(!tmp.path().join("out/from_iso1.txt").exists());
+
+    // After rolling back root escrow, Scoped { EscrowCommit } succeeds cleanly!
+    assert!(matches!(
+        engine.handle_request(GuardRequest::EscrowRollback { cert_chain: None }),
+        GuardResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        engine.handle_request(GuardRequest::Scoped {
+            agent_id: iso1.clone(),
+            request: Box::new(GuardRequest::EscrowCommit {
+                approval_ticket_id: None,
+                cert_chain: None,
+            }),
+        }),
+        GuardResponse::Ok { .. }
+    ));
+    assert_eq!(
+        std::fs::read(tmp.path().join("out/from_iso1.txt")).unwrap(),
+        b"isolated-commit"
+    );
+
+    // Roll back remaining isolated escrows before opaque cap test.
+    for aid in [&iso2, &iso3] {
+        assert!(matches!(
+            engine.handle_request(GuardRequest::Scoped {
+                agent_id: aid.clone(),
+                request: Box::new(GuardRequest::EscrowRollback { cert_chain: None }),
+            }),
+            GuardResponse::Ok { .. }
+        ));
+    }
+
+    // 3. S4C-M5: Aggregate opaque handle byte cap (64 MiB) enforced across root + subagents!
+    let chunk_40m = vec![b'X'; 40 * 1024 * 1024];
+    let root_mint = engine.handle_request(GuardRequest::OpaqueMint {
+        content_b64: B64.encode(&chunk_40m),
+        allowed_hosts: vec![],
+        allow_fs_write: false,
+        ttl_secs: Some(300),
+        cert_chain: None,
+    });
+    drop(chunk_40m);
+    assert!(matches!(root_mint, GuardResponse::Ok { .. }));
+
+    let chunk_20m = vec![b'Y'; 20 * 1024 * 1024];
+    let iso1_mint = engine.handle_request(GuardRequest::Scoped {
+        agent_id: iso1,
+        request: Box::new(GuardRequest::OpaqueMint {
+            content_b64: B64.encode(&chunk_20m),
+            allowed_hosts: vec![],
+            allow_fs_write: false,
+            ttl_secs: Some(300),
+            cert_chain: None,
+        }),
+    });
+    drop(chunk_20m);
+    assert!(matches!(iso1_mint, GuardResponse::Ok { .. }));
+
+    let chunk_5m = vec![b'Z'; 5 * 1024 * 1024];
+    let over_cap_mint = engine.handle_request(GuardRequest::Scoped {
+        agent_id: iso2,
+        request: Box::new(GuardRequest::OpaqueMint {
+            content_b64: B64.encode(&chunk_5m),
+            allowed_hosts: vec![],
+            allow_fs_write: false,
+            ttl_secs: Some(300),
+            cert_chain: None,
+        }),
+    });
+    drop(chunk_5m);
+    assert!(
+        matches!(over_cap_mint, GuardResponse::Error { ref code, .. } if code == "opaque_mint_error"),
+        "aggregate opaque mint exceeding 64 MiB across root + subagents must fail, got {over_cap_mint:?}"
+    );
+
+    drop(engine);
+    let l1_events = query_events(
+        &log_path,
+        &EventFilter {
+            rule_id: Some("subagent.root_escrow_active".into()),
+            ..EventFilter::default()
+        },
+    )
+    .unwrap();
+    assert!(!l1_events.is_empty());
+}

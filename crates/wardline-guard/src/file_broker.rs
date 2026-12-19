@@ -113,12 +113,81 @@ fn resolve_policy_root(raw_root: &str, base_dir: &Path) -> Result<ResolvedRoot, 
     };
     let lexical = normalize_host_lexical_path(&joined.to_string_lossy())
         .map_err(|e| BrokerError::Denied(e.to_string()))?;
-    let canonical = if joined.exists() {
+    let canonical = if joined.exists() || joined.symlink_metadata().is_ok() {
         os_broker::resolve_existing_final_path(&joined)?
+    } else if let Some(canon_pb) = canonicalize_path_or_ancestor_for_rule(&joined) {
+        normalize_host_lexical_path(&canon_pb.to_string_lossy()).unwrap_or_else(|_| lexical.clone())
     } else {
         lexical.clone()
     };
     Ok(ResolvedRoot { lexical, canonical })
+}
+
+fn resolve_restrictive_policy_root(
+    raw_root: &str,
+    base_dir: &Path,
+) -> Result<ResolvedRoot, BrokerError> {
+    match resolve_policy_root(raw_root, base_dir) {
+        Ok(resolved) => Ok(resolved),
+        Err(_) => {
+            let p = Path::new(raw_root);
+            let joined = if p.is_absolute() {
+                p.to_path_buf()
+            } else if raw_root == "." {
+                base_dir.to_path_buf()
+            } else {
+                base_dir.join(p)
+            };
+            let lexical = normalize_host_lexical_path(&joined.to_string_lossy()).map_err(|e| {
+                BrokerError::Denied(format!(
+                    "failed normalizing read-only workspace_read root '{raw_root}': {e}"
+                ))
+            })?;
+            let canonical = canonicalize_path_or_ancestor_for_rule(&joined)
+                .and_then(|cp| normalize_host_lexical_path(&cp.to_string_lossy()).ok())
+                .unwrap_or_else(|| lexical.clone());
+            Ok(ResolvedRoot { lexical, canonical })
+        }
+    }
+}
+
+fn collect_restrictive_policy_roots<'a>(
+    roots: impl IntoIterator<Item = &'a String>,
+    base_dir: &Path,
+) -> Result<Vec<ResolvedRoot>, BrokerError> {
+    roots
+        .into_iter()
+        .map(|r| resolve_restrictive_policy_root(r, base_dir))
+        .collect()
+}
+
+fn check_ro_over_rw_precedence(
+    target: &str,
+    write_roots: &[ResolvedRoot],
+    read_roots: &[ResolvedRoot],
+) -> Result<(), BrokerError> {
+    let longest_write = write_roots
+        .iter()
+        .filter(|r| {
+            is_host_prefix_match(target, &r.canonical) || is_host_prefix_match(target, &r.lexical)
+        })
+        .map(|r| r.canonical.trim_end_matches(['\\', '/']).len())
+        .max()
+        .unwrap_or(0);
+    let longest_read = read_roots
+        .iter()
+        .filter(|r| {
+            is_host_prefix_match(target, &r.canonical) || is_host_prefix_match(target, &r.lexical)
+        })
+        .map(|r| r.canonical.trim_end_matches(['\\', '/']).len())
+        .max()
+        .unwrap_or(0);
+    if longest_read > longest_write {
+        return Err(BrokerError::Denied(format!(
+            "write path '{target}' blocked by more-specific read-only workspace_read rule"
+        )));
+    }
+    Ok(())
 }
 
 fn anchor_user_path(raw_path: &str, base_dir: &Path) -> Result<(String, PathBuf), BrokerError> {
@@ -151,22 +220,36 @@ pub(crate) fn check_denied_prefixes(
     base_dir: &Path,
     candidate: &str,
 ) -> Result<(), BrokerError> {
-    let cand_lc = candidate.to_ascii_lowercase();
+    let candidate_resolved = canonicalize_path_or_ancestor_for_rule(Path::new(candidate))
+        .and_then(|p| normalize_host_lexical_path(&p.to_string_lossy()).ok())
+        .filter(|resolved| resolved != candidate);
+    let mut candidates: Vec<(&str, String)> = Vec::with_capacity(2);
+    candidates.push((candidate, candidate.to_ascii_lowercase()));
+    if let Some(ref resolved) = candidate_resolved {
+        candidates.push((resolved.as_str(), resolved.to_ascii_lowercase()));
+    }
     // Automatic control-directory firewall: never allow brokered read/write of `.wardline`
     // state directories (vault, approvals, CRL, budgets, WAL).
-    if cand_lc.split(['/', '\\']).any(|seg| seg == ".wardline") {
-        return Err(BrokerError::Denied(format!(
-            "path '{candidate}' targets protected Wardline control directory '.wardline'"
-        )));
+    for (cand, cand_lc) in &candidates {
+        if cand_lc.split(['/', '\\']).any(|seg| seg == ".wardline") {
+            return Err(BrokerError::Denied(format!(
+                "path '{cand}' targets protected Wardline control directory '.wardline'"
+            )));
+        }
     }
     let check_entry = |raw_entry: &str, label: &str| -> Result<(), BrokerError> {
         let entry_norm =
             normalize_host_lexical_path(raw_entry).unwrap_or_else(|_| raw_entry.to_string());
         let entry_lc = entry_norm.to_ascii_lowercase();
         let raw_lc = raw_entry.to_ascii_lowercase();
-        if matches_denied_prefix(&cand_lc, &raw_lc)
-            || matches_denied_prefix(&cand_lc, &entry_lc)
-            || is_host_prefix_match(candidate, &entry_norm)
+        let any_matches_prefix = |prefix: &str| -> bool {
+            candidates
+                .iter()
+                .any(|(cand, _)| is_host_prefix_match(cand, prefix))
+        };
+        if candidates.iter().any(|(_, cand_lc)| {
+            matches_denied_prefix(cand_lc, &raw_lc) || matches_denied_prefix(cand_lc, &entry_lc)
+        }) || any_matches_prefix(&entry_norm)
         {
             return Err(BrokerError::Denied(format!(
                 "path hits {label} '{raw_entry}'"
@@ -175,7 +258,7 @@ pub(crate) fn check_denied_prefixes(
         if !raw_entry.contains(':') && !raw_entry.starts_with('\\') && !raw_entry.starts_with('/') {
             let joined = base_dir.join(raw_entry);
             if let Ok(anchored) = normalize_host_lexical_path(&joined.to_string_lossy()) {
-                if is_host_prefix_match(candidate, &anchored) {
+                if any_matches_prefix(&anchored) {
                     return Err(BrokerError::Denied(format!(
                         "path hits {label} '{raw_entry}'"
                     )));
@@ -185,7 +268,7 @@ pub(crate) fn check_denied_prefixes(
                 if let Ok(anchored_final) = normalize_host_lexical_path(
                     &Path::new(&final_base).join(raw_entry).to_string_lossy(),
                 ) {
-                    if is_host_prefix_match(candidate, &anchored_final) {
+                    if any_matches_prefix(&anchored_final) {
                         return Err(BrokerError::Denied(format!(
                             "path hits {label} '{raw_entry}'"
                         )));
@@ -196,16 +279,30 @@ pub(crate) fn check_denied_prefixes(
                 if let Ok(anchored_canon) =
                     normalize_host_lexical_path(&canon_base.join(raw_entry).to_string_lossy())
                 {
-                    if is_host_prefix_match(candidate, &anchored_canon) {
+                    if any_matches_prefix(&anchored_canon) {
                         return Err(BrokerError::Denied(format!(
                             "path hits {label} '{raw_entry}'"
                         )));
                     }
                 }
             }
-        } else if let Ok(final_entry) = os_broker::resolve_existing_final_path(Path::new(raw_entry))
+            if let Some(resolved_joined) = canonicalize_path_or_ancestor_for_rule(&joined) {
+                if let Ok(anchored_resolved) =
+                    normalize_host_lexical_path(&resolved_joined.to_string_lossy())
+                {
+                    if any_matches_prefix(&anchored_resolved) {
+                        return Err(BrokerError::Denied(format!(
+                            "path hits {label} '{raw_entry}'"
+                        )));
+                    }
+                }
+            }
+        } else if let Some(resolved_entry) =
+            canonicalize_path_or_ancestor_for_rule(Path::new(raw_entry))
         {
-            if is_host_prefix_match(candidate, &final_entry) {
+            let resolved_norm = normalize_host_lexical_path(&resolved_entry.to_string_lossy())
+                .unwrap_or_else(|_| resolved_entry.to_string_lossy().into_owned());
+            if any_matches_prefix(&resolved_norm) {
                 return Err(BrokerError::Denied(format!(
                     "path hits {label} '{raw_entry}'"
                 )));
@@ -216,6 +313,9 @@ pub(crate) fn check_denied_prefixes(
 
     for forbidden in &policy.manifest.operator_forbid.paths {
         check_entry(forbidden, "operator_forbid path")?;
+    }
+    for denied in &policy.manifest.filesystem.denied_prefixes {
+        check_entry(denied, "denied prefix")?;
     }
     for denied in &policy.denied_prefixes_raw_lc {
         check_entry(denied, "denied prefix")?;
@@ -332,6 +432,20 @@ pub fn broker_read(
     })
 }
 
+fn clean_fs_canonicalize(path: &Path) -> Option<PathBuf> {
+    let canon = std::fs::canonicalize(path).ok()?;
+    #[cfg(windows)]
+    {
+        let s = canon.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            if !rest.starts_with("UNC\\") {
+                return Some(PathBuf::from(rest));
+            }
+        }
+    }
+    Some(canon)
+}
+
 fn canonicalize_path_or_ancestor_for_rule(path: &Path) -> Option<PathBuf> {
     let mut suffix = Vec::new();
     let mut cur = path;
@@ -341,14 +455,17 @@ fn canonicalize_path_or_ancestor_for_rule(path: &Path) -> Option<PathBuf> {
             .and_then(|n| n.to_str())
             .is_some_and(|s| s.contains(['*', '?']));
         if !has_glob && (cur.exists() || cur.symlink_metadata().is_ok()) {
-            let mut base = os_broker::resolve_existing_final_path(cur)
+            if let Some(mut base) = os_broker::resolve_existing_final_path(cur)
                 .map(PathBuf::from)
                 .or_else(|_| canonicalize_existing_path_no_follow(cur))
-                .ok()?;
-            for comp in suffix.into_iter().rev() {
-                base.push(comp);
+                .ok()
+                .or_else(|| clean_fs_canonicalize(cur))
+            {
+                for comp in suffix.into_iter().rev() {
+                    base.push(comp);
+                }
+                return Some(base);
             }
-            return Some(base);
         }
         match (cur.parent(), cur.file_name()) {
             (Some(parent), Some(name)) => {
@@ -589,36 +706,14 @@ pub(crate) fn broker_write_with_host_base(
     check_denied_prefixes(policy, base_dir, &candidate)?;
 
     let write_roots = collect_policy_roots(&policy.write_roots, base_dir);
-    let read_roots = collect_policy_roots(&policy.read_roots, base_dir);
+    let read_roots = collect_restrictive_policy_roots(&policy.read_roots, base_dir)?;
 
     let (matched_root, candidate_pb, canonical_candidate) =
         match_and_canonicalize_candidate(&candidate, &write_roots).ok_or_else(|| {
             BrokerError::Denied(format!("write path '{candidate}' outside workspace_write"))
         })?;
-    // Most-specific RO-over-RW precedence check on canonical candidate.
-    let longest_write = write_roots
-        .iter()
-        .filter(|r| {
-            is_host_prefix_match(&canonical_candidate, &r.canonical)
-                || is_host_prefix_match(&canonical_candidate, &r.lexical)
-        })
-        .map(|r| r.canonical.trim_end_matches(['\\', '/']).len())
-        .max()
-        .unwrap_or(0);
-    let longest_read = read_roots
-        .iter()
-        .filter(|r| {
-            is_host_prefix_match(&canonical_candidate, &r.canonical)
-                || is_host_prefix_match(&canonical_candidate, &r.lexical)
-        })
-        .map(|r| r.canonical.trim_end_matches(['\\', '/']).len())
-        .max()
-        .unwrap_or(0);
-    if longest_read > longest_write {
-        return Err(BrokerError::Denied(format!(
-            "write path '{canonical_candidate}' blocked by more-specific read-only workspace_read rule"
-        )));
-    }
+    // Checkpoint 1: Most-specific RO-over-RW precedence check on canonical candidate.
+    check_ro_over_rw_precedence(&canonical_candidate, &write_roots, &read_roots)?;
     check_denied_prefixes(policy, base_dir, &canonical_candidate)?;
 
     os_broker::verify_no_reparse_from_root(Path::new(&matched_root), &candidate_pb)?;
@@ -641,6 +736,8 @@ pub(crate) fn broker_write_with_host_base(
             "resolved parent '{final_parent}' escaped workspace_write"
         )));
     }
+    // Checkpoint 2: Enforce RO-over-RW precedence on the pinned final parent directory.
+    check_ro_over_rw_precedence(&final_parent, &write_roots, &read_roots)?;
     let file_name = candidate_pb
         .file_name()
         .ok_or_else(|| BrokerError::Denied("missing file name".into()))?;
@@ -656,6 +753,8 @@ pub(crate) fn broker_write_with_host_base(
         } else {
             canonical_target_raw
         };
+    // Checkpoint 3: Enforce RO-over-RW precedence and denied prefixes on canonical_target.
+    check_ro_over_rw_precedence(&canonical_target, &write_roots, &read_roots)?;
     check_denied_prefixes(policy, base_dir, &canonical_target)?;
 
     let synthetic_action = ActionRequest::FsWrite {
@@ -740,13 +839,25 @@ pub(crate) fn broker_write_with_host_base(
         }
     }
 
+    let target_existed_before_open = Path::new(&canonical_target).symlink_metadata().is_ok();
     let (mut file, final_target) = os_broker::open_write_verified(
         &parent_h,
         Path::new(&canonical_target),
         &candidate_pb,
         &write_roots,
     )?;
-    check_denied_prefixes(policy, base_dir, &final_target)?;
+    // Checkpoint 4: Enforce RO-over-RW precedence and denied prefixes on post-open final_target
+    // before any truncate/write mutation, cleaning up if newly created.
+    if let Err(err) = check_ro_over_rw_precedence(&final_target, &write_roots, &read_roots)
+        .and_then(|()| check_denied_prefixes(policy, base_dir, &final_target))
+    {
+        drop(file);
+        if !target_existed_before_open {
+            let _ = std::fs::remove_file(&final_target);
+        }
+        drop(parent_h);
+        return Err(err);
+    }
     drop(parent_h);
 
     if append {
@@ -977,6 +1088,250 @@ require_on_network_post = true
             1_700_000_011,
         );
         assert!(matches!(replay, Err(BrokerError::Denied(_))));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn s4c_h1_denied_prefixes_preserve_case_and_canonicalize_nonexistent_targets() {
+        let base = std::env::temp_dir().join(format!(
+            "wardline_broker_h1_{}_{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let work = base.join("WorkSpace");
+        let secret_dir = work.join("SecretDir");
+        std::fs::create_dir_all(&secret_dir).unwrap();
+        std::fs::write(secret_dir.join("key.txt"), b"top-secret").unwrap();
+
+        let nonexistent_denied = work.join("FutureDenied");
+        let toml_src = format!(
+            r#"
+version = 1
+name = "h1-test"
+[execution]
+isolation = "L1"
+[filesystem]
+workspace_read = ["."]
+workspace_write = ["."]
+denied_prefixes = ["SecretDir", "{}"]
+[approvals]
+require_on_write = false
+"#,
+            nonexistent_denied.to_string_lossy().replace('\\', "\\\\"),
+        );
+        let policy = CompiledPolicy::from_toml_str(&toml_src).unwrap();
+
+        // Mixed-case relative denied_prefix must block both read and write on case-sensitive OSes.
+        let read_res = broker_read(&policy, &work, "SecretDir/key.txt", 1024);
+        assert!(matches!(read_res, Err(BrokerError::Denied(_))));
+
+        let write_res = broker_write(
+            &policy,
+            &work,
+            None,
+            None,
+            "SecretDir/new.txt",
+            b"blocked",
+            false,
+            1_700_000_000,
+        );
+        assert!(matches!(write_res, Err(BrokerError::Denied(_))));
+        assert!(!secret_dir.join("new.txt").exists());
+
+        // Non-existent target under canonicalized ancestor must still be blocked before creation.
+        let canon_work = os_broker::resolve_existing_final_path(&work).unwrap();
+        let future_candidate = normalize_host_lexical_path(
+            &Path::new(&canon_work)
+                .join("FutureDenied")
+                .join("secret.txt")
+                .to_string_lossy(),
+        )
+        .unwrap();
+        assert!(matches!(
+            check_denied_prefixes(&policy, &work, &future_candidate),
+            Err(BrokerError::Denied(_))
+        ));
+
+        // On Unix, also verify non-existent denied_prefix under a symlinked ancestor matches its canonical target.
+        #[cfg(unix)]
+        {
+            let real_anc = base.join("RealAncestor");
+            let link_anc = base.join("LinkAncestor");
+            std::fs::create_dir_all(&real_anc).unwrap();
+            std::os::unix::fs::symlink(&real_anc, &link_anc).unwrap();
+
+            let link_denied = link_anc.join("NonExistentSecret");
+            let link_toml = format!(
+                r#"
+version = 1
+name = "h1-sym-test"
+[execution]
+isolation = "L1"
+[filesystem]
+workspace_read = ["."]
+workspace_write = ["."]
+denied_prefixes = ["{}"]
+"#,
+                link_denied.to_string_lossy(),
+            );
+            let link_policy = CompiledPolicy::from_toml_str(&link_toml).unwrap();
+            let real_cand = normalize_host_lexical_path(
+                &real_anc
+                    .join("NonExistentSecret")
+                    .join("child.txt")
+                    .to_string_lossy(),
+            )
+            .unwrap();
+            assert!(matches!(
+                check_denied_prefixes(&link_policy, &work, &real_cand),
+                Err(BrokerError::Denied(_))
+            ));
+
+            // Reverse direction (e.g., macOS /var -> /private/var): canonical denied_prefix must
+            // also block a lexical candidate referencing the symlinked ancestor.
+            let canon_denied = real_anc.join("NonExistentSecret");
+            let canon_toml = format!(
+                r#"
+version = 1
+name = "h1-sym-rev-test"
+[execution]
+isolation = "L1"
+[filesystem]
+workspace_read = ["."]
+workspace_write = ["."]
+denied_prefixes = ["{}"]
+"#,
+                canon_denied.to_string_lossy(),
+            );
+            let canon_policy = CompiledPolicy::from_toml_str(&canon_toml).unwrap();
+            let link_cand = normalize_host_lexical_path(
+                &link_anc
+                    .join("NonExistentSecret")
+                    .join("child.txt")
+                    .to_string_lossy(),
+            )
+            .unwrap();
+            assert!(matches!(
+                check_denied_prefixes(&canon_policy, &work, &link_cand),
+                Err(BrokerError::Denied(_))
+            ));
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn s4c_h2_ro_over_rw_precedence_all_checkpoints_and_fail_closed_read_roots() {
+        let base = std::env::temp_dir().join(format!(
+            "wardline_broker_h2_{}_{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let work = base.join("ws");
+        let ro_dir = work.join("ro");
+        let rw_dir = work.join("rw");
+        std::fs::create_dir_all(&ro_dir).unwrap();
+        std::fs::create_dir_all(&rw_dir).unwrap();
+        std::fs::write(ro_dir.join("keep.txt"), b"original").unwrap();
+
+        let toml_src = r#"
+version = 1
+name = "h2-test"
+[execution]
+isolation = "L1"
+[filesystem]
+workspace_read = ["./ro"]
+workspace_write = ["."]
+[approvals]
+require_on_write = false
+"#;
+        let policy = CompiledPolicy::from_toml_str(toml_src).unwrap();
+
+        // Writing into non-RO subdir succeeds.
+        let ok = broker_write(
+            &policy,
+            &work,
+            None,
+            None,
+            "rw/ok.txt",
+            b"allowed",
+            false,
+            1_700_000_000,
+        )
+        .unwrap();
+        assert_eq!(ok.bytes_written, 7);
+
+        // Overwriting existing file in RO subdir is denied without mutating file.
+        let denied_existing = broker_write(
+            &policy,
+            &work,
+            None,
+            None,
+            "ro/keep.txt",
+            b"tampered",
+            false,
+            1_700_000_000,
+        );
+        assert!(matches!(
+            denied_existing,
+            Err(BrokerError::Denied(ref msg)) if msg.contains("read-only workspace_read")
+        ));
+        assert_eq!(std::fs::read(ro_dir.join("keep.txt")).unwrap(), b"original");
+
+        // Creating new file in RO subdir is denied without leaving file behind.
+        let denied_new = broker_write(
+            &policy,
+            &work,
+            None,
+            None,
+            "ro/new.txt",
+            b"tampered",
+            false,
+            1_700_000_000,
+        );
+        assert!(matches!(
+            denied_new,
+            Err(BrokerError::Denied(ref msg)) if msg.contains("read-only workspace_read")
+        ));
+        assert!(!ro_dir.join("new.txt").exists());
+
+        // Non-existent RO root under existing ancestor resolves canonical length properly.
+        let nonexistent_ro = resolve_policy_root("./future_ro", &work).unwrap();
+        let rw_root = resolve_policy_root(".", &work).unwrap();
+        let target_in_future_ro = normalize_host_lexical_path(
+            &Path::new(&rw_root.canonical)
+                .join("future_ro")
+                .join("a.txt")
+                .to_string_lossy(),
+        )
+        .unwrap();
+        assert!(matches!(
+            check_ro_over_rw_precedence(
+                &target_in_future_ro,
+                std::slice::from_ref(&rw_root),
+                std::slice::from_ref(&nonexistent_ro),
+            ),
+            Err(BrokerError::Denied(_))
+        ));
+
+        // Unresolvable / invalid restrictive read_root fails closed instead of being silently dropped.
+        let bad_roots = vec!["bad\0ro".to_string()];
+        assert!(collect_restrictive_policy_roots(&bad_roots, &work).is_err());
+
+        // On Unix, a symlinked workspace_read root is NOT silently dropped by collect_restrictive_policy_roots.
+        #[cfg(unix)]
+        {
+            let ro_link = work.join("ro_link");
+            std::os::unix::fs::symlink(&ro_dir, &ro_link).unwrap();
+            assert!(resolve_policy_root("./ro_link", &work).is_err());
+            let kept = collect_restrictive_policy_roots(&["./ro_link".to_string()], &work).unwrap();
+            assert_eq!(kept.len(), 1);
+            let ro_canon = os_broker::resolve_existing_final_path(&ro_dir).unwrap();
+            assert_eq!(kept[0].canonical, ro_canon);
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

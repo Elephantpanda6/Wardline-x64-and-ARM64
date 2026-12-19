@@ -80,7 +80,10 @@ mod os_impl {
         Ok(OwnedHandle(h))
     }
 
-    fn assert_handle_not_reparse(h: HANDLE, label: &Path) -> Result<(), PlatformError> {
+    fn assert_handle_not_reparse(
+        h: HANDLE,
+        label: &Path,
+    ) -> Result<BY_HANDLE_FILE_INFORMATION, PlatformError> {
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
         let ok = unsafe { GetFileInformationByHandle(h, &mut info) };
         if ok == 0 {
@@ -94,7 +97,7 @@ mod os_impl {
                 label.display()
             )));
         }
-        Ok(())
+        Ok(info)
     }
 
     fn final_dos_path_from_handle(h: HANDLE) -> Result<String, PlatformError> {
@@ -129,7 +132,7 @@ mod os_impl {
 
     pub fn resolve_existing_final_path(path: &Path) -> Result<String, PlatformError> {
         let h = open_no_follow(path, FILE_READ_ATTRIBUTES)?;
-        assert_handle_not_reparse(h.0, path)?;
+        let _ = assert_handle_not_reparse(h.0, path)?;
         final_dos_path_from_handle(h.0)
     }
 
@@ -148,7 +151,7 @@ mod os_impl {
                     match std::fs::symlink_metadata(&cur) {
                         Ok(_) => {
                             let ah = open_no_follow(&cur, FILE_READ_ATTRIBUTES)?;
-                            assert_handle_not_reparse(ah.0, &cur)?;
+                            let _ = assert_handle_not_reparse(ah.0, &cur)?;
                         }
                         Err(e) if e.kind() == ErrorKind::NotFound => break,
                         Err(e) => return Err(PlatformError::Io(e)),
@@ -157,7 +160,7 @@ mod os_impl {
             }
         }
         let h = open_no_follow(path, FILE_READ_ATTRIBUTES)?;
-        assert_handle_not_reparse(h.0, path)?;
+        let _ = assert_handle_not_reparse(h.0, path)?;
         let final_str = final_dos_path_from_handle(h.0)?;
         Ok(PathBuf::from(final_str))
     }
@@ -185,7 +188,7 @@ mod os_impl {
         }
 
         let root_h = open_no_follow(root, FILE_READ_ATTRIBUTES)?;
-        assert_handle_not_reparse(root_h.0, root)?;
+        let _ = assert_handle_not_reparse(root_h.0, root)?;
 
         let mut cur = root.to_path_buf();
         for part in comps {
@@ -193,7 +196,7 @@ mod os_impl {
             match std::fs::symlink_metadata(&cur) {
                 Ok(_) => {
                     let h = open_no_follow(&cur, FILE_READ_ATTRIBUTES)?;
-                    assert_handle_not_reparse(h.0, &cur)?;
+                    let _ = assert_handle_not_reparse(h.0, &cur)?;
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => break,
                 Err(e) => return Err(PlatformError::Io(e)),
@@ -221,7 +224,7 @@ mod os_impl {
             )));
         }
         let owned = OwnedHandle(h);
-        assert_handle_not_reparse(owned.0, path)?;
+        let _ = assert_handle_not_reparse(owned.0, path)?;
         let final_parent = final_dos_path_from_handle(owned.0)?;
         Ok((owned, final_parent))
     }
@@ -232,7 +235,12 @@ mod os_impl {
     ) -> Result<(File, String), PlatformError> {
         validate_win_path_str(candidate_pb)?;
         let h = open_no_follow(candidate_pb, 0x8000_0000)?;
-        assert_handle_not_reparse(h.0, candidate_pb)?;
+        let info = assert_handle_not_reparse(h.0, candidate_pb)?;
+        if info.nNumberOfLinks > 1 {
+            return Err(PlatformError::Denied(
+                "hardlinked files (nlink > 1) are blocked".into(),
+            ));
+        }
         let final_path = final_dos_path_from_handle(h.0)?;
         if !allowed_roots
             .iter()
@@ -285,7 +293,12 @@ mod os_impl {
             )));
         }
         let target_h = OwnedHandle(h);
-        assert_handle_not_reparse(target_h.0, candidate_pb)?;
+        let info = assert_handle_not_reparse(target_h.0, candidate_pb)?;
+        if info.nNumberOfLinks > 1 {
+            return Err(PlatformError::Denied(
+                "hardlinked files (nlink > 1) are blocked".into(),
+            ));
+        }
         let final_target = final_dos_path_from_handle(target_h.0)?;
         if !write_roots
             .iter()
@@ -562,6 +575,13 @@ mod os_impl {
                 candidate_pb.display()
             )));
         }
+        #[allow(clippy::unnecessary_cast)]
+        let nlink = st.st_nlink as u64;
+        if nlink > 1 {
+            return Err(PlatformError::Denied(
+                "hardlinked files (nlink > 1) are blocked".into(),
+            ));
+        }
         let final_path = final_path_from_fd(fd.0, candidate_pb)?;
         if !allowed_roots
             .iter()
@@ -652,6 +672,13 @@ mod os_impl {
                     "write target '{}' is not a regular file",
                     candidate_pb.display()
                 )));
+            }
+            #[allow(clippy::unnecessary_cast)]
+            let nlink = st.st_nlink as u64;
+            if nlink > 1 {
+                return Err(PlatformError::Denied(
+                    "hardlinked files (nlink > 1) are blocked".into(),
+                ));
             }
             let final_target = final_path_from_fd(target_fd.0, canonical_target)?;
             if !write_roots
@@ -846,6 +873,51 @@ mod tests {
             Err(PlatformError::Denied(_))
         ));
         assert!(!escaped.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn hardlinked_files_are_rejected_for_read_and_write() {
+        let root = fresh_dir("hardlink_root");
+        let outside = fresh_dir("hardlink_outside");
+        let canon = resolve_existing_final_path(&root).expect("resolve root");
+        let root_canon = PathBuf::from(&canon);
+        let allowed = vec![ResolvedRoot {
+            lexical: canon.clone(),
+            canonical: canon,
+        }];
+
+        let secret = outside.join("secret.txt");
+        std::fs::write(&secret, b"top-secret").expect("write secret");
+
+        let linked = root_canon.join("linked.txt");
+        std::fs::hard_link(&secret, &linked).expect("create hard link");
+
+        assert!(matches!(
+            open_read_verified(&linked, &allowed),
+            Err(PlatformError::Denied(_))
+        ));
+
+        let (pin, _) = open_dir_pin_no_delete(&root_canon).expect("pin root");
+        assert!(matches!(
+            open_write_verified(&pin, &linked, &linked, &allowed),
+            Err(PlatformError::Denied(_))
+        ));
+        assert_eq!(
+            std::fs::read(&secret).expect("read secret"),
+            b"top-secret",
+            "rejected write to hardlink must not truncate or mutate target"
+        );
+
+        // Removing the external link drops nlink back to 1, allowing normal read/write.
+        std::fs::remove_file(&secret).expect("remove external link");
+        let (rf, _) = open_read_verified(&linked, &allowed).expect("single-link read succeeds");
+        drop(rf);
+        let (wf, _) = open_write_verified(&pin, &linked, &linked, &allowed)
+            .expect("single-link write succeeds");
+        drop(wf);
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);

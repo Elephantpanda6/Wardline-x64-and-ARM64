@@ -463,21 +463,49 @@ pub fn parse_canonical_destination(
     Ok((scheme, host, port, path_only))
 }
 
+fn canonical_ipv6_string(ipv6: std::net::Ipv6Addr) -> String {
+    if let Some(v4) = ipv6.to_ipv4_mapped() {
+        v4.to_string()
+    } else {
+        ipv6.to_string()
+    }
+}
+
+pub fn canonicalize_ip_host(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        let ipv6 = inner.parse::<std::net::Ipv6Addr>().ok()?;
+        return Some(canonical_ipv6_string(ipv6));
+    }
+    if let Ok(ipv4) = trimmed.parse::<std::net::Ipv4Addr>() {
+        return Some(ipv4.to_string());
+    }
+    if let Ok(ipv6) = trimmed.parse::<std::net::Ipv6Addr>() {
+        return Some(canonical_ipv6_string(ipv6));
+    }
+    None
+}
+
 pub fn host_matches_pattern(host: &str, pattern: &str) -> bool {
     let h_raw = host.trim().to_ascii_lowercase();
     let p_raw = pattern.trim().to_ascii_lowercase();
-    let h = h_raw.strip_suffix('.').unwrap_or(&h_raw);
-    let p = p_raw.strip_suffix('.').unwrap_or(&p_raw);
-    if !is_valid_host_chars(h) {
-        return false;
-    }
-    if let Some(suffix) = p.strip_prefix("*.") {
-        if !is_valid_host_chars(suffix) || suffix.contains(':') {
+    if let Some(suffix) = p_raw.strip_prefix("*.") {
+        let h = h_raw.strip_suffix('.').unwrap_or(&h_raw);
+        let suffix = suffix.strip_suffix('.').unwrap_or(suffix);
+        if !is_valid_host_chars(h) || !is_valid_host_chars(suffix) || suffix.contains(':') {
             return false;
         }
         h.ends_with(&format!(".{suffix}"))
     } else {
-        if !is_valid_host_chars(p) {
+        if let (Some(ch), Some(cp)) = (canonicalize_ip_host(&h_raw), canonicalize_ip_host(&p_raw)) {
+            return ch == cp;
+        }
+        let h = h_raw.strip_suffix('.').unwrap_or(&h_raw);
+        let p = p_raw.strip_suffix('.').unwrap_or(&p_raw);
+        if !is_valid_host_chars(h) || !is_valid_host_chars(p) {
             return false;
         }
         h == p
@@ -575,6 +603,67 @@ mod tests {
         assert!(!host_matches_pattern("evil%2f.com", "evil%2f.com"));
         assert!(!host_matches_pattern("*.example.com", "*.example.com"));
         assert!(host_matches_pattern("2001:db8::1", "2001:DB8::1"));
+    }
+
+    #[test]
+    fn r1_h1_canonicalizes_bracketed_ipv6_uncompressed_and_ipv4_mapped_hosts() {
+        assert_eq!(canonicalize_ip_host("[::1]").as_deref(), Some("::1"));
+        assert_eq!(
+            canonicalize_ip_host("0:0:0:0:0:0:0:1").as_deref(),
+            Some("::1")
+        );
+        assert_eq!(
+            canonicalize_ip_host("[fd00:ec2::254]").as_deref(),
+            Some("fd00:ec2::254")
+        );
+        assert_eq!(
+            canonicalize_ip_host("::ffff:169.254.169.254").as_deref(),
+            Some("169.254.169.254")
+        );
+        assert_eq!(
+            canonicalize_ip_host("[::ffff:169.254.169.254]").as_deref(),
+            Some("169.254.169.254")
+        );
+        assert_eq!(
+            canonicalize_ip_host("169.254.169.254").as_deref(),
+            Some("169.254.169.254")
+        );
+        assert_eq!(canonicalize_ip_host("[169.254.169.254]"), None);
+        assert_eq!(canonicalize_ip_host("[[::1]]"), None);
+        assert_eq!(canonicalize_ip_host("example.com"), None);
+
+        // Equivalent IPv6 / bracketed / uncompressed / IPv4-mapped forms match.
+        assert!(host_matches_pattern("::1", "[::1]"));
+        assert!(host_matches_pattern("[::1]", "::1"));
+        assert!(host_matches_pattern("::1", "0:0:0:0:0:0:0:1"));
+        assert!(host_matches_pattern("0:0:0:0:0:0:0:1", "[::1]"));
+        assert!(host_matches_pattern("fd00:ec2::254", "[fd00:ec2::254]"));
+        assert!(host_matches_pattern("[FD00:EC2::254]", "fd00:ec2:0:0::254"));
+        assert!(host_matches_pattern(
+            "::ffff:169.254.169.254",
+            "169.254.169.254"
+        ));
+        assert!(host_matches_pattern(
+            "[::ffff:169.254.169.254]",
+            "169.254.169.254"
+        ));
+        assert!(host_matches_pattern(
+            "169.254.169.254",
+            "::ffff:169.254.169.254"
+        ));
+        assert!(host_matches_pattern("::ffff:a9fe:a9fe", "169.254.169.254"));
+
+        // Non-matching IPs and malformed bracket forms stay rejected.
+        assert!(!host_matches_pattern(
+            "::ffff:169.254.169.254",
+            "169.254.169.253"
+        ));
+        assert!(!host_matches_pattern(
+            "[169.254.169.254]",
+            "169.254.169.254"
+        ));
+        assert!(!host_matches_pattern("[[::1]]", "::1"));
+        assert!(!host_matches_pattern("::1", "*.1"));
     }
 
     #[test]

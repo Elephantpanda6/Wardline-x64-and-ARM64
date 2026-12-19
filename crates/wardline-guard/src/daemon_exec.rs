@@ -11,15 +11,16 @@ use wardline_core::{
 };
 use wardline_log::{compute_argv_digest_hex, AuditEvent};
 use wardline_policy::manifest::WorkspaceMode;
-use wardline_policy::{evaluate_action_explained, ExecContext};
+use wardline_policy::{evaluate_action_explained, CompiledPolicy, ExecContext};
 use wardline_sandbox::{
     probe_capabilities, select_backend_for_tier_configured, EngineStatus, L2RuntimeConfig,
     SandboxInitError, SpawnConfig,
 };
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::daemon::{
-    canonicalize_if_exists, resolve_executable_with_origin, resolve_working_dir, unix_now_secs,
-    GuardEngine, VerifiedCertInfo,
+    canonicalize_if_exists, cert_exec_scope_allows, resolve_executable_with_origin,
+    resolve_working_dir, unix_now_secs, GuardEngine, VerifiedCertInfo,
 };
 use crate::file_broker::{check_denied_prefixes, is_path_within_policy_or_base};
 use crate::protocol::{GuardResponse, RunToolPayload};
@@ -68,16 +69,88 @@ struct SessionWorkspaceCopy {
     dir: PathBuf,
 }
 
+fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn is_ancestor_of_any_policy_root(
+    policy: &CompiledPolicy,
+    base_dir: &Path,
+    candidate: &str,
+) -> bool {
+    for raw in policy.read_roots.iter().chain(policy.write_roots.iter()) {
+        let p = Path::new(raw);
+        let joined = if p.is_absolute() {
+            p.to_path_buf()
+        } else if raw == "." {
+            base_dir.to_path_buf()
+        } else {
+            base_dir.join(p)
+        };
+        if let Ok(lex) = normalize_host_lexical_path(&joined.to_string_lossy()) {
+            if is_host_prefix_match(&lex, candidate) {
+                return true;
+            }
+        }
+        if let Ok(canon) = canonicalize_if_exists(joined) {
+            if let Ok(canon_norm) = normalize_host_lexical_path(&canon.to_string_lossy()) {
+                if is_host_prefix_match(&canon_norm, candidate) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 impl SessionWorkspaceCopy {
-    fn create_from(src: &Path) -> std::io::Result<Self> {
+    fn create_from(src: &Path, policy: &CompiledPolicy) -> std::io::Result<Self> {
+        let src_meta = std::fs::symlink_metadata(src)?;
+        if is_symlink_or_reparse(&src_meta) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "session-copy source '{}' must not be a symlink or reparse point",
+                    src.display()
+                ),
+            ));
+        }
         let dst = std::env::temp_dir().join(format!(
             "wardline_sess_{}_{}",
             std::process::id(),
             Uuid::new_v4()
         ));
-        std::fs::create_dir_all(&dst)?;
-        if src.is_dir() {
-            copy_dir_no_symlinks(src, &dst)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(&dst)?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir(&dst)?;
+        }
+        if let Err(e) = wardline_platform::acl::protect_path_owner_only(&dst) {
+            let _ = std::fs::remove_dir_all(&dst);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("failed protecting session-copy workspace directory: {e}"),
+            ));
+        }
+        if src_meta.is_dir() {
+            if let Err(e) = copy_dir_no_symlinks(src, &dst, policy, src) {
+                let _ = std::fs::remove_dir_all(&dst);
+                return Err(e);
+            }
         }
         Ok(Self { dir: dst })
     }
@@ -89,24 +162,71 @@ impl Drop for SessionWorkspaceCopy {
     }
 }
 
-fn copy_dir_no_symlinks(src: &Path, dst: &Path) -> std::io::Result<()> {
+fn copy_dir_no_symlinks(
+    src: &Path,
+    dst: &Path,
+    policy: &CompiledPolicy,
+    base_dir: &Path,
+) -> std::io::Result<()> {
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let name = entry.file_name();
-        if name == ".wardline" || name == ".git" || name == "target" {
+        if name.to_str().is_some_and(|s| {
+            s.eq_ignore_ascii_case(".wardline")
+                || s.eq_ignore_ascii_case(".git")
+                || s.eq_ignore_ascii_case("target")
+        }) {
             continue;
         }
         let s_path = entry.path();
         let meta = std::fs::symlink_metadata(&s_path)?;
-        if meta.file_type().is_symlink() {
+        if is_symlink_or_reparse(&meta) {
             continue;
         }
-        let d_path = dst.join(name);
+        if let Err(wardline_platform::PlatformError::ReparseBlocked(_)) =
+            wardline_platform::fs_safe::verify_no_reparse_from_root(base_dir, &s_path)
+        {
+            continue;
+        }
+        let Ok(entry_norm) = normalize_host_lexical_path(&s_path.to_string_lossy()) else {
+            continue;
+        };
+        if check_denied_prefixes(policy, base_dir, &entry_norm).is_err() {
+            continue;
+        }
+        let within_roots = is_path_within_policy_or_base(policy, base_dir, &entry_norm, false);
+        let d_path = dst.join(&name);
         if meta.is_dir() {
+            if !within_roots && !is_ancestor_of_any_policy_root(policy, base_dir, &entry_norm) {
+                continue;
+            }
             std::fs::create_dir_all(&d_path)?;
-            copy_dir_no_symlinks(&s_path, &d_path)?;
+            copy_dir_no_symlinks(&s_path, &d_path, policy, base_dir)?;
         } else if meta.is_file() {
-            std::fs::copy(&s_path, &d_path)?;
+            if !within_roots {
+                continue;
+            }
+            if wardline_platform::cow::is_hardlinked_file(&s_path)? {
+                continue;
+            }
+            match wardline_platform::cow::clone_file_cow(&s_path, &d_path) {
+                Ok(_) => {}
+                Err(wardline_platform::PlatformError::ReparseBlocked(msg)) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        msg,
+                    ));
+                }
+                Err(wardline_platform::PlatformError::Denied(msg))
+                    if msg.contains("hardlinked files (nlink > 1) are blocked") =>
+                {
+                    continue;
+                }
+                Err(wardline_platform::PlatformError::Io(io_err)) => return Err(io_err),
+                Err(other) => {
+                    return Err(std::io::Error::other(other.to_string()));
+                }
+            }
         }
     }
     Ok(())
@@ -114,8 +234,40 @@ fn copy_dir_no_symlinks(src: &Path, dst: &Path) -> std::io::Result<()> {
 
 fn is_trusted_system_exec_path(candidate: &str) -> bool {
     #[cfg(windows)]
+    {
+        let norm_cand =
+            normalize_host_lexical_path(candidate).unwrap_or_else(|_| candidate.to_string());
+        let cand_lc = norm_cand.to_ascii_lowercase().replace('/', "\\");
+        const WRITABLE_SUBTREES: &[&str] = &[
+            "\\temp\\",
+            "\\tasks\\",
+            "\\tracing\\",
+            "\\system32\\tasks\\",
+            "\\system32\\spool\\drivers\\color\\",
+            "\\syswow64\\tasks\\",
+            "\\syswow64\\spool\\drivers\\color\\",
+        ];
+        if WRITABLE_SUBTREES.iter().any(|sub| cand_lc.contains(sub))
+            || cand_lc.ends_with("\\temp")
+            || cand_lc.ends_with("\\tasks")
+            || cand_lc.ends_with("\\tracing")
+            || cand_lc.ends_with("\\system32\\tasks")
+            || cand_lc.ends_with("\\system32\\spool\\drivers\\color")
+            || cand_lc.ends_with("\\syswow64\\tasks")
+            || cand_lc.ends_with("\\syswow64\\spool\\drivers\\color")
+        {
+            return false;
+        }
+    }
+    #[cfg(windows)]
     let roots: Vec<String> = {
-        let mut r = vec![std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string())];
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let sys_root_pb = PathBuf::from(&sys_root);
+        let mut r = vec![sys_root_pb.join("System32").to_string_lossy().into_owned()];
+        let syswow64 = sys_root_pb.join("SysWOW64");
+        if syswow64.is_dir() {
+            r.push(syswow64.to_string_lossy().into_owned());
+        }
         for var in ["ProgramFiles", "ProgramFiles(x86)"] {
             if let Ok(val) = std::env::var(var) {
                 if !val.trim().is_empty() {
@@ -338,7 +490,7 @@ impl GuardEngine {
         }
 
         let raw_policy = self.effective_policy();
-        let (eff_policy, eff_base_dir, eff_working_dir) =
+        let (eff_policy, eff_base_dir, eff_working_dir, active_shadow_dir) =
             if let Some(ref escrow) = self.active_escrow {
                 let sdir = canonicalize_if_exists(escrow.shadow.shadow_dir().to_path_buf())
                     .unwrap_or_else(|_| escrow.shadow.shadow_dir().to_path_buf());
@@ -347,11 +499,12 @@ impl GuardEngine {
                     .map(|w| self.remap_path_into_escrow(w, &sdir));
                 (
                     self.remap_policy_into_escrow(&raw_policy, &sdir),
-                    sdir,
+                    sdir.clone(),
                     remapped_wd,
+                    Some(sdir),
                 )
             } else {
-                (raw_policy, self.cfg.base_dir.clone(), working_dir)
+                (raw_policy, self.cfg.base_dir.clone(), working_dir, None)
             };
 
         let cwd = match resolve_working_dir(
@@ -445,6 +598,18 @@ impl GuardEngine {
                 )
             }
         };
+        if let Some(cert) = verified_cert {
+            if let Err(reason) = cert_exec_scope_allows(
+                &cert.scopes,
+                &executable,
+                &exe_str,
+                resolved_from_cwd,
+                &self.cfg.base_dir,
+                active_shadow_dir.as_deref(),
+            ) {
+                return self.deny_exec(&exe_str, reason, Some("cert.scope_denied"), verified_cert);
+            }
+        }
         if let Err(e) = check_denied_prefixes(&eff_policy, &eff_base_dir, &exe_str) {
             return self.deny_exec(
                 &exe_str,
@@ -565,6 +730,8 @@ impl GuardEngine {
             }
         }
 
+        let child_env_pairs = self.build_child_env(&env_overrides);
+
         match decision {
             Decision::Allow => {}
             Decision::Deny { reason } => {
@@ -590,11 +757,37 @@ impl GuardEngine {
                     );
                 };
                 let prov_binding = self.provenance_digest_if_enabled(&eff_policy);
+                let mut sorted_env_pairs = child_env_pairs.clone();
+                sorted_env_pairs.sort();
+                let payload_binding = match serde_json::to_vec(&(
+                    &cwd_str,
+                    &sorted_env_pairs,
+                    prov_binding.as_deref(),
+                )) {
+                    Ok(bytes) => Zeroizing::new(bytes),
+                    Err(e) => {
+                        for (mut k, mut v) in sorted_env_pairs {
+                            k.zeroize();
+                            v.zeroize();
+                        }
+                        return (
+                            GuardResponse::Error {
+                                code: "digest_error".into(),
+                                message: e.to_string(),
+                            },
+                            Some(matched_rule),
+                        );
+                    }
+                };
+                for (mut k, mut v) in sorted_env_pairs {
+                    k.zeroize();
+                    v.zeroize();
+                }
                 let digest = match compute_bound_action_digest(
                     &action,
                     &eff_policy.manifest.name,
                     &scope_key,
-                    prov_binding.as_deref().map(str::as_bytes).unwrap_or(b""),
+                    &payload_binding,
                 ) {
                     Ok(d) => d,
                     Err(e) => {
@@ -685,6 +878,42 @@ impl GuardEngine {
             }
         }
 
+        let _session_copy = if self.active_escrow.is_none()
+            && active_policy.manifest.filesystem.workspace_mode == WorkspaceMode::SessionCopy
+        {
+            match SessionWorkspaceCopy::create_from(&self.cfg.base_dir, &active_policy) {
+                Ok(sc) => {
+                    let sc_dir =
+                        canonicalize_if_exists(sc.dir.clone()).unwrap_or_else(|_| sc.dir.clone());
+                    active_policy = self.remap_policy_into_escrow(&active_policy, &sc_dir);
+                    active_cwd_str = self.remap_path_into_escrow(&active_cwd_str, &sc_dir);
+                    active_base_dir = sc_dir;
+                    Some(sc)
+                }
+                Err(e) => {
+                    return (
+                        GuardResponse::Error {
+                            code: "session_copy_error".into(),
+                            message: format!("failed creating session-copy workspace: {e}"),
+                        },
+                        Some(matched_rule),
+                    );
+                }
+            }
+        } else {
+            None
+        };
+        if _session_copy.is_some() && !Path::new(&active_cwd_str).is_dir() {
+            return self.deny_exec(
+                &exe_str,
+                format!(
+                    "session-copy working_dir '{active_cwd_str}' does not exist inside authorized workspace roots"
+                ),
+                Some("execution.working_dir"),
+                verified_cert,
+            );
+        }
+
         self.session_counter = self.session_counter.wrapping_add(1);
         let exec_cfg = &active_policy.manifest.execution;
         let arch_mode = active_policy.manifest.architecture.mode;
@@ -741,44 +970,19 @@ impl GuardEngine {
             full_argv.join("\0")
         };
 
-        let _session_copy = if self.active_escrow.is_none()
-            && active_policy.manifest.filesystem.workspace_mode == WorkspaceMode::SessionCopy
-        {
-            match SessionWorkspaceCopy::create_from(&self.cfg.base_dir) {
-                Ok(sc) => Some(sc),
-                Err(e) => {
-                    return (
-                        GuardResponse::Error {
-                            code: "session_copy_error".into(),
-                            message: format!("failed creating session-copy workspace: {e}"),
-                        },
-                        Some(matched_rule),
-                    );
-                }
-            }
-        } else {
-            None
-        };
-        let effective_cwd = match &_session_copy {
-            Some(sc) => normalize_host_lexical_path(&sc.dir.to_string_lossy())
-                .unwrap_or_else(|_| sc.dir.to_string_lossy().into_owned()),
-            None => active_cwd_str,
-        };
-        let rw_paths = match &_session_copy {
-            Some(_) => vec![effective_cwd.clone()],
-            None => active_policy
-                .write_roots
-                .iter()
-                .map(|r| anchor(r))
-                .collect(),
-        };
+        let effective_cwd = active_cwd_str;
+        let rw_paths = active_policy
+            .write_roots
+            .iter()
+            .map(|r| anchor(r))
+            .collect();
 
         let spawn_cfg = SpawnConfig {
             executable: exe_str.clone(),
             cmdline,
             argv: Some(full_argv),
             working_dir: effective_cwd,
-            env_pairs: self.build_child_env(&env_overrides),
+            env_pairs: child_env_pairs,
             container_name,
             rw_paths,
             ro_paths: active_policy.read_roots.iter().map(|r| anchor(r)).collect(),
@@ -795,6 +999,7 @@ impl GuardEngine {
             enable_acg: exec_cfg.acg,
             enable_cet: exec_cfg.cet_shadow_stack,
             single_process_mode: exec_cfg.isolation >= IsolationLevel::L1_5,
+            enable_lpac: exec_cfg.isolation >= IsolationLevel::L1_5,
             max_output_bytes: exec_cfg.max_output_bytes.max(1024),
             require_userns: !exec_cfg.allow_degraded_linux_l1_without_userns,
             ..SpawnConfig::default()

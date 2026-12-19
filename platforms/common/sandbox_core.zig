@@ -284,7 +284,131 @@ fn containsIgnoreCaseAscii(haystack: []const u8, needle: []const u8) bool {
     return false;
 }
 
-fn modifyContainerAces(paths_utf8: []const u8, app_sid: w.PSID, access_mask: w.DWORD, revoke: bool) void {
+// Explicit write/delete/ACL-mutation rights denied on RO/exe paths that overlap or sit inside an RW path.
+// Intentionally excludes GENERIC_WRITE because NTFS expands GENERIC_WRITE to include READ_CONTROL and
+// SYNCHRONIZE, which would also break GENERIC_READ / GENERIC_EXECUTE access on those paths.
+const CONTAINER_RO_WRITE_DENY_MASK: w.DWORD =
+    w.FILE_WRITE_DATA |
+    w.FILE_APPEND_DATA |
+    w.FILE_WRITE_EA |
+    w.FILE_WRITE_ATTRIBUTES |
+    w.DELETE |
+    w.FILE_DELETE_CHILD |
+    w.WRITE_DAC |
+    w.WRITE_OWNER;
+
+fn isPathSep(ch: u8) bool {
+    return ch == '\\' or ch == '/';
+}
+
+fn normalizePathForCompare(raw: []const u8) []const u8 {
+    var s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len >= 6 and
+        isPathSep(s[0]) and isPathSep(s[1]) and s[2] == '?' and isPathSep(s[3]) and
+        std.ascii.isAlphabetic(s[4]) and s[5] == ':')
+    {
+        s = s[4..];
+    }
+    const min_len: usize = if (s.len >= 2 and s[1] == ':') 3 else 1;
+    while (s.len > min_len and isPathSep(s[s.len - 1])) {
+        s = s[0 .. s.len - 1];
+    }
+    return s;
+}
+
+fn pathEqualOrNested(child_raw: []const u8, parent_raw: []const u8) bool {
+    const child = normalizePathForCompare(child_raw);
+    const parent = normalizePathForCompare(parent_raw);
+    if (child.len == 0 or parent.len == 0) return false;
+    if (child.len < parent.len) return false;
+
+    for (0..parent.len) |i| {
+        const ca = child[i];
+        const cb = parent[i];
+        if (isPathSep(ca) and isPathSep(cb)) continue;
+        if (std.ascii.toLower(ca) != std.ascii.toLower(cb)) return false;
+    }
+
+    if (child.len == parent.len) return true;
+    if (isPathSep(parent[parent.len - 1])) return true;
+    return isPathSep(child[parent.len]);
+}
+
+fn isPathEqualOrUnderAny(candidate: []const u8, base_list_utf8: []const u8) bool {
+    var it = std.mem.splitScalar(u8, base_list_utf8, '\n');
+    while (it.next()) |raw_base| {
+        const base = std.mem.trim(u8, raw_base, " \t\r\n");
+        if (base.len == 0) continue;
+        if (pathEqualOrNested(candidate, base)) return true;
+    }
+    return false;
+}
+
+fn revokeSidFromDacl(path_w: [:0]u16, old_dacl: w.PACL, app_sid: w.PSID) void {
+    const src_acl = old_dacl orelse return;
+    if (app_sid == null) return;
+
+    var size_info = std.mem.zeroes(w.ACL_SIZE_INFORMATION);
+    if (w.GetAclInformation(
+        src_acl,
+        &size_info,
+        @sizeOf(w.ACL_SIZE_INFORMATION),
+        w.AclSizeInformation,
+    ) == w.FALSE) return;
+
+    if (size_info.AceCount == 0) return;
+    const total_bytes: usize = @as(usize, size_info.AclBytesInUse) + @as(usize, size_info.AclBytesFree);
+    if (total_bytes < 8 or total_bytes > 65536) return;
+
+    const word_count = (total_bytes + 3) / 4;
+    const acl_words = alloc.alloc(u32, word_count) catch return;
+    defer alloc.free(acl_words);
+
+    const dst_bytes: [*]u8 = @ptrCast(acl_words.ptr);
+    const src_bytes: [*]const u8 = @ptrCast(src_acl);
+    @memcpy(dst_bytes[0..total_bytes], src_bytes[0..total_bytes]);
+    const copy_dacl: w.PACL = @ptrCast(acl_words.ptr);
+
+    var removed = false;
+    var idx: w.DWORD = size_info.AceCount;
+    while (idx > 0) {
+        idx -= 1;
+        var ace_opt: ?*anyopaque = null;
+        if (w.GetAce(copy_dacl, idx, &ace_opt) == w.FALSE) continue;
+        const ace_raw = ace_opt orelse continue;
+        const hdr: *const w.ACE_HEADER = @ptrCast(@alignCast(ace_raw));
+        if ((hdr.AceFlags & w.INHERITED_ACE) != 0) continue;
+        if (hdr.AceType != w.ACCESS_ALLOWED_ACE_TYPE and hdr.AceType != w.ACCESS_DENIED_ACE_TYPE) continue;
+        if (hdr.AceSize < @sizeOf(w.ACCESS_ALLOWED_ACE)) continue;
+
+        const ace_sid: w.PSID = @ptrFromInt(@intFromPtr(ace_raw) + @offsetOf(w.ACCESS_ALLOWED_ACE, "SidStart"));
+        if (w.EqualSid(ace_sid, app_sid) != w.FALSE) {
+            if (w.DeleteAce(copy_dacl, idx) != w.FALSE) {
+                removed = true;
+            }
+        }
+    }
+
+    if (removed) {
+        _ = w.SetNamedSecurityInfoW(
+            path_w.ptr,
+            w.SE_FILE_OBJECT,
+            w.DACL_SECURITY_INFORMATION,
+            null,
+            null,
+            copy_dacl,
+            null,
+        );
+    }
+}
+
+fn modifyContainerAces(
+    paths_utf8: []const u8,
+    app_sid: w.PSID,
+    access_mask: w.DWORD,
+    deny_write_under_utf8: []const u8,
+    revoke: bool,
+) void {
     while (!acl_mutex.tryLock()) {
         std.atomic.spinLoopHint();
     }
@@ -294,8 +418,9 @@ fn modifyContainerAces(paths_utf8: []const u8, app_sid: w.PSID, access_mask: w.D
     while (it.next()) |raw| {
         const trimmed = std.mem.trim(u8, raw, " \t\r\n");
         if (trimmed.len == 0) continue;
+        const cmp_path = normalizePathForCompare(trimmed);
         // Skip drive roots and Windows system directories; ALL APPLICATION PACKAGES already has read/execute there.
-        if (trimmed.len >= 2 and trimmed.len <= 3 and trimmed[1] == ':') continue;
+        if (cmp_path.len >= 2 and cmp_path.len <= 3 and cmp_path[1] == ':') continue;
         if (containsIgnoreCaseAscii(trimmed, "\\windows\\") or std.ascii.endsWithIgnoreCase(trimmed, "\\windows")) continue;
 
         const path_w = utf8ToWideZ(trimmed) catch continue;
@@ -319,10 +444,18 @@ fn modifyContainerAces(paths_utf8: []const u8, app_sid: w.PSID, access_mask: w.D
         ) != w.ERROR_SUCCESS) continue;
         defer _ = w.LocalFree(old_sd);
 
-        var ea = w.EXPLICIT_ACCESS_W{
+        if (revoke) {
+            // SetEntriesInAclW(REVOKE_ACCESS) only strips ACCESS_ALLOWED_ACEs and leaves
+            // ACCESS_DENIED_ACEs behind; explicitly remove all explicit ACEs matching app_sid.
+            revokeSidFromDacl(path_w, old_dacl, app_sid);
+            continue;
+        }
+
+        const inherit_flags: w.DWORD = if (is_dir) w.SUB_CONTAINERS_AND_OBJECTS_INHERIT else w.NO_INHERITANCE;
+        var ea_allow = w.EXPLICIT_ACCESS_W{
             .grfAccessPermissions = access_mask,
-            .grfAccessMode = if (revoke) w.REVOKE_ACCESS else w.SET_ACCESS,
-            .grfInheritance = if (is_dir) w.SUB_CONTAINERS_AND_OBJECTS_INHERIT else w.NO_INHERITANCE,
+            .grfAccessMode = w.SET_ACCESS,
+            .grfInheritance = inherit_flags,
             .Trustee = .{
                 .pMultipleTrustee = null,
                 .MultipleTrusteeOperation = w.NO_MULTIPLE_TRUSTEE,
@@ -331,19 +464,47 @@ fn modifyContainerAces(paths_utf8: []const u8, app_sid: w.PSID, access_mask: w.D
                 .ptstrName = app_sid,
             },
         };
-        var new_dacl: w.PACL = null;
-        if (w.SetEntriesInAclW(1, &ea, old_dacl, &new_dacl) == w.ERROR_SUCCESS and new_dacl != null) {
-            defer _ = w.LocalFree(new_dacl);
-            _ = w.SetNamedSecurityInfoW(
-                path_w.ptr,
-                w.SE_FILE_OBJECT,
-                w.DACL_SECURITY_INFORMATION,
-                null,
-                null,
-                new_dacl,
-                null,
-            );
+        var mid_dacl: w.PACL = null;
+        if (w.SetEntriesInAclW(1, &ea_allow, old_dacl, &mid_dacl) != w.ERROR_SUCCESS or mid_dacl == null) {
+            continue;
         }
+        defer _ = w.LocalFree(mid_dacl);
+
+        const need_deny_write = deny_write_under_utf8.len > 0 and isPathEqualOrUnderAny(trimmed, deny_write_under_utf8);
+        var final_dacl: w.PACL = mid_dacl;
+        var deny_dacl: w.PACL = null;
+        defer if (deny_dacl != null) {
+            _ = w.LocalFree(deny_dacl);
+        };
+
+        if (need_deny_write) {
+            var ea_deny = w.EXPLICIT_ACCESS_W{
+                .grfAccessPermissions = CONTAINER_RO_WRITE_DENY_MASK,
+                .grfAccessMode = w.DENY_ACCESS,
+                .grfInheritance = inherit_flags,
+                .Trustee = .{
+                    .pMultipleTrustee = null,
+                    .MultipleTrusteeOperation = w.NO_MULTIPLE_TRUSTEE,
+                    .TrusteeForm = w.TRUSTEE_IS_SID,
+                    .TrusteeType = w.TRUSTEE_IS_WELL_KNOWN_GROUP,
+                    .ptstrName = app_sid,
+                },
+            };
+            if (w.SetEntriesInAclW(1, &ea_deny, mid_dacl, &deny_dacl) != w.ERROR_SUCCESS or deny_dacl == null) {
+                continue;
+            }
+            final_dacl = deny_dacl;
+        }
+
+        _ = w.SetNamedSecurityInfoW(
+            path_w.ptr,
+            w.SE_FILE_OBJECT,
+            w.DACL_SECURITY_INFORMATION,
+            null,
+            null,
+            final_dacl,
+            null,
+        );
     }
 }
 
@@ -524,10 +685,10 @@ pub fn executeIsolatedChild(
     var ac_name_w: ?[:0]u16 = null;
     defer if (ac_name_w) |n| alloc.free(n);
     defer if (app_sid != null) {
-        if (rw_slice.len > 0) modifyContainerAces(rw_slice, app_sid, 0, true);
-        if (ro_slice.len > 0) modifyContainerAces(ro_slice, app_sid, 0, true);
+        if (rw_slice.len > 0) modifyContainerAces(rw_slice, app_sid, 0, "", true);
+        if (ro_slice.len > 0) modifyContainerAces(ro_slice, app_sid, 0, "", true);
         if (exe_slice.len > 0) {
-            modifyContainerAces(exe_slice, app_sid, 0, true);
+            modifyContainerAces(exe_slice, app_sid, 0, "", true);
         }
         _ = w.FreeSid(app_sid);
         if (ac_name_w) |n| {
@@ -549,14 +710,16 @@ pub fn executeIsolatedChild(
         sec_caps.Capabilities = null;
         sec_caps.CapabilityCount = 0;
 
+        // Apply RWX first, then RO and exe with explicit write/delete DENY ACEs when equal to or
+        // nested inside an RW path so inherited RWX permissions cannot override RO (R1-H5).
+        if (rw_slice.len > 0) modifyContainerAces(rw_slice, app_sid, w.GENERIC_READ | w.GENERIC_WRITE | w.GENERIC_EXECUTE, "", false);
+        if (ro_slice.len > 0) modifyContainerAces(ro_slice, app_sid, w.GENERIC_READ | w.GENERIC_EXECUTE, rw_slice, false);
         if (exe_slice.len > 0) {
-            modifyContainerAces(exe_slice, app_sid, w.GENERIC_READ | w.GENERIC_EXECUTE, false);
+            modifyContainerAces(exe_slice, app_sid, w.GENERIC_READ | w.GENERIC_EXECUTE, rw_slice, false);
         }
-        if (ro_slice.len > 0) modifyContainerAces(ro_slice, app_sid, w.GENERIC_READ | w.GENERIC_EXECUTE, false);
-        if (rw_slice.len > 0) modifyContainerAces(rw_slice, app_sid, w.GENERIC_READ | w.GENERIC_WRITE | w.GENERIC_EXECUTE, false);
     }
 
-    const want_lpac = use_appcontainer and (req.enable_lpac != 0);
+    const want_lpac = use_appcontainer and ((req.enable_lpac != 0) or (req.isolation_level == @intFromEnum(common.WlIsolationLevel.l1_5_hardened)));
     const want_single_proc = req.single_process_mode != 0;
     var attr_count: w.DWORD = 2;
     if (use_appcontainer) attr_count += 1;
@@ -841,13 +1004,13 @@ const StreamCleanupCtx = struct {
         }
         if (self.app_sid != null) {
             if (self.rw_utf8) |rw| {
-                if (rw.len > 0) modifyContainerAces(rw, self.app_sid, 0, true);
+                if (rw.len > 0) modifyContainerAces(rw, self.app_sid, 0, "", true);
             }
             if (self.ro_utf8) |ro| {
-                if (ro.len > 0) modifyContainerAces(ro, self.app_sid, 0, true);
+                if (ro.len > 0) modifyContainerAces(ro, self.app_sid, 0, "", true);
             }
             if (self.exe_utf8) |exe| {
-                if (exe.len > 0) modifyContainerAces(exe, self.app_sid, 0, true);
+                if (exe.len > 0) modifyContainerAces(exe, self.app_sid, 0, "", true);
             }
             _ = w.FreeSid(self.app_sid);
             self.app_sid = null;
@@ -1025,12 +1188,14 @@ pub fn spawnStreamingChild(
         }
         cleanup_ctx.app_sid = app_sid;
         sec_caps.AppContainerSid = app_sid;
-        if (exe_slice.len > 0) modifyContainerAces(exe_slice, app_sid, w.GENERIC_READ | w.GENERIC_EXECUTE, false);
-        if (ro_slice.len > 0) modifyContainerAces(ro_slice, app_sid, w.GENERIC_READ | w.GENERIC_EXECUTE, false);
-        if (rw_slice.len > 0) modifyContainerAces(rw_slice, app_sid, w.GENERIC_READ | w.GENERIC_WRITE | w.GENERIC_EXECUTE, false);
+        // Apply RWX first, then RO and exe with explicit write/delete DENY ACEs when equal to or
+        // nested inside an RW path so inherited RWX permissions cannot override RO (R1-H5).
+        if (rw_slice.len > 0) modifyContainerAces(rw_slice, app_sid, w.GENERIC_READ | w.GENERIC_WRITE | w.GENERIC_EXECUTE, "", false);
+        if (ro_slice.len > 0) modifyContainerAces(ro_slice, app_sid, w.GENERIC_READ | w.GENERIC_EXECUTE, rw_slice, false);
+        if (exe_slice.len > 0) modifyContainerAces(exe_slice, app_sid, w.GENERIC_READ | w.GENERIC_EXECUTE, rw_slice, false);
     }
 
-    const want_lpac = use_appcontainer and (req.enable_lpac != 0);
+    const want_lpac = use_appcontainer and ((req.enable_lpac != 0) or (req.isolation_level == @intFromEnum(common.WlIsolationLevel.l1_5_hardened)));
     const want_single_proc = req.single_process_mode != 0;
     var attr_count: w.DWORD = 2;
     if (use_appcontainer) attr_count += 1;
@@ -1229,4 +1394,34 @@ fn failResult(
     res.win32_error = win32_err;
     common.writeDetail(io, res, msg);
     return res.status_code;
+}
+
+test "Windows RO-over-RW path prefix matching and write-deny mask disjointness (R1-H5)" {
+    try std.testing.expect(pathEqualOrNested("C:\\work\\ro", "C:\\work"));
+    try std.testing.expect(pathEqualOrNested("c:/work/ro/", "C:\\work\\"));
+    try std.testing.expect(pathEqualOrNested("\\\\?\\C:\\work\\ro\\sub", "C:\\work"));
+    try std.testing.expect(pathEqualOrNested("C:\\work\\ro", "\\\\?\\C:\\work\\"));
+    try std.testing.expect(pathEqualOrNested("C:\\work", "C:\\work\\"));
+    try std.testing.expect(!pathEqualOrNested("C:\\work2", "C:\\work"));
+    try std.testing.expect(!pathEqualOrNested("C:\\work", "C:\\work\\ro"));
+    try std.testing.expect(!pathEqualOrNested("C:\\other\\ro", "C:\\work"));
+    try std.testing.expect(isPathEqualOrUnderAny("C:\\work\\bin\\tool.exe", "D:\\tmp\nC:\\work"));
+    try std.testing.expect(!isPathEqualOrUnderAny("C:\\work2\\bin\\tool.exe", "D:\\tmp\nC:\\work"));
+
+    // DENY mask must block all write/delete rights while remaining strictly disjoint from
+    // FILE_GENERIC_READ | FILE_GENERIC_EXECUTE (including READ_CONTROL=0x00020000 & SYNCHRONIZE=0x00100000).
+    const file_generic_rx: w.DWORD = 0x001200A9;
+    try std.testing.expectEqual(@as(w.DWORD, 0), CONTAINER_RO_WRITE_DENY_MASK & file_generic_rx);
+    try std.testing.expect((CONTAINER_RO_WRITE_DENY_MASK & w.FILE_WRITE_DATA) != 0);
+    try std.testing.expect((CONTAINER_RO_WRITE_DENY_MASK & w.FILE_APPEND_DATA) != 0);
+    try std.testing.expect((CONTAINER_RO_WRITE_DENY_MASK & w.FILE_WRITE_EA) != 0);
+    try std.testing.expect((CONTAINER_RO_WRITE_DENY_MASK & w.FILE_WRITE_ATTRIBUTES) != 0);
+    try std.testing.expect((CONTAINER_RO_WRITE_DENY_MASK & w.DELETE) != 0);
+    try std.testing.expect((CONTAINER_RO_WRITE_DENY_MASK & w.FILE_DELETE_CHILD) != 0);
+
+    // Verify Win32 ACL/ACE struct layouts match <winnt.h>.
+    try std.testing.expectEqual(@as(usize, 12), @sizeOf(w.ACL_SIZE_INFORMATION));
+    try std.testing.expectEqual(@as(usize, 4), @sizeOf(w.ACE_HEADER));
+    try std.testing.expectEqual(@as(usize, 12), @sizeOf(w.ACCESS_ALLOWED_ACE));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(w.ACCESS_ALLOWED_ACE, "SidStart"));
 }

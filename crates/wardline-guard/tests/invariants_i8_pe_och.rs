@@ -849,3 +849,434 @@ egress_mode = "blocked"
     srv.join().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn s4c_pe_och_expansion_bound_ttl_clamp_url_pattern_and_owner_isolation() {
+    use wardline_core::ProvenanceLabel;
+    use wardline_guard::pe_och::{OpaqueHandleRegistry, MAX_OPAQUE_TTL_SECS};
+
+    let mut reg = OpaqueHandleRegistry::new();
+    let owner_a = Uuid::new_v4();
+    let owner_b = Uuid::new_v4();
+
+    let mut lbl = ProvenanceLabel::new_trusted();
+    lbl.confidentiality = ConfidentialityLevel::VaultSecret;
+    let meta = reg
+        .mint_with_owner(
+            vec![b'S'; 2048],
+            lbl,
+            vec!["https://api.example.com/v1/upload/**".into()],
+            true,
+            1_000,
+            Some(MAX_OPAQUE_TTL_SECS.saturating_mul(10)),
+            Some(owner_a),
+            8_192,
+        )
+        .unwrap();
+    assert_eq!(meta.expires_at_secs, 1_000 + MAX_OPAQUE_TTL_SECS);
+
+    // Amplification DoS bounded before allocation.
+    let bomb = meta.handle.repeat(64);
+    let err = reg
+        .dereference_for_fs_write_for_caller(bomb.as_bytes(), 1_010, Some(owner_a), false, 16_384)
+        .unwrap_err();
+    assert!(err.contains("maximum output size"));
+
+    // Owner isolation on inspect, fs_write, and http_url.
+    assert!(reg
+        .inspect_for_caller(&meta.handle, 1_010, Some(owner_b), false)
+        .is_err());
+    assert!(reg
+        .dereference_for_fs_write_for_caller(
+            meta.handle.as_bytes(),
+            1_010,
+            Some(owner_b),
+            false,
+            8_192
+        )
+        .is_err());
+    assert!(reg
+        .dereference_for_http_url_for_caller(
+            meta.handle.as_bytes(),
+            "https://api.example.com/v1/upload/item",
+            "api.example.com",
+            1_010,
+            Some(owner_b),
+            false,
+            8_192,
+        )
+        .is_err());
+
+    // URL scheme downgrade, port mismatch, and path escape rejected even for owner.
+    assert!(reg
+        .dereference_for_http_url_for_caller(
+            meta.handle.as_bytes(),
+            "http://api.example.com/v1/upload/item",
+            "api.example.com",
+            1_010,
+            Some(owner_a),
+            false,
+            8_192,
+        )
+        .is_err());
+    assert!(reg
+        .dereference_for_http_url_for_caller(
+            meta.handle.as_bytes(),
+            "https://api.example.com:8443/v1/upload/item",
+            "api.example.com",
+            1_010,
+            Some(owner_a),
+            false,
+            8_192,
+        )
+        .is_err());
+    assert!(reg
+        .dereference_for_http_url_for_caller(
+            meta.handle.as_bytes(),
+            "https://api.example.com/v1/other",
+            "api.example.com",
+            1_010,
+            Some(owner_a),
+            false,
+            8_192,
+        )
+        .is_err());
+
+    // Exact scheme + host + port + path prefix succeeds for owner_a and is exposed for scrubbing.
+    let (wire, _, _) = reg
+        .dereference_for_http_url_for_caller(
+            meta.handle.as_bytes(),
+            "https://api.example.com/v1/upload/item",
+            "api.example.com",
+            1_010,
+            Some(owner_a),
+            false,
+            8_192,
+        )
+        .unwrap();
+    assert_eq!(wire.len(), 2048);
+    let scrub = reg.active_secret_payloads_for_scrubbing(1_010);
+    assert_eq!(scrub.len(), 1);
+    assert_eq!(scrub[0].0, format!("opaque:{}", meta.handle));
+}
+
+#[test]
+fn s4c_subagent_monotone_isolated_escrow_enforced_through_engine() {
+    let dir = fresh_temp_dir("s4c_subagent_escrow");
+    let policy = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "s4c-subagent"
+[execution]
+isolation = "L1"
+[filesystem]
+workspace_read = ["."]
+workspace_write = ["."]
+"#,
+    )
+    .unwrap();
+    let mut engine = GuardEngine::new(GuardRuntimeConfig {
+        policy,
+        base_dir: dir.clone(),
+        vault: None,
+        approvals: None,
+        crl: None,
+        revocation_list: None,
+        budgets: None,
+        session_state: Some(SessionState::new(SessionPhase::Run)),
+        wal: None,
+        cert_root_pubkey: None,
+        require_cert: false,
+    });
+
+    let parent_id = match engine.handle_request(GuardRequest::SubagentSpawn {
+        label: "parent-no-escrow".into(),
+        parent_agent_id: None,
+        max_actions: None,
+        initial_phase: None,
+        isolated_escrow: false,
+        cert_chain: None,
+    }) {
+        GuardResponse::Ok { payload } => payload["subagent"]["agent_id"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+        other => panic!("expected parent spawn Ok, got {other:?}"),
+    };
+
+    // Child trying to escalate isolated_escrow=true under parent with isolated_escrow=false MUST be denied.
+    let escalate_resp = engine.handle_request(GuardRequest::SubagentSpawn {
+        label: "child-escalate".into(),
+        parent_agent_id: Some(parent_id.clone()),
+        max_actions: None,
+        initial_phase: None,
+        isolated_escrow: true,
+        cert_chain: None,
+    });
+    assert!(
+        matches!(escalate_resp, GuardResponse::Denied { ref reason, .. } if reason.contains("isolated_escrow")),
+        "expected isolated_escrow escalation denial, got {escalate_resp:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn s4c_reload_ratchet_rollback_and_state_dir_hardening() {
+    use wardline_cert::{sign_policy_bytes, write_policy_envelope};
+    use wardline_guard::{
+        init_guard_engine_with_policy_options, GuardInitOptions, PolicySignatureOptions,
+    };
+
+    let dir = fresh_temp_dir("s4c_reload_state");
+    let ws = dir.join("ws");
+    let ctrl = dir.join("ctrl");
+    let state = dir.join("state");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&ctrl).unwrap();
+
+    let policy_path = ctrl.join("wardline.v1.toml");
+    let sig_path = ctrl.join("wardline.v1.toml.sig.json");
+    let signer_seed = [0x42u8; 32];
+    let signer_pk = CertAuthority::from_seed(signer_seed).public_key_bytes();
+    let now = now_secs();
+
+    let v1_toml = r#"
+version = 1
+name = "s4c-v1"
+[execution]
+isolation = "L0"
+allow_degraded_linux_l1_without_userns = true
+[operator_forbid]
+binaries = ["curl"]
+[filesystem]
+workspace_read = ["."]
+workspace_write = ["."]
+"#;
+    let env_v1 = sign_policy_bytes(
+        v1_toml.as_bytes(),
+        None,
+        signer_seed,
+        "org/sec",
+        now.saturating_sub(120),
+        Some(now + 3600),
+    )
+    .unwrap();
+    std::fs::write(&policy_path, v1_toml).unwrap();
+    write_policy_envelope(&sig_path, &env_v1).unwrap();
+
+    // state_dir pointing to a regular file MUST fail closed (S4C-M6).
+    let fake_state_file = dir.join("not_a_dir");
+    std::fs::write(&fake_state_file, b"file").unwrap();
+    assert!(init_guard_engine_with_policy_options(
+        GuardInitOptions {
+            policy_path: &policy_path,
+            base_dir: Some(&ws),
+            state_dir: Some(&fake_state_file),
+            root_pubkey_hex: None,
+            require_cert: false,
+            require_holder_pop: false,
+            seal_key_hex: None,
+            revocation_file: None,
+        },
+        PolicySignatureOptions {
+            policy_pubkey: Some(signer_pk),
+            policy_sig_path: Some(&sig_path),
+            cedar_path: None,
+            preloaded_policy_bytes: None,
+            preloaded_cedar_bytes: None,
+        },
+    )
+    .is_err());
+
+    #[cfg(unix)]
+    {
+        let real_target = dir.join("real_state_target");
+        std::fs::create_dir_all(&real_target).unwrap();
+        let sym_state = dir.join("sym_state");
+        std::os::unix::fs::symlink(&real_target, &sym_state).unwrap();
+        assert!(init_guard_engine_with_policy_options(
+            GuardInitOptions {
+                policy_path: &policy_path,
+                base_dir: Some(&ws),
+                state_dir: Some(&sym_state),
+                root_pubkey_hex: None,
+                require_cert: false,
+                require_holder_pop: false,
+                seal_key_hex: None,
+                revocation_file: None,
+            },
+            PolicySignatureOptions {
+                policy_pubkey: Some(signer_pk),
+                policy_sig_path: Some(&sig_path),
+                cedar_path: None,
+                preloaded_policy_bytes: None,
+                preloaded_cedar_bytes: None,
+            },
+        )
+        .is_err());
+    }
+
+    // Valid init succeeds, creates owner-only state_dir, and seeds anti-rollback timestamp.
+    let mut engine = init_guard_engine_with_policy_options(
+        GuardInitOptions {
+            policy_path: &policy_path,
+            base_dir: Some(&ws),
+            state_dir: Some(&state),
+            root_pubkey_hex: None,
+            require_cert: false,
+            require_holder_pop: false,
+            seal_key_hex: None,
+            revocation_file: None,
+        },
+        PolicySignatureOptions {
+            policy_pubkey: Some(signer_pk),
+            policy_sig_path: Some(&sig_path),
+            cedar_path: None,
+            preloaded_policy_bytes: None,
+            preloaded_cedar_bytes: None,
+        },
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::symlink_metadata(&state)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+
+    // Strengthen to v2 (L1, degraded_l1=false, add wget, newer timestamp).
+    let v2_toml = r#"
+version = 1
+name = "s4c-v2"
+[execution]
+isolation = "L1"
+allow_degraded_linux_l1_without_userns = false
+[operator_forbid]
+binaries = ["curl", "wget"]
+[filesystem]
+workspace_read = ["."]
+workspace_write = ["."]
+"#;
+    let env_v2 = sign_policy_bytes(
+        v2_toml.as_bytes(),
+        None,
+        signer_seed,
+        "org/sec",
+        now.saturating_sub(10),
+        Some(now + 3600),
+    )
+    .unwrap();
+    std::fs::write(&policy_path, v2_toml).unwrap();
+    write_policy_envelope(&sig_path, &env_v2).unwrap();
+    assert!(matches!(
+        engine.handle_request(GuardRequest::PolicyReload { cert_chain: None }),
+        GuardResponse::Ok { .. }
+    ));
+    assert_eq!(engine.policy().manifest.name, "s4c-v2");
+
+    // Attempt rollback to v1 (validly signed with older issued_unix_s) -> MUST reject!
+    std::fs::write(&policy_path, v1_toml).unwrap();
+    write_policy_envelope(&sig_path, &env_v1).unwrap();
+    assert!(matches!(
+        engine.handle_request(GuardRequest::PolicyReload { cert_chain: None }),
+        GuardResponse::Denied { ref reason, .. } if reason.contains("rollback")
+    ));
+    assert_eq!(engine.policy().manifest.name, "s4c-v2");
+
+    // Attempt newer-signed downgrade of isolation / operator_forbid -> MUST reject!
+    let v3_downgrade = v2_toml
+        .replace("s4c-v2", "s4c-v3-bad")
+        .replace(r#"isolation = "L1""#, r#"isolation = "L0""#);
+    let env_v3 = sign_policy_bytes(
+        v3_downgrade.as_bytes(),
+        None,
+        signer_seed,
+        "org/sec",
+        now.saturating_sub(5),
+        Some(now + 3600),
+    )
+    .unwrap();
+    std::fs::write(&policy_path, &v3_downgrade).unwrap();
+    write_policy_envelope(&sig_path, &env_v3).unwrap();
+    assert!(matches!(
+        engine.handle_request(GuardRequest::PolicyReload { cert_chain: None }),
+        GuardResponse::Denied { ref reason, .. } if reason.contains("isolation downgraded")
+    ));
+    assert_eq!(engine.policy().manifest.name, "s4c-v2");
+
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn s4c_broker_case_preserved_denied_prefix_and_ro_over_rw_via_engine() {
+    let dir = fresh_temp_dir("s4c_broker_ro");
+    let ro_dir = dir.join("ro");
+    let secret_dir = dir.join("MixedCaseSecret");
+    std::fs::create_dir_all(&ro_dir).unwrap();
+    std::fs::create_dir_all(&secret_dir).unwrap();
+    std::fs::write(ro_dir.join("locked.txt"), b"immutable").unwrap();
+    std::fs::write(secret_dir.join("cred.txt"), b"secret").unwrap();
+
+    let policy = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "s4c-broker"
+[execution]
+isolation = "L1"
+[filesystem]
+workspace_read = ["./ro"]
+workspace_write = ["."]
+denied_prefixes = ["MixedCaseSecret"]
+[approvals]
+require_on_write = false
+"#,
+    )
+    .unwrap();
+    let mut engine = GuardEngine::new(GuardRuntimeConfig {
+        policy,
+        base_dir: dir.clone(),
+        vault: None,
+        approvals: None,
+        crl: None,
+        revocation_list: None,
+        budgets: None,
+        session_state: None,
+        wal: None,
+        cert_root_pubkey: None,
+        require_cert: false,
+    });
+
+    assert!(matches!(
+        engine.handle_request(GuardRequest::BrokerFileRead {
+            path: "MixedCaseSecret/cred.txt".into(),
+            max_bytes: None,
+            as_opaque_handle: false,
+            allowed_hosts: vec![],
+            allow_fs_write: None,
+            cert_chain: None,
+        }),
+        GuardResponse::Denied { .. }
+    ));
+    assert!(matches!(
+        engine.handle_request(GuardRequest::BrokerFileWrite {
+            path: "ro/locked.txt".into(),
+            content_b64: B64.encode(b"overwrite"),
+            append: false,
+            cert_chain: None,
+            approval_ticket_id: None,
+        }),
+        GuardResponse::Denied { .. }
+    ));
+    assert_eq!(
+        std::fs::read(ro_dir.join("locked.txt")).unwrap(),
+        b"immutable"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

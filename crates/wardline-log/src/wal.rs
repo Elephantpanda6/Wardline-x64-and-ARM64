@@ -978,10 +978,17 @@ pub fn read_log_frames(path: &Path) -> Result<Vec<AuditFrame>, LogError> {
     Ok(frames)
 }
 
+#[derive(Clone, Copy)]
+enum FrameCollectMode {
+    None,
+    All,
+    TailWindow(usize),
+}
+
 fn verify_log_file_inner(
     path: &Path,
     expected_seal_pubkey: Option<&[u8; 32]>,
-    collect_frames: bool,
+    collect_mode: FrameCollectMode,
 ) -> Result<(LogVerifyReport, Vec<AuditFrame>), LogError> {
     let file = File::open(path)?;
     let locked = FileReadLock::acquire_shared(file)?;
@@ -994,6 +1001,12 @@ fn verify_log_file_inner(
     let mut unclosed_session = false;
     let mut hashes: Vec<[u8; 32]> = Vec::new();
     let mut frames: Vec<AuditFrame> = Vec::new();
+    let mut tail_ring: std::collections::VecDeque<AuditFrame> = match collect_mode {
+        FrameCollectMode::TailWindow(cap) => {
+            std::collections::VecDeque::with_capacity(cap.min(1024))
+        }
+        _ => std::collections::VecDeque::new(),
+    };
     let mut saw_freeze = false;
 
     let vk = match expected_seal_pubkey {
@@ -1072,8 +1085,16 @@ fn verify_log_file_inner(
         expected_prev = frame.record_hash;
         expected_seq += 1;
         offset = next_off;
-        if collect_frames {
-            frames.push(frame);
+        match collect_mode {
+            FrameCollectMode::None => {}
+            FrameCollectMode::All => frames.push(frame),
+            FrameCollectMode::TailWindow(cap) if cap > 0 => {
+                if tail_ring.len() == cap {
+                    tail_ring.pop_front();
+                }
+                tail_ring.push_back(frame);
+            }
+            FrameCollectMode::TailWindow(_) => {}
         }
     }
 
@@ -1110,7 +1131,11 @@ fn verify_log_file_inner(
         frozen,
         valid: true,
     };
-    Ok((report, frames))
+    let out_frames = match collect_mode {
+        FrameCollectMode::TailWindow(_) => tail_ring.into_iter().collect(),
+        _ => frames,
+    };
+    Ok((report, out_frames))
 }
 
 /// Verifies the full WAL hash chain, canonical CBOR encoding, optional Ed25519 seals,
@@ -1120,14 +1145,29 @@ pub fn verify_and_read_log_frames(
     path: &Path,
     expected_seal_pubkey: Option<&[u8; 32]>,
 ) -> Result<(LogVerifyReport, Vec<AuditFrame>), LogError> {
-    verify_log_file_inner(path, expected_seal_pubkey, true)
+    verify_log_file_inner(path, expected_seal_pubkey, FrameCollectMode::All)
+}
+
+/// Verifies the full WAL hash chain and seals in a single streaming pass while keeping
+/// at most `max_tail` most-recent [`AuditFrame`] records in memory (bounded-RAM tail window).
+pub fn verify_log_file_tail_window(
+    path: &Path,
+    expected_seal_pubkey: Option<&[u8; 32]>,
+    max_tail: usize,
+) -> Result<(LogVerifyReport, Vec<AuditFrame>), LogError> {
+    verify_log_file_inner(
+        path,
+        expected_seal_pubkey,
+        FrameCollectMode::TailWindow(max_tail),
+    )
 }
 
 pub fn verify_log_file(
     path: &Path,
     expected_seal_pubkey: Option<&[u8; 32]>,
 ) -> Result<LogVerifyReport, LogError> {
-    verify_log_file_inner(path, expected_seal_pubkey, false).map(|(report, _)| report)
+    verify_log_file_inner(path, expected_seal_pubkey, FrameCollectMode::None)
+        .map(|(report, _)| report)
 }
 
 #[cfg(test)]

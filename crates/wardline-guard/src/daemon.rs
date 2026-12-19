@@ -30,20 +30,30 @@ use wardline_policy::{
     SessionPhase, SessionState,
 };
 use wardline_sandbox::{engine_identity, probe_capabilities};
-use wardline_vault::{StreamingScrubber, VaultStore};
+use wardline_vault::{expand_secret_scrub_variants, StreamingScrubber, VaultStore};
 use zeroize::Zeroizing;
 
+use crate::daemon_escrow::canonicalize_path_or_ancestor;
 #[cfg(windows)]
 use crate::file_broker::canonicalize_existing_path_no_follow;
 use crate::file_broker::{broker_read, broker_write_with_host_base, BrokerError};
-use crate::pe_och::{ActiveEscrow, OpaqueHandleRegistry};
+use crate::pe_och::{ActiveEscrow, OpaqueHandleRegistry, MAX_OPAQUE_TOTAL_BYTES};
 use crate::protocol::{
     compute_request_pop_digest, CapabilityLearnPayload, FileReadPayload, FileWritePayload,
     GuardRequest, GuardResponse, HealthPayload, ProvenanceStatusPayload, SubagentListPayload,
-    SubagentRevokePayload, SubagentSpawnPayload,
+    SubagentRevokePayload, SubagentSpawnPayload, MAX_IPC_FRAME_BYTES,
 };
 use crate::reload::PolicyReloader;
 use crate::subagents::{SubagentExecState, SubagentManager, ROOT_AGENT_ID};
+
+const MAX_NON_OPAQUE_FILE_READ_BYTES: usize = 11 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CedarPathOp {
+    Read,
+    Write,
+    Delete,
+}
 
 pub(crate) fn unix_now_secs() -> u64 {
     SystemTime::now()
@@ -155,7 +165,7 @@ pub(crate) fn resolve_executable_with_origin(
     ))
 }
 
-fn anchor_scope_path(raw: &str, base_dir: &Path) -> Result<String, String> {
+pub(crate) fn anchor_scope_path(raw: &str, base_dir: &Path) -> Result<String, String> {
     validate_safe_host_path(raw).map_err(|e| e.to_string())?;
     let norm = normalize_host_lexical_path(raw).map_err(|e| e.to_string())?;
     let p = Path::new(&norm);
@@ -182,19 +192,156 @@ fn anchor_scope_path(raw: &str, base_dir: &Path) -> Result<String, String> {
     Ok(lex)
 }
 
+pub(crate) fn cert_exec_scope_allows(
+    scopes: &[CapabilityScope],
+    raw_executable: &str,
+    resolved_norm: &str,
+    resolved_from_cwd: bool,
+    base_dir: &Path,
+    shadow_dir: Option<&Path>,
+) -> Result<(), String> {
+    let resolved_file = Path::new(resolved_norm)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let base_lex = normalize_host_lexical_path(&base_dir.to_string_lossy()).ok();
+    let base_canon = canonicalize_if_exists(base_dir.to_path_buf())
+        .ok()
+        .and_then(|p| normalize_host_lexical_path(&p.to_string_lossy()).ok());
+
+    let ok = scopes.iter().any(|s| match s {
+        CapabilityScope::Exec { binary } => {
+            if binary == "*" {
+                true
+            } else if binary.contains(['\\', '/', ':']) {
+                let direct_match = anchor_scope_path(binary, base_dir)
+                    .map(|b| b.eq_ignore_ascii_case(resolved_norm))
+                    .unwrap_or(false);
+                if direct_match {
+                    return true;
+                }
+                if let Some(sdir) = shadow_dir {
+                    let p = Path::new(binary);
+                    if !p.is_absolute() {
+                        if let Ok(sb) = anchor_scope_path(binary, sdir) {
+                            if sb.eq_ignore_ascii_case(resolved_norm) {
+                                return true;
+                            }
+                        }
+                    } else if let Ok(bin_norm) = normalize_host_lexical_path(binary) {
+                        for base in base_lex.iter().chain(base_canon.iter()) {
+                            if is_host_prefix_match(&bin_norm, base) {
+                                let base_trimmed = base.trim_end_matches(['\\', '/']);
+                                let suffix = bin_norm
+                                    .get(base_trimmed.len()..)
+                                    .unwrap_or("")
+                                    .trim_start_matches(['\\', '/']);
+                                let remapped = if suffix.is_empty() {
+                                    sdir.to_path_buf()
+                                } else {
+                                    sdir.join(suffix)
+                                };
+                                if let Ok(remapped_norm) =
+                                    normalize_host_lexical_path(&remapped.to_string_lossy())
+                                {
+                                    if remapped_norm.eq_ignore_ascii_case(resolved_norm) {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                false
+            } else {
+                let bare_match = binary.eq_ignore_ascii_case(&resolved_file)
+                    || format!("{binary}.exe").eq_ignore_ascii_case(&resolved_file);
+                let bare_executable = !raw_executable.contains(['\\', '/', ':']);
+                bare_match && bare_executable && !resolved_from_cwd
+            }
+        }
+        _ => false,
+    });
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("WardCert missing Exec scope for '{resolved_norm}'"))
+    }
+}
+
+fn cert_net_scope_allows_opaque_target(scopes: &[CapabilityScope], raw_target: &str) -> bool {
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.contains("://") {
+        let Ok((_, parsed_host, _, raw_path)) = parse_canonical_destination(trimmed) else {
+            return false;
+        };
+        let target_path = if let Some(stripped) = raw_path.strip_suffix("/**") {
+            if stripped.is_empty() {
+                "/"
+            } else {
+                stripped
+            }
+        } else {
+            raw_path.as_str()
+        };
+        return scopes.iter().any(|s| match s {
+            CapabilityScope::Net {
+                host_pattern,
+                path_prefix,
+                ..
+            } => {
+                let host_ok = parsed_host.eq_ignore_ascii_case(host_pattern)
+                    || host_matches_pattern(&parsed_host, host_pattern)
+                    || parsed_host.strip_prefix("*.").is_some_and(|sub| {
+                        host_pattern.starts_with("*.") && host_matches_pattern(sub, host_pattern)
+                    });
+                if !host_ok {
+                    return false;
+                }
+                let clean_prefix = path_prefix.trim_end_matches('/');
+                path_prefix == "/"
+                    || clean_prefix.is_empty()
+                    || target_path == clean_prefix
+                    || target_path.starts_with(&format!("{clean_prefix}/"))
+            }
+            _ => false,
+        });
+    }
+    scopes.iter().any(|s| match s {
+        CapabilityScope::Net { host_pattern, .. } => {
+            trimmed.eq_ignore_ascii_case(host_pattern)
+                || host_matches_pattern(trimmed, host_pattern)
+        }
+        _ => false,
+    })
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn cert_scope_allows(
     scopes: &[CapabilityScope],
     req: &GuardRequest,
     base_dir: &Path,
     default_working_dir: &str,
 ) -> Result<(), String> {
+    cert_scope_allows_with_shadow(scopes, req, base_dir, default_working_dir, None)
+}
+
+fn cert_scope_allows_with_shadow(
+    scopes: &[CapabilityScope],
+    req: &GuardRequest,
+    base_dir: &Path,
+    default_working_dir: &str,
+    active_shadow_dir: Option<&Path>,
+) -> Result<(), String> {
     match req {
         GuardRequest::Health
         | GuardRequest::CapabilityLearn
         | GuardRequest::ProvenanceStatus
         | GuardRequest::OpaqueInspect { .. }
-        | GuardRequest::EscrowStatus
-        | GuardRequest::SubagentList { .. } => Ok(()),
+        | GuardRequest::EscrowStatus => Ok(()),
         GuardRequest::SubagentSpawn { .. } | GuardRequest::SessionAdvancePhase { .. } => {
             if scopes.is_empty() {
                 Err(
@@ -208,6 +355,7 @@ fn cert_scope_allows(
         GuardRequest::ApprovalDecide { .. }
         | GuardRequest::PolicyReload { .. }
         | GuardRequest::SubagentRevoke { .. }
+        | GuardRequest::SubagentList { .. }
         | GuardRequest::ConsoleSnapshot { .. }
         | GuardRequest::CertRevokeList { .. } => {
             if scopes
@@ -256,7 +404,13 @@ fn cert_scope_allows(
                         .into(),
                 );
             }
-            cert_scope_allows(scopes, request, base_dir, default_working_dir)
+            cert_scope_allows_with_shadow(
+                scopes,
+                request,
+                base_dir,
+                default_working_dir,
+                active_shadow_dir,
+            )
         }
         GuardRequest::Authenticated { .. } => {
             Err("nested Authenticated request wrapper is not allowed".into())
@@ -266,38 +420,27 @@ fn cert_scope_allows(
             allow_fs_write,
             ..
         } => {
-            if !allowed_hosts.is_empty() {
-                for host in allowed_hosts {
-                    let net_ok = scopes.iter().any(|s| match s {
-                        CapabilityScope::Net { host_pattern, .. } => {
-                            host.eq_ignore_ascii_case(host_pattern)
-                                || host_matches_pattern(host, host_pattern)
-                        }
-                        _ => false,
-                    });
-                    if !net_ok {
-                        return Err(format!(
-                            "WardCert missing Net scope for opaque host '{host}'"
-                        ));
-                    }
+            if allowed_hosts.is_empty() && !*allow_fs_write && scopes.is_empty() {
+                return Err("WardCert has no scopes for OpaqueMint".into());
+            }
+            for host in allowed_hosts {
+                if !cert_net_scope_allows_opaque_target(scopes, host) {
+                    return Err(format!(
+                        "WardCert missing Net scope for opaque host '{host}'"
+                    ));
                 }
-                Ok(())
-            } else if *allow_fs_write {
+            }
+            if *allow_fs_write {
                 let ok = scopes
                     .iter()
                     .any(|s| matches!(s, CapabilityScope::FsWrite { .. }));
-                if ok {
-                    Ok(())
-                } else {
-                    Err("WardCert missing FsWrite scope for OpaqueMint".into())
+                if !ok {
+                    return Err("WardCert missing FsWrite scope for OpaqueMint".into());
                 }
-            } else if scopes.is_empty() {
-                Err("WardCert has no scopes for OpaqueMint".into())
-            } else {
-                Ok(())
             }
+            Ok(())
         }
-        GuardRequest::EscrowBegin { .. } | GuardRequest::EscrowCommit { .. } => {
+        GuardRequest::EscrowBegin { .. } => {
             let base_norm = anchor_scope_path(".", base_dir)?;
             let ok = scopes.iter().any(|s| match s {
                 CapabilityScope::FsWrite { root } => anchor_scope_path(root, base_dir)
@@ -315,7 +458,40 @@ fn cert_scope_allows(
                 ))
             }
         }
-        GuardRequest::BrokerFileRead { path, .. } => {
+        GuardRequest::EscrowCommit { .. } => {
+            if scopes
+                .iter()
+                .any(|s| matches!(s, CapabilityScope::OperatorAdmin))
+            {
+                return Ok(());
+            }
+            let base_norm = anchor_scope_path(".", base_dir)?;
+            let ok = scopes.iter().any(|s| match s {
+                CapabilityScope::FsWrite { root } | CapabilityScope::FsDelete { root } => {
+                    anchor_scope_path(root, base_dir)
+                        .map(|r| {
+                            is_host_prefix_match(&r, &base_norm)
+                                || is_host_prefix_match(&base_norm, &r)
+                        })
+                        .unwrap_or(false)
+                }
+                _ => false,
+            });
+            if ok {
+                Ok(())
+            } else {
+                Err(format!(
+                    "WardCert missing FsWrite/FsDelete scope covering workspace '{base_norm}'"
+                ))
+            }
+        }
+        GuardRequest::BrokerFileRead {
+            path,
+            as_opaque_handle,
+            allowed_hosts,
+            allow_fs_write,
+            ..
+        } => {
             let anchored = anchor_scope_path(path, base_dir)?;
             let ok = scopes.iter().any(|s| match s {
                 CapabilityScope::FsRead { root } | CapabilityScope::FsWrite { root } => {
@@ -325,11 +501,30 @@ fn cert_scope_allows(
                 }
                 _ => false,
             });
-            if ok {
-                Ok(())
-            } else {
-                Err(format!("WardCert missing FsRead scope for '{anchored}'"))
+            if !ok {
+                return Err(format!("WardCert missing FsRead scope for '{anchored}'"));
             }
+            if *as_opaque_handle {
+                for host in allowed_hosts {
+                    if !cert_net_scope_allows_opaque_target(scopes, host) {
+                        return Err(format!(
+                            "WardCert missing Net scope for opaque read host '{host}'"
+                        ));
+                    }
+                }
+                if allow_fs_write.unwrap_or(true) {
+                    let write_ok = scopes
+                        .iter()
+                        .any(|s| matches!(s, CapabilityScope::FsWrite { .. }));
+                    if !write_ok {
+                        return Err(
+                            "WardCert missing FsWrite scope for opaque BrokerFileRead (allow_fs_write=true)"
+                                .into(),
+                        );
+                    }
+                }
+            }
+            Ok(())
         }
         GuardRequest::BrokerFileWrite { path, .. } => {
             let anchored = anchor_scope_path(path, base_dir)?;
@@ -350,38 +545,52 @@ fn cert_scope_allows(
             working_dir,
             ..
         } => {
-            let cwd = resolve_working_dir(base_dir, working_dir.as_deref(), default_working_dir)?;
+            let eff_base = active_shadow_dir.unwrap_or(base_dir);
+            let remapped_wd: Option<String> = match (working_dir.as_deref(), active_shadow_dir) {
+                (Some(wd), Some(sdir)) if Path::new(wd).is_absolute() => {
+                    let mut remapped = wd.to_string();
+                    if let Ok(wd_norm) = normalize_host_lexical_path(wd) {
+                        let base_lex =
+                            normalize_host_lexical_path(&base_dir.to_string_lossy()).ok();
+                        let base_canon = canonicalize_if_exists(base_dir.to_path_buf())
+                            .ok()
+                            .and_then(|p| normalize_host_lexical_path(&p.to_string_lossy()).ok());
+                        for base in base_lex.iter().chain(base_canon.iter()) {
+                            if is_host_prefix_match(&wd_norm, base) {
+                                let base_trimmed = base.trim_end_matches(['\\', '/']);
+                                let suffix = wd_norm
+                                    .get(base_trimmed.len()..)
+                                    .unwrap_or("")
+                                    .trim_start_matches(['\\', '/']);
+                                let joined = if suffix.is_empty() {
+                                    sdir.to_path_buf()
+                                } else {
+                                    sdir.join(suffix)
+                                };
+                                remapped = normalize_host_lexical_path(&joined.to_string_lossy())
+                                    .unwrap_or_else(|_| joined.to_string_lossy().into_owned());
+                                break;
+                            }
+                        }
+                    }
+                    Some(remapped)
+                }
+                (Some(wd), _) => Some(wd.to_string()),
+                (None, _) => None,
+            };
+            let cwd = resolve_working_dir(eff_base, remapped_wd.as_deref(), default_working_dir)?;
             let (resolved_exe, resolved_from_cwd) =
                 resolve_executable_with_origin(executable, &cwd)?;
             let resolved_norm = normalize_host_lexical_path(&resolved_exe.to_string_lossy())
                 .map_err(|e| e.to_string())?;
-            let resolved_file = Path::new(&resolved_norm)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-
-            let ok = scopes.iter().any(|s| match s {
-                CapabilityScope::Exec { binary } => {
-                    if binary == "*" {
-                        true
-                    } else if binary.contains(['\\', '/', ':']) {
-                        anchor_scope_path(binary, base_dir)
-                            .map(|b| b.eq_ignore_ascii_case(&resolved_norm))
-                            .unwrap_or(false)
-                    } else {
-                        let bare_match = binary.eq_ignore_ascii_case(&resolved_file)
-                            || format!("{binary}.exe").eq_ignore_ascii_case(&resolved_file);
-                        let bare_executable = !executable.contains(['\\', '/', ':']);
-                        bare_match && bare_executable && !resolved_from_cwd
-                    }
-                }
-                _ => false,
-            });
-            if ok {
-                Ok(())
-            } else {
-                Err(format!("WardCert missing Exec scope for '{resolved_norm}'"))
-            }
+            cert_exec_scope_allows(
+                scopes,
+                executable,
+                &resolved_norm,
+                resolved_from_cwd,
+                base_dir,
+                active_shadow_dir,
+            )
         }
         GuardRequest::HttpFetch {
             method,
@@ -559,20 +768,36 @@ fn action_key_and_host(req: &GuardRequest) -> (String, Option<String>) {
                     format!("net:{method:?}:{scheme}://{norm_host}:{port}{norm_path}"),
                     host_opt,
                 )
+            } else if let Ok(u) = url::Url::parse(url.trim()) {
+                let scheme = u.scheme().to_ascii_lowercase();
+                let norm_host = u.host_str().map(normalize_denied_host).unwrap_or_default();
+                let port = u.port_or_known_default().unwrap_or(0);
+                let mut collapsed_path = String::with_capacity(u.path().len().max(1));
+                let mut prev_slash = false;
+                for ch in u.path().chars() {
+                    let is_slash = ch == '/';
+                    if is_slash && prev_slash {
+                        continue;
+                    }
+                    collapsed_path.push(ch.to_ascii_lowercase());
+                    prev_slash = is_slash;
+                }
+                if collapsed_path.is_empty() {
+                    collapsed_path.push('/');
+                }
+                let host_opt = (!norm_host.is_empty()).then_some(norm_host.clone());
+                (
+                    format!("net:{method:?}:{scheme}://{norm_host}:{port}{collapsed_path}"),
+                    host_opt,
+                )
             } else {
-                let parsed = url::Url::parse(url.trim()).ok();
-                let host = parsed
-                    .as_ref()
-                    .and_then(|u| u.host_str())
-                    .map(normalize_denied_host)
-                    .filter(|h| !h.is_empty());
                 let stripped = url
                     .trim()
                     .split(['?', '#'])
                     .next()
                     .unwrap_or(url.trim())
                     .to_ascii_lowercase();
-                (format!("net:{method:?}:{stripped}"), host)
+                (format!("net:{method:?}:{stripped}"), None)
             }
         }
         GuardRequest::BrokerFileRead { path, .. } => {
@@ -703,6 +928,8 @@ struct ScopedStateGuard<'a> {
     saved_opaque_registry: Option<OpaqueHandleRegistry>,
     saved_active_escrow: Option<ActiveEscrow>,
     prev_escrow_disallowed: bool,
+    prev_saved_root_opaque_bytes: usize,
+    prev_root_escrow_active_in_scope: bool,
 }
 
 impl<'a> ScopedStateGuard<'a> {
@@ -725,7 +952,13 @@ impl<'a> ScopedStateGuard<'a> {
         let saved_active_escrow =
             std::mem::replace(&mut engine.active_escrow, sub_state.active_escrow);
         let prev_escrow_disallowed = engine.escrow_disallowed_in_scope;
+        let prev_saved_root_opaque_bytes = engine.saved_root_opaque_bytes;
+        let prev_root_escrow_active_in_scope = engine.root_escrow_active_in_scope;
         engine.escrow_disallowed_in_scope = !isolated_escrow;
+        engine.saved_root_opaque_bytes = saved_opaque_registry
+            .as_ref()
+            .map_or(0, OpaqueHandleRegistry::total_bytes);
+        engine.root_escrow_active_in_scope = saved_active_escrow.is_some();
         Self {
             engine,
             agent_id,
@@ -734,6 +967,8 @@ impl<'a> ScopedStateGuard<'a> {
             saved_opaque_registry,
             saved_active_escrow,
             prev_escrow_disallowed,
+            prev_saved_root_opaque_bytes,
+            prev_root_escrow_active_in_scope,
         }
     }
 }
@@ -741,6 +976,8 @@ impl<'a> ScopedStateGuard<'a> {
 impl Drop for ScopedStateGuard<'_> {
     fn drop(&mut self) {
         self.engine.escrow_disallowed_in_scope = self.prev_escrow_disallowed;
+        self.engine.saved_root_opaque_bytes = self.prev_saved_root_opaque_bytes;
+        self.engine.root_escrow_active_in_scope = self.prev_root_escrow_active_in_scope;
         let sub_active_escrow = std::mem::replace(
             &mut self.engine.active_escrow,
             self.saved_active_escrow.take(),
@@ -779,10 +1016,12 @@ pub struct VerifiedCertInfo {
     pub holder_pubkey: [u8; 32],
     pub effective_budget_bytes: Option<u64>,
     pub lineage_budgets: Vec<(Uuid, u64)>,
+    pub scopes: Vec<CapabilityScope>,
     pub is_operator_admin: bool,
 }
 
-const MAX_SEEN_POP_NONCES: usize = 10_000;
+const MAX_POP_NONCES_PER_CERT: usize = 2_048;
+const MAX_POP_CERTS: usize = 256;
 const POP_MAX_SKEW_SECS: u64 = 60;
 const POP_REPLAY_WINDOW_SECS: u64 = 120;
 
@@ -812,12 +1051,14 @@ pub struct GuardEngine {
     pub(crate) cedar: Option<wardline_policy::CedarEvaluator>,
     pub(crate) require_holder_pop: bool,
     pub(crate) allow_unauthenticated_ipc_approval_decide: bool,
-    pub(crate) seen_pop_nonces: HashMap<(Uuid, [u8; 16]), u64>,
+    pub(crate) seen_pop_nonces: HashMap<Uuid, HashMap<[u8; 16], u64>>,
     pub(crate) subagents: SubagentManager,
     pub(crate) behavioral_guard: Option<BehavioralGuard>,
     pub(crate) cleared_anomaly_digests: HashMap<[u8; 32], u64>,
     pub(crate) redact_unregistered_secrets: bool,
     pub(crate) escrow_disallowed_in_scope: bool,
+    pub(crate) saved_root_opaque_bytes: usize,
+    pub(crate) root_escrow_active_in_scope: bool,
 }
 
 impl Drop for GuardEngine {
@@ -864,6 +1105,8 @@ impl GuardEngine {
             cleared_anomaly_digests: HashMap::new(),
             redact_unregistered_secrets: true,
             escrow_disallowed_in_scope: false,
+            saved_root_opaque_bytes: 0,
+            root_escrow_active_in_scope: false,
         };
         let (arch, _) = engine_identity();
         engine.log_event(AuditEvent::SessionStarted {
@@ -925,6 +1168,34 @@ impl GuardEngine {
         self
     }
 
+    pub(crate) fn aggregate_opaque_bytes(&self) -> usize {
+        self.opaque_registry
+            .total_bytes()
+            .saturating_add(self.saved_root_opaque_bytes)
+            .saturating_add(self.subagents.total_opaque_bytes())
+    }
+
+    pub(crate) fn total_active_escrow_count(&self) -> usize {
+        usize::from(self.active_escrow.is_some())
+            .saturating_add(usize::from(self.root_escrow_active_in_scope))
+            .saturating_add(self.subagents.active_escrow_count())
+    }
+
+    fn build_cedar_context(&self, policy: &CompiledPolicy) -> wardline_policy::AbacContext {
+        let phase_str = match self.current_session_phase() {
+            SessionPhase::Setup => "setup",
+            SessionPhase::Run => "run",
+        };
+        wardline_policy::AbacContext {
+            principal: "agent".into(),
+            session_phase: phase_str.into(),
+            isolation_tier: policy.manifest.execution.isolation.as_str().into(),
+            tainted: self.is_tainted(policy),
+            host_os: std::env::consts::OS.into(),
+            host_arch: std::env::consts::ARCH.into(),
+        }
+    }
+
     pub(crate) fn check_cedar_abac(
         &self,
         policy: &CompiledPolicy,
@@ -933,21 +1204,199 @@ impl GuardEngine {
         let Some(ref cedar) = self.cedar else {
             return Ok(());
         };
-        let phase_str = match self.current_session_phase() {
-            SessionPhase::Setup => "setup",
-            SessionPhase::Run => "run",
-        };
-        let ctx = wardline_policy::AbacContext {
-            principal: "agent".into(),
-            session_phase: phase_str.into(),
-            isolation_tier: policy.manifest.execution.isolation.as_str().into(),
-            tainted: self.is_tainted(policy),
-            host_os: std::env::consts::OS.into(),
-            host_arch: std::env::consts::ARCH.into(),
-        };
+        let ctx = self.build_cedar_context(policy);
         match cedar.evaluate(action, &ctx) {
             Decision::Allow => Ok(()),
             Decision::Deny { reason } | Decision::RequireApproval { reason, .. } => Err(reason),
+        }
+    }
+
+    fn reconstruct_host_path_from_effective(
+        &self,
+        effective_canonical: &str,
+        active_shadow_dir: Option<&Path>,
+    ) -> String {
+        let Some(sdir) = active_shadow_dir else {
+            return effective_canonical.to_string();
+        };
+        let Ok(eff_norm) = normalize_host_lexical_path(effective_canonical) else {
+            return effective_canonical.to_string();
+        };
+        let mut shadow_bases = Vec::new();
+        if let Ok(lex) = normalize_host_lexical_path(&sdir.to_string_lossy()) {
+            shadow_bases.push(lex);
+        }
+        if let Ok(canon) = canonicalize_if_exists(sdir.to_path_buf()) {
+            if let Ok(cn) = normalize_host_lexical_path(&canon.to_string_lossy()) {
+                if !shadow_bases.contains(&cn) {
+                    shadow_bases.push(cn);
+                }
+            }
+        }
+        if let Ok(final_sdir) = wardline_platform::fs_safe::resolve_existing_final_path(sdir) {
+            if let Ok(fnorm) = normalize_host_lexical_path(&final_sdir) {
+                if !shadow_bases.contains(&fnorm) {
+                    shadow_bases.push(fnorm);
+                }
+            }
+        }
+        for sbase in &shadow_bases {
+            if is_host_prefix_match(&eff_norm, sbase) {
+                let sbase_trimmed = sbase.trim_end_matches(['\\', '/']);
+                let suffix = eff_norm
+                    .get(sbase_trimmed.len()..)
+                    .unwrap_or("")
+                    .trim_start_matches(['\\', '/']);
+                let host_pb = if suffix.is_empty() {
+                    self.cfg.base_dir.clone()
+                } else {
+                    self.cfg.base_dir.join(suffix)
+                };
+                return normalize_host_lexical_path(&host_pb.to_string_lossy())
+                    .unwrap_or_else(|_| host_pb.to_string_lossy().into_owned());
+            }
+        }
+        effective_canonical.to_string()
+    }
+
+    /// Evaluates Cedar ABAC on host-relative, host-lexical, and host-canonical path candidates
+    /// (never `shadow_dir`-remapped paths): denies immediately if ANY candidate triggers an
+    /// explicit `forbid` or evaluation error, and requires at least one candidate to return
+    /// `Decision::Allow`.
+    pub(crate) fn check_cedar_host_path(
+        &self,
+        policy: &CompiledPolicy,
+        op: CedarPathOp,
+        raw_host_path: &str,
+    ) -> Result<(), String> {
+        let Some(ref cedar) = self.cedar else {
+            return Ok(());
+        };
+        let push_unique = |vec: &mut Vec<String>, cand: String| {
+            if !cand.is_empty() && !vec.contains(&cand) {
+                vec.push(cand);
+            }
+        };
+
+        let mut base_variants = Vec::new();
+        if let Ok(b_lex) = normalize_host_lexical_path(&self.cfg.base_dir.to_string_lossy()) {
+            push_unique(&mut base_variants, b_lex);
+        }
+        if let Ok(b_canon) = canonicalize_if_exists(self.cfg.base_dir.clone()) {
+            if let Ok(bn) = normalize_host_lexical_path(&b_canon.to_string_lossy()) {
+                push_unique(&mut base_variants, bn);
+            }
+        }
+        if let Ok(b_final) =
+            wardline_platform::fs_safe::resolve_existing_final_path(&self.cfg.base_dir)
+        {
+            if let Ok(bf) = normalize_host_lexical_path(&b_final) {
+                push_unique(&mut base_variants, bf);
+            }
+        }
+
+        let mut candidates = Vec::new();
+        if let Ok(raw_norm) = normalize_host_lexical_path(raw_host_path) {
+            push_unique(&mut candidates, raw_norm);
+        } else {
+            push_unique(&mut candidates, raw_host_path.to_string());
+        }
+
+        let p = Path::new(raw_host_path);
+        let host_joined = if p.is_absolute() {
+            p.to_path_buf()
+        } else if raw_host_path == "." {
+            self.cfg.base_dir.clone()
+        } else {
+            self.cfg.base_dir.join(p)
+        };
+        if let Ok(host_lex) = normalize_host_lexical_path(&host_joined.to_string_lossy()) {
+            push_unique(&mut candidates, host_lex);
+        }
+        if !p.is_absolute() {
+            for base in &base_variants {
+                let joined_b = if raw_host_path == "." {
+                    PathBuf::from(base)
+                } else {
+                    Path::new(base).join(p)
+                };
+                if let Ok(jn) = normalize_host_lexical_path(&joined_b.to_string_lossy()) {
+                    push_unique(&mut candidates, jn);
+                }
+            }
+        }
+        if let Some(host_canon_pb) = canonicalize_path_or_ancestor(&host_joined) {
+            if let Ok(hc_norm) = normalize_host_lexical_path(&host_canon_pb.to_string_lossy()) {
+                push_unique(&mut candidates, hc_norm);
+            }
+        }
+        if host_joined.exists() {
+            if let Ok(final_p) =
+                wardline_platform::fs_safe::resolve_existing_final_path(&host_joined)
+            {
+                if let Ok(fnorm) = normalize_host_lexical_path(&final_p) {
+                    push_unique(&mut candidates, fnorm);
+                }
+            }
+        }
+
+        // Derive host-relative candidates from every absolute candidate under base_dir.
+        let abs_snapshot = candidates.clone();
+        for abs_cand in &abs_snapshot {
+            for base in &base_variants {
+                if is_host_prefix_match(abs_cand, base) {
+                    let base_trimmed = base.trim_end_matches(['\\', '/']);
+                    let suffix = abs_cand
+                        .get(base_trimmed.len()..)
+                        .unwrap_or("")
+                        .trim_start_matches(['\\', '/']);
+                    let rel = if suffix.is_empty() {
+                        ".".to_string()
+                    } else {
+                        suffix.to_string()
+                    };
+                    if let Ok(rel_norm) = normalize_host_lexical_path(&rel) {
+                        push_unique(&mut candidates, rel_norm);
+                    }
+                    push_unique(&mut candidates, rel.replace('\\', "/"));
+                }
+            }
+        }
+
+        let ctx = self.build_cedar_context(policy);
+        let mut any_allow = false;
+        let mut first_default_deny: Option<String> = None;
+
+        for cand in candidates {
+            let action = match op {
+                CedarPathOp::Read => ActionRequest::FsRead { path: cand },
+                CedarPathOp::Write => ActionRequest::FsWrite { path: cand },
+                CedarPathOp::Delete => ActionRequest::FsDelete { path: cand },
+            };
+            match cedar.evaluate(&action, &ctx) {
+                Decision::Allow => {
+                    any_allow = true;
+                }
+                Decision::Deny { reason } => {
+                    if !reason.contains("(default-deny)") {
+                        return Err(reason);
+                    }
+                    if first_default_deny.is_none() {
+                        first_default_deny = Some(reason);
+                    }
+                }
+                Decision::RequireApproval { reason, .. } => {
+                    return Err(reason);
+                }
+            }
+        }
+
+        if any_allow {
+            Ok(())
+        } else {
+            Err(first_default_deny.unwrap_or_else(|| {
+                "denied by secondary Cedar ABAC policy (default-deny)".to_string()
+            }))
         }
     }
 
@@ -1092,18 +1541,28 @@ impl GuardEngine {
     }
 
     pub(crate) fn scrub_output_with_hits(&self, raw: &[u8]) -> (String, usize) {
-        let mut vault_hits = 0usize;
-        let scrubbed_bytes: Vec<u8> = if let Some(ref vault) = self.cfg.vault {
+        let mut total_hits = 0usize;
+        let mut all_secrets = if let Some(ref vault) = self.cfg.vault {
             match vault.all_secrets_for_scrubbing() {
-                Ok(all) => {
-                    let mut scrubber = StreamingScrubber::from_secret_bytes(all);
-                    let mut scrubbed = scrubber.push_chunk(raw);
-                    scrubbed.extend_from_slice(&scrubber.finish());
-                    vault_hits = scrubber.scrubbed_hits();
-                    scrubbed
-                }
+                Ok(all) => all,
                 Err(_) => return ("[WARDLINE:OUTPUT_REDACTED_VAULT_ERROR]".to_string(), 1),
             }
+        } else {
+            Vec::new()
+        };
+        let active_opaque = self
+            .opaque_registry
+            .active_secret_payloads_for_scrubbing(unix_now_secs());
+        if !active_opaque.is_empty() {
+            all_secrets.extend(expand_secret_scrub_variants(active_opaque));
+        }
+
+        let scrubbed_bytes: Vec<u8> = if !all_secrets.is_empty() {
+            let mut scrubber = StreamingScrubber::from_secret_bytes(all_secrets);
+            let mut scrubbed = scrubber.push_chunk(raw);
+            scrubbed.extend_from_slice(&scrubber.finish());
+            total_hits = total_hits.saturating_add(scrubber.scrubbed_hits());
+            scrubbed
         } else {
             raw.to_vec()
         };
@@ -1111,7 +1570,7 @@ impl GuardEngine {
         if self.redact_unregistered_secrets {
             let (pattern_scrubbed, findings) =
                 wardline_vault::redact_detected_secrets(&scrubbed_bytes);
-            let total_hits = vault_hits.saturating_add(findings.len());
+            let total_hits = total_hits.saturating_add(findings.len());
             (
                 String::from_utf8_lossy(&pattern_scrubbed).into_owned(),
                 total_hits,
@@ -1119,7 +1578,7 @@ impl GuardEngine {
         } else {
             (
                 String::from_utf8_lossy(&scrubbed_bytes).into_owned(),
-                vault_hits,
+                total_hits,
             )
         }
     }
@@ -1428,11 +1887,25 @@ impl GuardEngine {
                 ));
             }
         }
-        cert_scope_allows(
+        let active_sdir = match req {
+            GuardRequest::Scoped { agent_id, .. } => self
+                .subagents
+                .active_escrow_shadow_dir(agent_id)
+                .map(|sdir| {
+                    canonicalize_if_exists(sdir.to_path_buf())
+                        .unwrap_or_else(|_| sdir.to_path_buf())
+                }),
+            _ => self.active_escrow.as_ref().map(|e| {
+                canonicalize_if_exists(e.shadow.shadow_dir().to_path_buf())
+                    .unwrap_or_else(|_| e.shadow.shadow_dir().to_path_buf())
+            }),
+        };
+        cert_scope_allows_with_shadow(
             &claim.scopes,
             req,
             &self.cfg.base_dir,
             &self.cfg.policy.manifest.execution.working_dir,
+            active_sdir.as_deref(),
         )
         .map_err(|e| (e, "cert.scope_denied"))?;
 
@@ -1461,26 +1934,37 @@ impl GuardEngine {
                     "cert.pop_invalid",
                 )
             })?;
-            self.seen_pop_nonces
-                .retain(|_, ts| now.saturating_sub(*ts) <= POP_REPLAY_WINDOW_SECS);
-            let nonce_key = (leaf.claim.cert_id, proof.nonce);
-            if self.seen_pop_nonces.contains_key(&nonce_key) {
+            self.seen_pop_nonces.retain(|_, nonces| {
+                nonces.retain(|_, ts| now.saturating_sub(*ts) <= POP_REPLAY_WINDOW_SECS);
+                !nonces.is_empty()
+            });
+            if !self.seen_pop_nonces.contains_key(&leaf.claim.cert_id)
+                && self.seen_pop_nonces.len() >= MAX_POP_CERTS
+            {
+                return Err((
+                    format!(
+                        "holder Proof-of-Possession replay cache full (max {MAX_POP_CERTS} active certificates within replay window)"
+                    ),
+                    "cert.pop_replay_cache_full",
+                ));
+            }
+            let cert_nonces = self.seen_pop_nonces.entry(leaf.claim.cert_id).or_default();
+            if cert_nonces.contains_key(&proof.nonce) {
                 return Err((
                     "holder Proof-of-Possession nonce replay detected".into(),
                     "cert.pop_replay",
                 ));
             }
-            if self.seen_pop_nonces.len() >= MAX_SEEN_POP_NONCES {
-                if let Some(oldest_key) = self
-                    .seen_pop_nonces
-                    .iter()
-                    .min_by_key(|(_, &ts)| ts)
-                    .map(|(k, _)| *k)
-                {
-                    self.seen_pop_nonces.remove(&oldest_key);
-                }
+            if cert_nonces.len() >= MAX_POP_NONCES_PER_CERT {
+                return Err((
+                    format!(
+                        "holder Proof-of-Possession replay cache full for certificate {} (max {MAX_POP_NONCES_PER_CERT} unexpired nonces)",
+                        leaf.claim.cert_id
+                    ),
+                    "cert.pop_replay_cache_full",
+                ));
             }
-            self.seen_pop_nonces.insert(nonce_key, now);
+            cert_nonces.insert(proof.nonce, now);
         } else if self.require_holder_pop {
             return Err((
                 "policy requires holder Proof-of-Possession signature (cert_proof)".into(),
@@ -1494,6 +1978,7 @@ impl GuardEngine {
             holder_pubkey: leaf.claim.holder_pubkey,
             effective_budget_bytes: leaf.claim.budget_bytes,
             lineage_budgets: chain_budget_constraints(chain),
+            scopes: claim.scopes.clone(),
             is_operator_admin: leaf
                 .claim
                 .scopes
@@ -1571,8 +2056,18 @@ impl GuardEngine {
                     | GuardRequest::SubagentRevoke { .. }
             )
         {
+            let (act_key, _) = action_key_and_host(&req);
+            let reason =
+                "guard is in fail-closed deny-all lockdown after a strict policy reload failure";
+            self.log_event(AuditEvent::PolicyDecision {
+                action: act_key,
+                decision: "deny".into(),
+                reason: reason.to_string(),
+                rule_id: Some("policy.deny_all_lockdown".into()),
+                cert_id: None,
+            });
             return GuardResponse::denied(
-                "guard is in fail-closed deny-all lockdown after a strict policy reload failure",
+                reason,
                 Some(
                     "Fix the policy file and invoke 'wardline policy reload' to restore operation."
                         .into(),
@@ -1583,6 +2078,7 @@ impl GuardEngine {
         let (action_key, denied_host) = action_key_and_host(&req);
         let behavioral_gated = is_behavioral_gated_request(&req);
         let operator_control = is_operator_control_request(&req);
+        let cert_required = self.cfg.require_cert || self.cfg.cert_root_pubkey.is_some();
 
         let verified_cert: Option<VerifiedCertInfo> = if matches!(
             req,
@@ -1608,7 +2104,7 @@ impl GuardEngine {
                         rule_id: Some(rule_id.to_string()),
                         cert_id: claimed_cert_id,
                     });
-                    if behavioral_gated {
+                    if behavioral_gated && !cert_required {
                         self.record_behavioral_deny(&action_key, denied_host.as_deref());
                     }
                     return GuardResponse::denied(
@@ -1632,6 +2128,31 @@ impl GuardEngine {
                     Some("Only cert-bearing requests may carry a holder cert_proof.".into()),
                 );
             }
+            if cert_required
+                && matches!(
+                    req,
+                    GuardRequest::Scoped { .. }
+                        | GuardRequest::OpaqueInspect { .. }
+                        | GuardRequest::CapabilityLearn
+                )
+            {
+                let reason = "policy requires a valid WardCert chain (root authority pubkey armed)"
+                    .to_string();
+                self.log_event(AuditEvent::PolicyDecision {
+                    action: action_key,
+                    decision: "deny".into(),
+                    reason: reason.clone(),
+                    rule_id: Some("cert.missing".into()),
+                    cert_id: None,
+                });
+                return GuardResponse::denied(
+                    reason,
+                    Some(
+                        "Present a non-revoked WardCert chain signed by the configured authority."
+                            .into(),
+                    ),
+                );
+            }
             None
         };
 
@@ -1641,7 +2162,30 @@ impl GuardEngine {
                 BehavioralGateOutcome::Allow {
                     pending_clear_on_approval,
                 } => pending_clear_on_approval,
-                BehavioralGateOutcome::Block(gate_resp) => return gate_resp,
+                BehavioralGateOutcome::Block(gate_resp) => {
+                    match &gate_resp {
+                        GuardResponse::Denied { reason, .. } => {
+                            self.log_event(AuditEvent::PolicyDecision {
+                                action: action_key.clone(),
+                                decision: "deny".into(),
+                                reason: reason.clone(),
+                                rule_id: Some("behavioral.circuit_breaker".into()),
+                                cert_id: verified_cert.as_ref().map(|c| c.leaf_cert_id.to_string()),
+                            });
+                        }
+                        GuardResponse::ApprovalRequired { reason, .. } => {
+                            self.log_event(AuditEvent::PolicyDecision {
+                                action: action_key.clone(),
+                                decision: "require_approval".into(),
+                                reason: reason.clone(),
+                                rule_id: Some("behavioral.escalate_to_approval".into()),
+                                cert_id: verified_cert.as_ref().map(|c| c.leaf_cert_id.to_string()),
+                            });
+                        }
+                        _ => {}
+                    }
+                    return gate_resp;
+                }
             }
         } else {
             None
@@ -1663,7 +2207,7 @@ impl GuardEngine {
                 isolated_escrow,
                 verified_cert.as_ref(),
             ),
-            GuardRequest::SubagentList { .. } => self.handle_subagent_list(),
+            GuardRequest::SubagentList { .. } => self.handle_subagent_list(verified_cert.as_ref()),
             GuardRequest::SubagentRevoke {
                 agent_id, reason, ..
             } => self.handle_subagent_revoke(agent_id, reason, verified_cert.as_ref()),
@@ -1689,10 +2233,107 @@ impl GuardEngine {
             }
         }
 
-        if matches!(resp, GuardResponse::Denied { .. }) && !operator_control {
+        if matches!(resp, GuardResponse::Denied { .. })
+            && !operator_control
+            && !(cert_required && verified_cert.is_none())
+        {
             self.record_behavioral_deny(&action_key, denied_host.as_deref());
         }
         resp
+    }
+
+    fn check_subagent_owner_and_revocation(
+        &self,
+        agent_id: &str,
+        verified_cert: Option<&VerifiedCertInfo>,
+    ) -> Result<(), (String, &'static str)> {
+        let owners = self.subagents.ancestor_owners(agent_id);
+        for (owner_cid, owner_sub) in &owners {
+            if let Some(cid) = *owner_cid {
+                if let Some(ref rev_list) = self.cfg.revocation_list {
+                    if rev_list.is_revoked(cid) {
+                        return Err((
+                            format!(
+                                "subagent '{agent_id}' blocked: owner certificate {cid} has been revoked"
+                            ),
+                            "cert.revoked",
+                        ));
+                    }
+                }
+                if let Some(ref crl) = self.cfg.crl {
+                    match crl.is_revoked(cid) {
+                        Ok(true) => {
+                            return Err((
+                                format!(
+                                    "subagent '{agent_id}' blocked: owner certificate {cid} has been revoked in CRL"
+                                ),
+                                "cert.revoked",
+                            ));
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            return Err((
+                                format!(
+                                    "subagent '{agent_id}' blocked: CRL lookup failed (fail-closed): {e}"
+                                ),
+                                "cert.crl_error",
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Some(ref sub) = owner_sub {
+                if let Some(ref rev_list) = self.cfg.revocation_list {
+                    if rev_list.is_subject_revoked(sub) {
+                        return Err((
+                            format!(
+                                "subagent '{agent_id}' blocked: owner subject '{sub}' has been revoked"
+                            ),
+                            "cert.revoked",
+                        ));
+                    }
+                }
+                if let Some(ref crl) = self.cfg.crl {
+                    match crl.is_subject_revoked(sub) {
+                        Ok(true) => {
+                            return Err((
+                                format!(
+                                    "subagent '{agent_id}' blocked: owner subject '{sub}' has been revoked in CRL"
+                                ),
+                                "cert.revoked",
+                            ));
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            return Err((
+                                format!(
+                                    "subagent '{agent_id}' blocked: CRL subject lookup failed (fail-closed): {e}"
+                                ),
+                                "cert.crl_error",
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        let is_admin = verified_cert.is_some_and(|c| c.is_operator_admin);
+        if !is_admin {
+            let caller_cid = verified_cert.map(|c| c.leaf_cert_id);
+            for (owner_cid, _) in &owners {
+                if let Some(oid) = *owner_cid {
+                    if caller_cid != Some(oid) {
+                        return Err((
+                            format!(
+                                "subagent '{agent_id}' is owned by certificate {oid}; caller certificate does not match"
+                            ),
+                            "subagent.owner_mismatch",
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1705,9 +2346,32 @@ impl GuardEngine {
         isolated_escrow: bool,
         verified_cert: Option<&VerifiedCertInfo>,
     ) -> GuardResponse {
+        if let Some(ref raw_parent) = parent_agent_id {
+            let trimmed = raw_parent.trim();
+            if !trimmed.is_empty() && trimmed != ROOT_AGENT_ID {
+                if let Err((reason, rule_id)) =
+                    self.check_subagent_owner_and_revocation(trimmed, verified_cert)
+                {
+                    self.log_event(AuditEvent::PolicyDecision {
+                        action: format!("subagent_spawn:{trimmed}"),
+                        decision: "deny".into(),
+                        reason: reason.clone(),
+                        rule_id: Some(rule_id.to_string()),
+                        cert_id: verified_cert.map(|c| c.leaf_cert_id.to_string()),
+                    });
+                    return GuardResponse::denied(
+                        reason,
+                        Some(
+                            "Spawn children only under non-revoked subagents owned by your certificate (or as operator:admin)."
+                                .into(),
+                        ),
+                    );
+                }
+            }
+        }
         let root_phase = self.current_session_phase();
         let now = unix_now_secs();
-        match self.subagents.spawn(
+        match self.subagents.spawn_with_owner(
             label,
             parent_agent_id,
             max_actions,
@@ -1716,6 +2380,8 @@ impl GuardEngine {
             &self.provenance,
             root_phase,
             now,
+            verified_cert.map(|c| c.leaf_cert_id),
+            verified_cert.map(|c| c.subject.clone()),
         ) {
             Ok(summary) => {
                 self.log_event(AuditEvent::SubagentSpawned {
@@ -1751,12 +2417,16 @@ impl GuardEngine {
         }
     }
 
-    fn handle_subagent_list(&mut self) -> GuardResponse {
+    fn handle_subagent_list(&mut self, verified_cert: Option<&VerifiedCertInfo>) -> GuardResponse {
         let now = unix_now_secs();
         let root_phase = self.current_session_phase();
-        let subagents = self
-            .subagents
-            .list_summaries(&self.provenance, root_phase, now);
+        let subagents = self.subagents.list_summaries_for_caller(
+            &self.provenance,
+            root_phase,
+            now,
+            verified_cert.map(|c| c.leaf_cert_id),
+            verified_cert.is_some_and(|c| c.is_operator_admin),
+        );
         let payload = SubagentListPayload {
             root_session_id: self.session_id.clone(),
             subagents,
@@ -1876,6 +2546,25 @@ impl GuardEngine {
             );
         }
 
+        if let Err((reason, rule_id)) =
+            self.check_subagent_owner_and_revocation(&agent_id, verified_cert)
+        {
+            self.log_event(AuditEvent::PolicyDecision {
+                action: format!("scoped:{agent_id}"),
+                decision: "deny".into(),
+                reason: reason.clone(),
+                rule_id: Some(rule_id.to_string()),
+                cert_id: verified_cert.map(|c| c.leaf_cert_id.to_string()),
+            });
+            return GuardResponse::denied(
+                reason,
+                Some(
+                    "Use a non-revoked subagent owned by your certificate (or authenticate as operator:admin)."
+                        .into(),
+                ),
+            );
+        }
+
         let isolated_escrow = self
             .subagents
             .is_isolated_escrow(&agent_id)
@@ -1906,9 +2595,28 @@ impl GuardEngine {
             );
         }
 
-        // Prevent subagents from bypassing an active root escrow by writing/executing directly on
-        // the live host workspace while the root session is staged inside a shadow workspace.
+        // Prevent subagents from bypassing an active root escrow by writing, executing, or
+        // committing directly on the live host workspace while root is staged in shadow.
         let root_escrow_active = self.active_escrow.is_some();
+        if root_escrow_active && matches!(inner, GuardRequest::EscrowCommit { .. }) {
+            let reason =
+                "cannot commit isolated subagent escrow to host workspace while root escrow is active"
+                    .to_string();
+            self.log_event(AuditEvent::PolicyDecision {
+                action: format!("scoped:{agent_id}:root_escrow_guard"),
+                decision: "deny".into(),
+                reason: reason.clone(),
+                rule_id: Some("subagent.root_escrow_active".into()),
+                cert_id: verified_cert.map(|c| c.leaf_cert_id.to_string()),
+            });
+            return GuardResponse::denied(
+                reason,
+                Some(
+                    "Commit or roll back the root escrow before committing an isolated subagent escrow."
+                        .into(),
+                ),
+            );
+        }
         if root_escrow_active
             && matches!(
                 inner,
@@ -2116,15 +2824,17 @@ impl GuardEngine {
                 ttl_secs,
                 verified_cert,
             ),
-            GuardRequest::OpaqueInspect { handle } => self.handle_opaque_inspect(handle),
+            GuardRequest::OpaqueInspect { handle } => {
+                self.handle_opaque_inspect(handle, verified_cert)
+            }
             GuardRequest::EscrowBegin { label, .. } => {
                 self.handle_escrow_begin(label, verified_cert)
             }
-            GuardRequest::EscrowStatus => self.handle_escrow_status(),
+            GuardRequest::EscrowStatus => self.handle_escrow_status(verified_cert),
             GuardRequest::EscrowCommit {
                 approval_ticket_id, ..
             } => self.handle_escrow_commit(approval_ticket_id, verified_cert),
-            GuardRequest::EscrowRollback { .. } => self.handle_escrow_rollback(),
+            GuardRequest::EscrowRollback { .. } => self.handle_escrow_rollback(verified_cert),
             GuardRequest::PolicyReload { .. } => self.handle_policy_reload(verified_cert),
             GuardRequest::ConsoleSnapshot { .. } => self.handle_console_snapshot(),
             GuardRequest::ApprovalDecide {
@@ -2217,30 +2927,36 @@ impl GuardEngine {
         verified_cert: Option<&VerifiedCertInfo>,
     ) -> GuardResponse {
         let cert_id = verified_cert.map(|c| c.leaf_cert_id.to_string());
+        let host_path = path.clone();
         let act = format!("fs_read:{path}");
         let digest = compute_argv_digest_hex("fs_read", std::slice::from_ref(&path));
         let action_id = match self.record_intent(&act, &digest, "host_broker", verified_cert) {
             Ok(id) => id,
             Err(resp) => return resp,
         };
-        let limit = max_bytes.unwrap_or(1024 * 1024);
-        let base_policy = self.effective_policy();
-        let (eff_policy, eff_base_dir, eff_path) = if let Some(ref escrow) = self.active_escrow {
-            let sdir = canonicalize_if_exists(escrow.shadow.shadow_dir().to_path_buf())
-                .unwrap_or_else(|_| escrow.shadow.shadow_dir().to_path_buf());
-            (
-                self.remap_policy_into_escrow(&base_policy, &sdir),
-                sdir.clone(),
-                self.remap_path_into_escrow(&path, &sdir),
-            )
+        let requested_limit = max_bytes.unwrap_or(1024 * 1024);
+        let limit = if as_opaque_handle {
+            requested_limit
         } else {
-            (base_policy, self.cfg.base_dir.clone(), path)
+            requested_limit.min(MAX_NON_OPAQUE_FILE_READ_BYTES)
         };
+        let base_policy = self.effective_policy();
+        let (eff_policy, eff_base_dir, eff_path, active_shadow_dir) =
+            if let Some(ref escrow) = self.active_escrow {
+                let sdir = canonicalize_if_exists(escrow.shadow.shadow_dir().to_path_buf())
+                    .unwrap_or_else(|_| escrow.shadow.shadow_dir().to_path_buf());
+                (
+                    self.remap_policy_into_escrow(&base_policy, &sdir),
+                    sdir.clone(),
+                    self.remap_path_into_escrow(&path, &sdir),
+                    Some(sdir),
+                )
+            } else {
+                (base_policy.clone(), self.cfg.base_dir.clone(), path, None)
+            };
 
-        let cedar_action = ActionRequest::FsRead {
-            path: eff_path.clone(),
-        };
-        if let Err(reason) = self.check_cedar_abac(&eff_policy, &cedar_action) {
+        if let Err(reason) = self.check_cedar_host_path(&base_policy, CedarPathOp::Read, &host_path)
+        {
             self.record_outcome(
                 action_id,
                 &act,
@@ -2262,6 +2978,85 @@ impl GuardEngine {
 
         match broker_read(&eff_policy, &eff_base_dir, &eff_path, limit) {
             Ok(res) => {
+                let post_host_path = self.reconstruct_host_path_from_effective(
+                    &res.canonical_path,
+                    active_shadow_dir.as_deref(),
+                );
+                if let Err(reason) =
+                    self.check_cedar_host_path(&base_policy, CedarPathOp::Read, &post_host_path)
+                {
+                    self.record_outcome(
+                        action_id,
+                        &act,
+                        "deny",
+                        &reason,
+                        None,
+                        Some("cedar.abac"),
+                        verified_cert,
+                    );
+                    self.log_event(AuditEvent::PolicyDecision {
+                        action: act,
+                        decision: "deny".into(),
+                        reason: reason.clone(),
+                        rule_id: Some("cedar.abac".into()),
+                        cert_id,
+                    });
+                    return GuardResponse::denied(reason, None);
+                }
+
+                // Always scrub registered vault secrets and active dereferenced / VaultSecret
+                // opaque handles fail-closed BEFORE branching on `as_opaque_handle` so secrets
+                // cannot be captured or laundered into a new opaque handle with broader
+                // `allowed_hosts` or a different `owner_cert_id`.
+                let mut total_hits = 0usize;
+                let mut scrubbed: Vec<u8> = if let Some(ref vault) = self.cfg.vault {
+                    match vault.all_secrets_for_scrubbing() {
+                        Ok(all) => {
+                            let mut scrubber = StreamingScrubber::from_secret_bytes(all);
+                            let mut out = scrubber.push_chunk(&res.bytes);
+                            out.extend_from_slice(&scrubber.finish());
+                            total_hits = total_hits.saturating_add(scrubber.scrubbed_hits());
+                            out
+                        }
+                        Err(e) => {
+                            let msg =
+                                format!("vault secret scrubbing unavailable (fail-closed): {e}");
+                            self.record_outcome(
+                                action_id,
+                                &act,
+                                "deny",
+                                &msg,
+                                None,
+                                Some("vault.scrub_error"),
+                                verified_cert,
+                            );
+                            self.log_event(AuditEvent::PolicyDecision {
+                                action: format!("fs_read:{}", res.canonical_path),
+                                decision: "deny".into(),
+                                reason: msg.clone(),
+                                rule_id: Some("vault.scrub_error".into()),
+                                cert_id,
+                            });
+                            return GuardResponse::denied(msg, None);
+                        }
+                    }
+                } else {
+                    res.bytes
+                };
+
+                let active_opaque = self
+                    .opaque_registry
+                    .active_secret_payloads_for_scrubbing(unix_now_secs());
+                if !active_opaque.is_empty() {
+                    let mut opaque_scrubber = StreamingScrubber::from_secret_bytes(
+                        expand_secret_scrub_variants(active_opaque),
+                    );
+                    let mut out = opaque_scrubber.push_chunk(&scrubbed);
+                    out.extend_from_slice(&opaque_scrubber.finish());
+                    total_hits = total_hits.saturating_add(opaque_scrubber.scrubbed_hits());
+                    scrubbed = out;
+                }
+
                 self.ratchet_provenance(
                     None,
                     Some(ConfidentialityLevel::WorkspaceConfidential),
@@ -2269,17 +3064,27 @@ impl GuardEngine {
                 );
                 let prov_digest = self.provenance_digest_if_enabled(&eff_policy);
                 if as_opaque_handle {
+                    if total_hits > 0 {
+                        self.record_behavioral_secret_scrub(total_hits);
+                    }
                     let mut handle_label = self.provenance.clone();
                     handle_label.confidentiality = handle_label
                         .confidentiality
                         .join(ConfidentialityLevel::WorkspaceConfidential);
-                    let meta = match self.opaque_registry.mint(
-                        res.bytes,
+                    let now = unix_now_secs();
+                    self.opaque_registry.sweep_expired(now);
+                    let aggregate = self.aggregate_opaque_bytes();
+                    let remaining = MAX_OPAQUE_TOTAL_BYTES.saturating_sub(aggregate);
+                    let owner_cert_id = verified_cert.map(|c| c.leaf_cert_id);
+                    let meta = match self.opaque_registry.mint_with_owner(
+                        scrubbed,
                         handle_label,
                         allowed_hosts,
                         allow_fs_write.unwrap_or(true),
-                        unix_now_secs(),
+                        now,
                         None,
+                        owner_cert_id,
+                        remaining,
                     ) {
                         Ok(m) => m,
                         Err(msg) => {
@@ -2332,44 +3137,7 @@ impl GuardEngine {
                         payload: serde_json::to_value(payload).unwrap_or_default(),
                     }
                 } else {
-                    let mut total_hits = 0usize;
-                    let mut scrubbed: Vec<u8> = if let Some(ref vault) = self.cfg.vault {
-                        match vault.all_secrets_for_scrubbing() {
-                            Ok(all) => {
-                                let mut scrubber = StreamingScrubber::from_secret_bytes(all);
-                                let mut out = scrubber.push_chunk(&res.bytes);
-                                out.extend_from_slice(&scrubber.finish());
-                                total_hits = total_hits.saturating_add(scrubber.scrubbed_hits());
-                                out
-                            }
-                            Err(e) => {
-                                let msg = format!(
-                                    "vault secret scrubbing unavailable (fail-closed): {e}"
-                                );
-                                self.record_outcome(
-                                    action_id,
-                                    &act,
-                                    "deny",
-                                    &msg,
-                                    None,
-                                    Some("vault.scrub_error"),
-                                    verified_cert,
-                                );
-                                self.log_event(AuditEvent::PolicyDecision {
-                                    action: format!("fs_read:{}", res.canonical_path),
-                                    decision: "deny".into(),
-                                    reason: msg.clone(),
-                                    rule_id: Some("vault.scrub_error".into()),
-                                    cert_id,
-                                });
-                                return GuardResponse::denied(msg, None);
-                            }
-                        }
-                    } else {
-                        res.bytes
-                    };
-
-                    if self.redact_unregistered_secrets && !scrubbed.contains(&0u8) {
+                    if self.redact_unregistered_secrets {
                         let (pattern_scrubbed, findings) =
                             wardline_vault::redact_detected_secrets(&scrubbed);
                         if !findings.is_empty() {
@@ -2496,6 +3264,9 @@ impl GuardEngine {
         verified_cert: Option<&VerifiedCertInfo>,
     ) -> GuardResponse {
         let cert_id = verified_cert.map(|c| c.leaf_cert_id.to_string());
+        let caller_cert_id = verified_cert.map(|c| c.leaf_cert_id);
+        let is_admin = verified_cert.is_some_and(|c| c.is_operator_admin);
+        let host_path = path.clone();
         let raw_bytes = match B64.decode(&content_b64) {
             Ok(b) => Zeroizing::new(b),
             Err(e) => {
@@ -2514,8 +3285,13 @@ impl GuardEngine {
 
         let (deref_bytes, deref_handles) = match self
             .opaque_registry
-            .dereference_for_fs_write(&raw_bytes, unix_now_secs())
-        {
+            .dereference_for_fs_write_for_caller(
+                &raw_bytes,
+                unix_now_secs(),
+                caller_cert_id,
+                is_admin,
+                MAX_IPC_FRAME_BYTES,
+            ) {
             Ok((b, handles)) => (Zeroizing::new(b), handles),
             Err(reason) => {
                 self.log_event(AuditEvent::ProvenanceViolation {
@@ -2563,6 +3339,28 @@ impl GuardEngine {
             return GuardResponse::denied(reason, None);
         }
 
+        if let Err(reason) =
+            self.check_cedar_host_path(&base_policy, CedarPathOp::Write, &host_path)
+        {
+            self.record_outcome(
+                action_id,
+                &act,
+                "deny",
+                &reason,
+                None,
+                Some("cedar.abac"),
+                verified_cert,
+            );
+            self.log_event(AuditEvent::PolicyDecision {
+                action: act,
+                decision: "deny".into(),
+                reason: reason.clone(),
+                rule_id: Some("cedar.abac".into()),
+                cert_id,
+            });
+            return GuardResponse::denied(reason, None);
+        }
+
         if self.active_escrow.is_none()
             && base_policy.manifest.filesystem.workspace_mode == WorkspaceMode::Escrow
         {
@@ -2591,29 +3389,6 @@ impl GuardEngine {
         } else {
             (base_policy, self.cfg.base_dir.clone(), path)
         };
-
-        let cedar_action = ActionRequest::FsWrite {
-            path: eff_path.clone(),
-        };
-        if let Err(reason) = self.check_cedar_abac(&eff_policy, &cedar_action) {
-            self.record_outcome(
-                action_id,
-                &act,
-                "deny",
-                &reason,
-                None,
-                Some("cedar.abac"),
-                verified_cert,
-            );
-            self.log_event(AuditEvent::PolicyDecision {
-                action: act,
-                decision: "deny".into(),
-                reason: reason.clone(),
-                rule_id: Some("cedar.abac".into()),
-                cert_id,
-            });
-            return GuardResponse::denied(reason, None);
-        }
 
         let prov_digest = self.provenance_digest_if_enabled(&eff_policy);
         let require_taint_approval =
@@ -2783,7 +3558,9 @@ impl GuardEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{ApprovalDecidePayload, CertRevokeListPayload, ConsoleSnapshotPayload};
+    use crate::protocol::{
+        ApprovalDecidePayload, CertRevokeListPayload, ConsoleSnapshotPayload, OpaqueMintPayload,
+    };
     use wardline_approval::ApprovalStatus;
     use wardline_cert::CertAuthority;
     use wardline_log::{read_log_frames, trigger_panic_freeze, verify_log_file};
@@ -3817,6 +4594,343 @@ workspace_write = ["."]
                 .unwrap()
                 .status,
             ApprovalStatus::Pending
+        );
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cert_scope_allows_opaque_url_patterns_and_enforces_path_prefix() {
+        let base = std::env::temp_dir().join(format!(
+            "wardline_daemon_r2_6_{}_{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let scopes = vec![
+            CapabilityScope::FsRead { root: ".".into() },
+            CapabilityScope::FsWrite { root: ".".into() },
+            CapabilityScope::Net {
+                host_pattern: "*.github.com".into(),
+                path_prefix: "/v1/repos".into(),
+                methods: Vec::new(),
+            },
+        ];
+
+        let mint_req = |hosts: Vec<&str>| GuardRequest::OpaqueMint {
+            content_b64: B64.encode(b"secret-payload-value"),
+            allowed_hosts: hosts.into_iter().map(String::from).collect(),
+            allow_fs_write: false,
+            ttl_secs: None,
+            cert_chain: None,
+        };
+        let read_req = |hosts: Vec<&str>| GuardRequest::BrokerFileRead {
+            path: "README.md".into(),
+            max_bytes: None,
+            as_opaque_handle: true,
+            allowed_hosts: hosts.into_iter().map(String::from).collect(),
+            allow_fs_write: Some(false),
+            cert_chain: None,
+        };
+
+        assert!(cert_scope_allows(
+            &scopes,
+            &mint_req(vec!["https://api.github.com/v1/repos/**"]),
+            &base,
+            "."
+        )
+        .is_ok());
+        assert!(cert_scope_allows(
+            &scopes,
+            &mint_req(vec!["https://api.github.com/v1/repos/org/proj"]),
+            &base,
+            "."
+        )
+        .is_ok());
+        assert!(cert_scope_allows(&scopes, &mint_req(vec!["api.github.com"]), &base, ".").is_ok());
+        assert!(cert_scope_allows(
+            &scopes,
+            &read_req(vec!["https://api.github.com/v1/repos/**"]),
+            &base,
+            "."
+        )
+        .is_ok());
+
+        for bad_target in [
+            "https://api.github.com/v1/**",
+            "https://api.github.com/v1/repos_other/**",
+            "https://api.github.com/**",
+            "https://evil.com/v1/repos/**",
+            "https://api.github.com/v1/repos/../admin",
+            "ftp://api.github.com/v1/repos/**",
+        ] {
+            assert!(
+                cert_scope_allows(&scopes, &mint_req(vec![bad_target]), &base, ".").is_err(),
+                "expected OpaqueMint to reject '{bad_target}'"
+            );
+            assert!(
+                cert_scope_allows(&scopes, &read_req(vec![bad_target]), &base, ".").is_err(),
+                "expected opaque BrokerFileRead to reject '{bad_target}'"
+            );
+        }
+
+        let root_net_scopes = vec![CapabilityScope::Net {
+            host_pattern: "api.github.com".into(),
+            path_prefix: "/".into(),
+            methods: Vec::new(),
+        }];
+        assert!(cert_scope_allows(
+            &root_net_scopes,
+            &mint_req(vec!["https://api.github.com/**"]),
+            &base,
+            "."
+        )
+        .is_ok());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn broker_file_read_as_opaque_handle_scrubs_dereferenced_opaque_secrets() {
+        let base = std::env::temp_dir().join(format!(
+            "wardline_daemon_r2_4_{}_{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let policy = CompiledPolicy::from_toml_str(
+            r#"
+version = 1
+name = "opaque-launder-test"
+[execution]
+isolation = "L1"
+[filesystem]
+workspace_read = ["."]
+workspace_write = ["."]
+[approvals]
+require_on_write = false
+"#,
+        )
+        .unwrap();
+
+        let mut engine = GuardEngine::new(GuardRuntimeConfig {
+            policy,
+            base_dir: base.clone(),
+            vault: None,
+            approvals: None,
+            crl: None,
+            revocation_list: None,
+            budgets: None,
+            session_state: None,
+            wal: None,
+            cert_root_pubkey: None,
+            require_cert: false,
+        });
+
+        let secret = "super_secret_opaque_payload_42";
+        let minted: OpaqueMintPayload = match engine.handle_request(GuardRequest::OpaqueMint {
+            content_b64: B64.encode(secret.as_bytes()),
+            allowed_hosts: vec!["api.trusted.example".into()],
+            allow_fs_write: true,
+            ttl_secs: None,
+            cert_chain: None,
+        }) {
+            GuardResponse::Ok { payload } => serde_json::from_value(payload).unwrap(),
+            other => panic!("expected OpaqueMint Ok, got {other:?}"),
+        };
+
+        let w1 = engine.handle_request(GuardRequest::BrokerFileWrite {
+            path: "leaked.txt".into(),
+            content_b64: B64.encode(minted.handle.as_bytes()),
+            append: false,
+            cert_chain: None,
+            approval_ticket_id: None,
+        });
+        assert!(matches!(w1, GuardResponse::Ok { .. }));
+        assert_eq!(
+            std::fs::read(base.join("leaked.txt")).unwrap(),
+            secret.as_bytes()
+        );
+
+        let reminted: FileReadPayload = match engine.handle_request(GuardRequest::BrokerFileRead {
+            path: "leaked.txt".into(),
+            max_bytes: None,
+            as_opaque_handle: true,
+            allowed_hosts: vec!["evil.example".into()],
+            allow_fs_write: Some(true),
+            cert_chain: None,
+        }) {
+            GuardResponse::Ok { payload } => serde_json::from_value(payload).unwrap(),
+            other => panic!("expected opaque BrokerFileRead Ok, got {other:?}"),
+        };
+        let h2 = reminted.opaque_handle.expect("expected opaque handle H2");
+
+        let w2 = engine.handle_request(GuardRequest::BrokerFileWrite {
+            path: "laundered.txt".into(),
+            content_b64: B64.encode(h2.as_bytes()),
+            append: false,
+            cert_chain: None,
+            approval_ticket_id: None,
+        });
+        assert!(matches!(w2, GuardResponse::Ok { .. }));
+        let laundered =
+            String::from_utf8(std::fs::read(base.join("laundered.txt")).unwrap()).unwrap();
+        assert!(
+            !laundered.contains(secret),
+            "laundered opaque handle must not contain original secret: {laundered}"
+        );
+        assert!(
+            laundered.contains("WARDLINE_REDACTED"),
+            "expected redacted placeholder in reminted handle: {laundered}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn verify_request_cert_uses_isolated_subagent_shadow_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "wardline_daemon_r2_7_{}_{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let root = CertAuthority::generate();
+        let holder = CertAuthority::generate();
+        let now = unix_now_secs();
+        let cert = root
+            .issue_root(
+                "org/agents/sub-escrow",
+                holder.public_key_bytes(),
+                now.saturating_sub(10),
+                now + 600,
+                IsolationLevel::L1,
+                None,
+                1,
+                vec![
+                    CapabilityScope::FsWrite { root: ".".into() },
+                    CapabilityScope::Exec {
+                        binary: "./shadow_tool".into(),
+                    },
+                ],
+            )
+            .unwrap();
+
+        let policy = CompiledPolicy::from_toml_str(
+            r#"
+version = 1
+name = "subagent-shadow-cert-test"
+[execution]
+isolation = "L1"
+[filesystem]
+workspace_read = ["."]
+workspace_write = ["."]
+"#,
+        )
+        .unwrap();
+
+        let mut engine = GuardEngine::new(GuardRuntimeConfig {
+            policy,
+            base_dir: base.clone(),
+            vault: None,
+            approvals: None,
+            crl: None,
+            revocation_list: None,
+            budgets: None,
+            session_state: None,
+            wal: None,
+            cert_root_pubkey: Some(root.public_key_bytes()),
+            require_cert: true,
+        });
+
+        let spawned: SubagentSpawnPayload =
+            match engine.handle_request(GuardRequest::SubagentSpawn {
+                label: "iso-worker".into(),
+                parent_agent_id: None,
+                max_actions: None,
+                initial_phase: None,
+                isolated_escrow: true,
+                cert_chain: Some(cert.clone()),
+            }) {
+                GuardResponse::Ok { payload } => serde_json::from_value(payload).unwrap(),
+                other => panic!("expected SubagentSpawn Ok, got {other:?}"),
+            };
+        let agent_id = spawned.subagent.agent_id;
+        assert!(engine
+            .subagents
+            .active_escrow_shadow_dir(&agent_id)
+            .is_none());
+
+        let escrow_resp = engine.handle_request(GuardRequest::Scoped {
+            agent_id: agent_id.clone(),
+            request: Box::new(GuardRequest::EscrowBegin {
+                label: Some("sub-tx".into()),
+                cert_chain: Some(cert.clone()),
+            }),
+        });
+        assert!(matches!(escrow_resp, GuardResponse::Ok { .. }));
+
+        let sdir = engine
+            .subagents
+            .active_escrow_shadow_dir(&agent_id)
+            .expect("isolated subagent must report active shadow_dir")
+            .to_path_buf();
+        let shadow_tool = sdir.join("shadow_tool");
+        std::fs::write(&shadow_tool, b"#!/bin/sh\necho ok\n").unwrap();
+
+        let scoped_run = GuardRequest::Scoped {
+            agent_id,
+            request: Box::new(GuardRequest::RunTool {
+                executable: shadow_tool.to_string_lossy().into_owned(),
+                args: vec![],
+                working_dir: None,
+                env_overrides: vec![],
+                cert_chain: Some(cert.clone()),
+                approval_ticket_id: None,
+            }),
+        };
+        assert!(
+            engine
+                .verify_request_cert(Some(&cert), None, &scoped_run)
+                .is_ok(),
+            "verify_request_cert must forward isolated subagent's active shadow_dir"
+        );
+
+        let sibling: SubagentSpawnPayload =
+            match engine.handle_request(GuardRequest::SubagentSpawn {
+                label: "non-escrow-sibling".into(),
+                parent_agent_id: None,
+                max_actions: None,
+                initial_phase: None,
+                isolated_escrow: false,
+                cert_chain: Some(cert.clone()),
+            }) {
+                GuardResponse::Ok { payload } => serde_json::from_value(payload).unwrap(),
+                other => panic!("expected sibling SubagentSpawn Ok, got {other:?}"),
+            };
+        let sibling_run = GuardRequest::Scoped {
+            agent_id: sibling.subagent.agent_id,
+            request: Box::new(GuardRequest::RunTool {
+                executable: shadow_tool.to_string_lossy().into_owned(),
+                args: vec![],
+                working_dir: None,
+                env_overrides: vec![],
+                cert_chain: Some(cert.clone()),
+                approval_ticket_id: None,
+            }),
+        };
+        assert!(
+            engine
+                .verify_request_cert(Some(&cert), None, &sibling_run)
+                .is_err(),
+            "sibling without active escrow must not authorize another shadow_dir executable"
         );
 
         drop(engine);

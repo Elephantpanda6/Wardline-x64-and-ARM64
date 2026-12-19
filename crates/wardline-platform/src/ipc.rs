@@ -1,5 +1,51 @@
 use std::io;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const CLIENT_IO_DEADLINE: Duration = Duration::from_secs(30);
+const MAX_REQUESTS_PER_CONNECTION: usize = 256;
+const MAX_CONNECTION_DURATION: Duration = Duration::from_secs(120);
+
+static SHUTDOWN_HANDLER_LOCK: Mutex<()> = Mutex::new(());
+static SHUTDOWN_HANDLER_INSTALLED: AtomicBool = AtomicBool::new(false);
+static SHUTDOWN_SIGNALED: AtomicBool = AtomicBool::new(false);
+
+fn should_stop(stop: &AtomicBool) -> bool {
+    if stop.load(Ordering::Acquire) {
+        return true;
+    }
+    if SHUTDOWN_HANDLER_INSTALLED.load(Ordering::Acquire)
+        && SHUTDOWN_SIGNALED.load(Ordering::Acquire)
+    {
+        stop.store(true, Ordering::Release);
+        return true;
+    }
+    false
+}
+
+/// Returns whether a process shutdown signal has been observed after
+/// [`install_shutdown_handler`] was registered.
+pub fn shutdown_signal_received() -> bool {
+    SHUTDOWN_HANDLER_INSTALLED.load(Ordering::Acquire) && SHUTDOWN_SIGNALED.load(Ordering::Acquire)
+}
+
+/// Installs an async-signal-safe OS shutdown handler (`SIGINT`/`SIGTERM` on Unix,
+/// `SetConsoleCtrlHandler` on Windows) so IPC server loops exit cleanly and run RAII
+/// cleanup guards.
+pub fn install_shutdown_handler(stop: Arc<AtomicBool>) -> io::Result<()> {
+    let _guard = SHUTDOWN_HANDLER_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !SHUTDOWN_HANDLER_INSTALLED.load(Ordering::Acquire) {
+        impl_ipc::install_os_shutdown_handler()?;
+        SHUTDOWN_HANDLER_INSTALLED.store(true, Ordering::Release);
+    }
+    if SHUTDOWN_SIGNALED.load(Ordering::Acquire) {
+        stop.store(true, Ordering::Release);
+    }
+    Ok(())
+}
 
 #[cfg(windows)]
 mod impl_ipc {
@@ -8,18 +54,49 @@ mod impl_ipc {
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_MORE_DATA,
+        CloseHandle, GetLastError, BOOL, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_MORE_DATA,
         ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
         WAIT_TIMEOUT,
     };
-    use windows_sys::Win32::Storage::FileSystem::{FlushFileBuffers, ReadFile, WriteFile};
+    use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
+    use windows_sys::Win32::System::Console::{
+        SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT,
+        CTRL_SHUTDOWN_EVENT,
+    };
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, DisconnectNamedPipe, WaitNamedPipeW,
     };
     use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
     use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+
+    use super::{
+        should_stop, CLIENT_IO_DEADLINE, MAX_CONNECTION_DURATION, MAX_REQUESTS_PER_CONNECTION,
+        SHUTDOWN_SIGNALED,
+    };
+
+    unsafe extern "system" fn win_console_ctrl_handler(ctrl_type: u32) -> BOOL {
+        if matches!(
+            ctrl_type,
+            CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT | CTRL_SHUTDOWN_EVENT
+        ) {
+            SHUTDOWN_SIGNALED.store(true, Ordering::Release);
+            return 1;
+        }
+        0
+    }
+
+    pub(super) fn install_os_shutdown_handler() -> io::Result<()> {
+        let ok = unsafe { SetConsoleCtrlHandler(Some(win_console_ctrl_handler), 1) };
+        if ok == 0 {
+            return Err(io::Error::from_raw_os_error(
+                unsafe { GetLastError() } as i32
+            ));
+        }
+        Ok(())
+    }
 
     pub(super) struct OwnedWinHandle(pub(super) HANDLE);
 
@@ -56,16 +133,33 @@ mod impl_ipc {
         event: HANDLE,
         ov: &mut OVERLAPPED,
         stop: &AtomicBool,
+        deadline: Option<Instant>,
     ) -> io::Result<u32> {
         loop {
-            if stop.load(Ordering::Acquire) {
+            if should_stop(stop) {
                 cancel_and_drain_overlapped(pipe, ov);
                 return Err(io::Error::new(
                     io::ErrorKind::Interrupted,
                     "server shutdown requested",
                 ));
             }
-            let w = unsafe { WaitForSingleObject(event, 100) };
+            let wait_ms = if let Some(dl) = deadline {
+                let now = Instant::now();
+                if now >= dl {
+                    cancel_and_drain_overlapped(pipe, ov);
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "IPC I/O deadline exceeded",
+                    ));
+                }
+                let rem = dl.saturating_duration_since(now);
+                u32::try_from(rem.as_millis().min(100))
+                    .unwrap_or(100)
+                    .max(1)
+            } else {
+                100
+            };
+            let w = unsafe { WaitForSingleObject(event, wait_ms) };
             if w == WAIT_OBJECT_0 {
                 let mut transferred: u32 = 0;
                 let ok = unsafe { GetOverlappedResult(pipe, ov, &mut transferred, 1) };
@@ -100,7 +194,7 @@ mod impl_ipc {
         match err {
             ERROR_PIPE_CONNECTED => Ok(()),
             ERROR_IO_PENDING => {
-                let _ = wait_overlapped_or_stop(pipe, event, &mut ov, stop)?;
+                let _ = wait_overlapped_or_stop(pipe, event, &mut ov, stop, None)?;
                 Ok(())
             }
             other => Err(io::Error::from_raw_os_error(other as i32)),
@@ -112,9 +206,22 @@ mod impl_ipc {
         event: HANDLE,
         buf: &mut [u8],
         stop: &AtomicBool,
+        deadline: Instant,
     ) -> io::Result<()> {
         let mut offset = 0usize;
         while offset < buf.len() {
+            if should_stop(stop) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "server shutdown requested",
+                ));
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "IPC I/O deadline exceeded",
+                ));
+            }
             unsafe {
                 let _ = ResetEvent(event);
             }
@@ -157,7 +264,7 @@ mod impl_ipc {
                     offset += advanced;
                 }
                 ERROR_IO_PENDING => {
-                    let got = wait_overlapped_or_stop(pipe, event, &mut ov, stop)?;
+                    let got = wait_overlapped_or_stop(pipe, event, &mut ov, stop, Some(deadline))?;
                     if got == 0 {
                         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "pipe closed"));
                     }
@@ -180,9 +287,22 @@ mod impl_ipc {
         event: HANDLE,
         buf: &[u8],
         stop: &AtomicBool,
+        deadline: Instant,
     ) -> io::Result<()> {
         let mut offset = 0usize;
         while offset < buf.len() {
+            if should_stop(stop) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "server shutdown requested",
+                ));
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "IPC I/O deadline exceeded",
+                ));
+            }
             unsafe {
                 let _ = ResetEvent(event);
             }
@@ -203,7 +323,7 @@ mod impl_ipc {
             }
             let err = unsafe { GetLastError() };
             if err == ERROR_IO_PENDING {
-                let sent = wait_overlapped_or_stop(pipe, event, &mut ov, stop)?;
+                let sent = wait_overlapped_or_stop(pipe, event, &mut ov, stop, Some(deadline))?;
                 if sent == 0 {
                     return Err(io::Error::new(
                         io::ErrorKind::WriteZero,
@@ -218,11 +338,18 @@ mod impl_ipc {
         Ok(())
     }
 
-    pub fn serve_win32_handle<F, G>(
+    pub(super) struct PipeServerConfig {
+        pub(super) max_frame_bytes: usize,
+        pub(super) max_sessions: Option<usize>,
+        pub(super) io_deadline: Duration,
+        pub(super) max_conn_duration: Duration,
+        pub(super) max_requests_per_conn: usize,
+    }
+
+    pub(super) fn serve_win32_handle_with_config<F, G>(
         raw_pipe: usize,
-        max_frame_bytes: usize,
+        cfg: PipeServerConfig,
         stop: &AtomicBool,
-        max_sessions: Option<usize>,
         ready_signal: Option<std::sync::mpsc::Sender<()>>,
         mut on_payload: F,
         mut on_invalid_len: G,
@@ -239,8 +366,8 @@ mod impl_ipc {
         }
 
         let mut served = 0usize;
-        while !stop.load(Ordering::Acquire) {
-            if let Some(limit) = max_sessions {
+        while !should_stop(stop) {
+            if let Some(limit) = cfg.max_sessions {
                 if served >= limit {
                     break;
                 }
@@ -252,36 +379,86 @@ mod impl_ipc {
                 Err(e) => return Err(e),
             }
 
-            loop {
+            let conn_deadline = Instant::now() + cfg.max_conn_duration;
+            let mut requests = 0usize;
+
+            while !should_stop(stop) {
+                let now = Instant::now();
+                if now >= conn_deadline {
+                    break;
+                }
+                let req_deadline = if requests >= cfg.max_requests_per_conn {
+                    (now + cfg.io_deadline.min(Duration::from_millis(500))).min(conn_deadline)
+                } else {
+                    (now + cfg.io_deadline).min(conn_deadline)
+                };
+
                 let mut hdr = [0u8; 4];
-                if read_exact_overlapped(pipe.0, event.0, &mut hdr, stop).is_err() {
+                if read_exact_overlapped(pipe.0, event.0, &mut hdr, stop, req_deadline).is_err() {
+                    break;
+                }
+                if requests >= cfg.max_requests_per_conn {
                     break;
                 }
 
                 let len = u32::from_le_bytes(hdr) as usize;
-                let invalid_len = len == 0 || len > max_frame_bytes;
+                let invalid_len = len == 0 || len > cfg.max_frame_bytes;
                 let wire = if invalid_len {
                     on_invalid_len(len).map_err(io::Error::other)?
                 } else {
                     let mut payload = vec![0u8; len];
-                    if read_exact_overlapped(pipe.0, event.0, &mut payload, stop).is_err() {
+                    if read_exact_overlapped(pipe.0, event.0, &mut payload, stop, req_deadline)
+                        .is_err()
+                    {
                         break;
                     }
                     on_payload(&payload).map_err(io::Error::other)?
                 };
 
-                if write_all_overlapped(pipe.0, event.0, &wire, stop).is_err() || invalid_len {
+                let write_deadline = (Instant::now() + cfg.io_deadline).min(conn_deadline);
+                if write_all_overlapped(pipe.0, event.0, &wire, stop, write_deadline).is_err()
+                    || invalid_len
+                {
                     break;
                 }
+                requests += 1;
             }
 
             unsafe {
-                let _ = FlushFileBuffers(pipe.0);
                 let _ = DisconnectNamedPipe(pipe.0);
             }
             served += 1;
         }
         Ok(())
+    }
+
+    pub fn serve_win32_handle<F, G>(
+        raw_pipe: usize,
+        max_frame_bytes: usize,
+        stop: &AtomicBool,
+        max_sessions: Option<usize>,
+        ready_signal: Option<std::sync::mpsc::Sender<()>>,
+        on_payload: F,
+        on_invalid_len: G,
+    ) -> io::Result<()>
+    where
+        F: FnMut(&[u8]) -> Result<Vec<u8>, String>,
+        G: FnMut(usize) -> Result<Vec<u8>, String>,
+    {
+        serve_win32_handle_with_config(
+            raw_pipe,
+            PipeServerConfig {
+                max_frame_bytes,
+                max_sessions,
+                io_deadline: CLIENT_IO_DEADLINE,
+                max_conn_duration: MAX_CONNECTION_DURATION,
+                max_requests_per_conn: MAX_REQUESTS_PER_CONNECTION,
+            },
+            stop,
+            ready_signal,
+            on_payload,
+            on_invalid_len,
+        )
     }
 
     pub struct LocalIpcClient {
@@ -348,8 +525,32 @@ mod impl_ipc {
     use std::sync::{Mutex, MutexGuard};
     use std::time::{Duration, Instant};
 
+    use super::{
+        should_stop, CLIENT_IO_DEADLINE, MAX_CONNECTION_DURATION, MAX_REQUESTS_PER_CONNECTION,
+        SHUTDOWN_SIGNALED,
+    };
+
     const CLIENT_IO_POLL: Duration = Duration::from_millis(200);
-    const CLIENT_IO_DEADLINE: Duration = Duration::from_secs(30);
+
+    unsafe extern "C" fn unix_shutdown_signal_handler(_sig: libc::c_int) {
+        SHUTDOWN_SIGNALED.store(true, Ordering::Release);
+    }
+
+    pub(super) fn install_os_shutdown_handler() -> io::Result<()> {
+        let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
+        sa.sa_sigaction = unix_shutdown_signal_handler as *const () as libc::sighandler_t;
+        sa.sa_flags = 0;
+        if unsafe { libc::sigemptyset(&mut sa.sa_mask) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
 
     static BIND_UMASK_LOCK: Mutex<()> = Mutex::new(());
 
@@ -459,7 +660,7 @@ mod impl_ipc {
         let start = Instant::now();
         let mut offset = 0usize;
         while offset < buf.len() {
-            if stop.load(Ordering::Acquire) {
+            if should_stop(stop) {
                 return Err(io::Error::new(
                     io::ErrorKind::Interrupted,
                     "server shutdown requested",
@@ -502,7 +703,7 @@ mod impl_ipc {
         let start = Instant::now();
         let mut offset = 0usize;
         while offset < buf.len() {
-            if stop.load(Ordering::Acquire) {
+            if should_stop(stop) {
                 return Err(io::Error::new(
                     io::ErrorKind::Interrupted,
                     "server shutdown requested",
@@ -652,7 +853,7 @@ mod impl_ipc {
         }
 
         let mut served = 0usize;
-        while !stop.load(Ordering::Acquire) {
+        while !should_stop(stop) {
             if let Some(limit) = max_sessions {
                 if served >= limit {
                     break;
@@ -676,9 +877,21 @@ mod impl_ipc {
                 continue;
             }
 
-            while !stop.load(Ordering::Acquire) {
+            let conn_deadline = Instant::now() + MAX_CONNECTION_DURATION;
+            let mut requests = 0usize;
+
+            while !should_stop(stop) {
+                if requests >= MAX_REQUESTS_PER_CONNECTION {
+                    break;
+                }
+                let remaining_conn = match conn_deadline.checked_duration_since(Instant::now()) {
+                    Some(rem) if !rem.is_zero() => rem,
+                    _ => break,
+                };
+                let req_timeout = CLIENT_IO_DEADLINE.min(remaining_conn);
+
                 let mut hdr = [0u8; 4];
-                if read_exact_with_stop(&mut stream, &mut hdr, stop, CLIENT_IO_DEADLINE).is_err() {
+                if read_exact_with_stop(&mut stream, &mut hdr, stop, req_timeout).is_err() {
                     break;
                 }
 
@@ -688,20 +901,35 @@ mod impl_ipc {
                     on_invalid_len(len).map_err(io::Error::other)?
                 } else {
                     let mut payload = vec![0u8; len];
-                    if read_exact_with_stop(&mut stream, &mut payload, stop, CLIENT_IO_DEADLINE)
-                        .is_err()
+                    let payload_rem = match conn_deadline.checked_duration_since(Instant::now()) {
+                        Some(rem) if !rem.is_zero() => rem,
+                        _ => break,
+                    };
+                    if read_exact_with_stop(
+                        &mut stream,
+                        &mut payload,
+                        stop,
+                        CLIENT_IO_DEADLINE.min(payload_rem),
+                    )
+                    .is_err()
                     {
                         break;
                     }
                     on_payload(&payload).map_err(io::Error::other)?
                 };
 
-                if write_all_with_stop(&mut stream, &wire, stop, CLIENT_IO_DEADLINE).is_err()
+                let write_rem = match conn_deadline.checked_duration_since(Instant::now()) {
+                    Some(rem) if !rem.is_zero() => rem,
+                    _ => break,
+                };
+                if write_all_with_stop(&mut stream, &wire, stop, CLIENT_IO_DEADLINE.min(write_rem))
+                    .is_err()
                     || stream.flush().is_err()
                     || invalid_len
                 {
                     break;
                 }
+                requests += 1;
             }
             served += 1;
         }
@@ -717,7 +945,10 @@ mod impl_ipc {
         pub fn connect(pipe_name: &str) -> io::Result<Self> {
             for attempt in 0..40 {
                 match UnixStream::connect(pipe_name) {
-                    Ok(stream) => return Ok(Self { stream }),
+                    Ok(stream) => {
+                        verify_peer_uid(&stream)?;
+                        return Ok(Self { stream });
+                    }
                     Err(e)
                         if matches!(
                             e.kind(),
@@ -1025,19 +1256,128 @@ mod tests {
 
 #[cfg(all(test, windows))]
 mod win_tests {
-    use super::impl_ipc::OwnedWinHandle;
+    use super::impl_ipc::{serve_win32_handle_with_config, OwnedWinHandle, PipeServerConfig};
+    use super::LocalIpcClient;
+    use std::io::Write;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
+    };
+    use windows_sys::Win32::System::Pipes::{
+        CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    };
 
     #[test]
     fn owned_win_handle_ignores_null_and_invalid_handle_value_on_drop() {
         drop(OwnedWinHandle(std::ptr::null_mut()));
         drop(OwnedWinHandle(INVALID_HANDLE_VALUE));
     }
+
+    #[test]
+    fn win32_pipe_read_timeout_disconnects_stalled_client_without_hanging_server() {
+        let pipe_name = format!(
+            r"\\.\pipe\wardline_ipc_timeout_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let wide: Vec<u16> = Path::new(&pipe_name)
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let raw_handle = unsafe {
+            CreateNamedPipeW(
+                wide.as_ptr(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                4,
+                65536,
+                65536,
+                0,
+                std::ptr::null(),
+            )
+        };
+        assert_ne!(raw_handle, INVALID_HANDLE_VALUE);
+        let raw_pipe = raw_handle as usize;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        let srv = std::thread::spawn(move || {
+            serve_win32_handle_with_config(
+                raw_pipe,
+                PipeServerConfig {
+                    max_frame_bytes: 4096,
+                    max_sessions: Some(2),
+                    io_deadline: Duration::from_millis(250),
+                    max_conn_duration: Duration::from_secs(5),
+                    max_requests_per_conn: 4,
+                },
+                &stop_srv,
+                Some(tx),
+                |payload| {
+                    let mut resp = Vec::with_capacity(4 + payload.len());
+                    resp.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                    resp.extend_from_slice(payload);
+                    Ok(resp)
+                },
+                |_| Ok(vec![0, 0, 0, 0]),
+            )
+            .unwrap();
+        });
+
+        rx.recv().unwrap();
+
+        // Session 1: stalled client writes only 2 of 4 header bytes and holds the pipe open.
+        let mut stalled = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&pipe_name)
+            .expect("open stalled client");
+        stalled.write_all(&[4u8, 0u8]).unwrap();
+        stalled.flush().unwrap();
+
+        // Session 2: healthy client connects and completes a roundtrip promptly after the
+        // server times out and disconnects the stalled client without hanging in FlushFileBuffers.
+        let started = Instant::now();
+        std::thread::sleep(Duration::from_millis(350));
+        let mut healthy = LocalIpcClient::connect(&pipe_name).expect("connect healthy");
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&4u32.to_le_bytes());
+        wire.extend_from_slice(b"pong");
+        let reply = healthy.exchange_framed(&wire, 4096).expect("roundtrip");
+        assert_eq!(reply, b"pong");
+        drop(healthy);
+        drop(stalled);
+
+        srv.join().expect("server exits cleanly after 2 sessions");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "server took too long to recover from stalled client: {:?}",
+            started.elapsed()
+        );
+    }
 }
 
 #[cfg(test)]
 mod default_endpoint_tests {
     use super::*;
+
+    #[test]
+    fn install_shutdown_handler_is_idempotent() {
+        let stop = Arc::new(AtomicBool::new(false));
+        install_shutdown_handler(Arc::clone(&stop)).expect("first install");
+        install_shutdown_handler(Arc::clone(&stop)).expect("second install");
+        assert!(!stop.load(Ordering::Acquire));
+        assert!(!shutdown_signal_received());
+    }
 
     #[test]
     fn default_ipc_endpoint_matches_platform_convention() {

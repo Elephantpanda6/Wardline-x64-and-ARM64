@@ -155,7 +155,9 @@ fn buildSeatbeltProfile(
     for (sys_ro) |p| {
         try appendSbplSubpathWithAliases(&buf, p);
     }
-    try appendSbplLiteralWithAliases(&buf, exe_slice);
+    if (exe_slice.len > 0) {
+        try appendSbplLiteralWithAliases(&buf, exe_slice);
+    }
 
     var ro_it = std.mem.splitScalar(u8, ro_raw, '\n');
     while (ro_it.next()) |line| {
@@ -179,6 +181,34 @@ fn buildSeatbeltProfile(
         try appendSbplSubpathWithAliases(&buf, p);
     }
     try buf.appendSlice(px.alloc, ")\n");
+
+    // Seatbelt uses last-match-wins semantics: re-deny file-write* for the executable and every
+    // ro_path after the rw_path allowlist so RO entries equal to or nested under an RW path remain
+    // strictly non-writable (R1-H5). Only emit when at least one filter exists because an empty
+    // `(deny file-write*)` would revoke all write allowances.
+    var has_ro_write_deny = exe_slice.len > 0;
+    if (!has_ro_write_deny) {
+        var ro_check_it = std.mem.splitScalar(u8, ro_raw, '\n');
+        while (ro_check_it.next()) |line| {
+            if (std.mem.trim(u8, line, "\r \t").len > 0) {
+                has_ro_write_deny = true;
+                break;
+            }
+        }
+    }
+    if (has_ro_write_deny) {
+        try buf.appendSlice(px.alloc, "(deny file-write*\n");
+        if (exe_slice.len > 0) {
+            try appendSbplLiteralWithAliases(&buf, exe_slice);
+        }
+        var ro_deny_it = std.mem.splitScalar(u8, ro_raw, '\n');
+        while (ro_deny_it.next()) |line| {
+            const p = std.mem.trim(u8, line, "\r \t");
+            if (p.len == 0) continue;
+            try appendSbplSubpathWithAliases(&buf, p);
+        }
+        try buf.appendSlice(px.alloc, ")\n");
+    }
     try buf.append(px.alloc, 0);
     const owned = try buf.toOwnedSlice(px.alloc);
     return owned[0 .. owned.len - 1 :0];
@@ -509,4 +539,27 @@ test "Seatbelt /private alias expansion handles exact roots, trailing slashes, a
     @memcpy(expected_long_alias[0..8], "/private");
     @memcpy(expected_long_alias[8..], &long_path);
     try std.testing.expect(std.mem.indexOf(u8, out, &expected_long_alias) != null);
+}
+
+test "Seatbelt SBPL profile enforces RO-over-RW write denial after rw allowlist (R1-H5)" {
+    const prof = try buildSeatbeltProfile("/tmp/work/bin/tool", "/tmp/work/ro\n/var/ro_cfg", "/tmp/work", false);
+    defer px.alloc.free(prof);
+
+    const allow_write_idx = std.mem.indexOf(u8, prof, "(allow file-write*\n") orelse return error.TestUnexpectedResult;
+    const deny_write_override_idx = std.mem.indexOfPos(u8, prof, allow_write_idx, "(deny file-write*\n") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(allow_write_idx < deny_write_override_idx);
+
+    const tail = prof[deny_write_override_idx..];
+    try std.testing.expect(std.mem.indexOf(u8, tail, "(literal \"/tmp/work/bin/tool\")\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tail, "(literal \"/private/tmp/work/bin/tool\")\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tail, "(subpath \"/tmp/work/ro\")\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tail, "(subpath \"/private/tmp/work/ro\")\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tail, "(subpath \"/var/ro_cfg\")\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tail, "(subpath \"/private/var/ro_cfg\")\n") != null);
+
+    // When both exe_slice and ro_raw are empty, do not emit an empty `(deny file-write*\n)` that would wipe out rw allows.
+    const empty_ro = try buildSeatbeltProfile("", "  \n\t", "/tmp/work", false);
+    defer px.alloc.free(empty_ro);
+    const allow_empty_idx = std.mem.indexOf(u8, empty_ro, "(allow file-write*\n") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOfPos(u8, empty_ro, allow_empty_idx, "(deny file-write*") == null);
 }

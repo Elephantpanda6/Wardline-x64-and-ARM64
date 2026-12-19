@@ -14,7 +14,8 @@ use wardline_egress::budgets::{BudgetStore, GLOBAL_BUDGET_KEY};
 use wardline_egress::client::{
     decode_chunked_body, execute_egress_request, execute_egress_request_bounded,
     execute_egress_request_full, execute_egress_request_with_budgets,
-    execute_egress_with_cert_budgets, validate_response_encoding_headers, EgressRequest,
+    execute_egress_with_cert_budgets, validate_response_encoding_headers, EgressClient,
+    EgressRequest,
 };
 use wardline_egress::ssrf::{resolve_and_pin_addresses, validate_host_name, validate_ip_addr};
 use wardline_egress::EgressError;
@@ -1515,4 +1516,784 @@ fn b_l13_empty_vault_secret_is_rejected() {
         )
         .expect_err("empty secret must be rejected by VaultStore::store_secret");
     assert!(err.to_string().contains("must not be empty"));
+}
+
+#[test]
+fn s4a_h1_and_l2_ipv6_transition_imds_special_blocks_and_metadata_hosts_blocked() {
+    let private_v6 = NetworkConfig {
+        allow_private_ips: true,
+        allow_ipv6: true,
+        allow_metadata_ips: false,
+        ..NetworkConfig::default()
+    };
+    for addr in [
+        "::169.254.169.254",
+        "::100.100.100.200",
+        "::ffff:0:169.254.169.254",
+        "64:ff9b::169.254.169.254",
+        "64:ff9b:1::1",
+        "2002:a9fe:a9fe::1",
+        "2001:0:a9fe:a9fe:0:ffff:fef0:fef0",
+        "2001:0:0101:0101:0:ffff:5601:5601",
+    ] {
+        assert!(
+            matches!(
+                validate_ip_addr(ip(addr), &private_v6),
+                Err(EgressError::BlockedDestination(_))
+            ),
+            "expected IPv6 transition IMDS address '{addr}' to be blocked even with allow_private_ips=true"
+        );
+    }
+
+    let strict_v6 = NetworkConfig {
+        allow_private_ips: false,
+        allow_ipv6: true,
+        allow_metadata_ips: false,
+        ..NetworkConfig::default()
+    };
+    for addr in [
+        "::1.1.1.1",
+        "::ffff:0:1.1.1.1",
+        "64:ff9b::1.1.1.1",
+        "64:ff9b:1::1",
+        "2002:0101:0101::1",
+        "2001:0:0101:0101:0:ffff:fefe:fefe",
+        "fec0::1",
+        "2001:10::1",
+        "2001:20::1",
+        "100::1",
+    ] {
+        assert!(
+            matches!(
+                validate_ip_addr(ip(addr), &strict_v6),
+                Err(EgressError::BlockedDestination(_))
+            ),
+            "expected special/transition IPv6 '{addr}' to be blocked when allow_private_ips=false"
+        );
+    }
+
+    let default_cfg = NetworkConfig::default();
+    for host in [
+        "instance-data.ec2.internal",
+        "instance-data.ec2.internal.",
+        "ip6-loopback",
+        "app.localhost",
+        "nested.app.localhost.",
+    ] {
+        assert!(
+            matches!(
+                validate_host_name(host, &default_cfg),
+                Err(EgressError::BlockedDestination(_))
+            ),
+            "expected blocked metadata/local host '{host}'"
+        );
+    }
+    assert!(validate_host_name("instance-data.ec2.internal", &private_v6).is_err());
+}
+
+#[test]
+fn s4a_m1_dual_stack_localhost_resolves_ipv4_when_ipv6_disabled() {
+    let cfg = NetworkConfig {
+        allow_private_ips: true,
+        allow_ipv6: false,
+        allow_metadata_ips: false,
+        ..NetworkConfig::default()
+    };
+    // Literal IPv6 remains blocked when allow_ipv6 = false.
+    assert!(matches!(
+        validate_host_name("::1", &cfg),
+        Err(EgressError::BlockedDestination(_))
+    ));
+    // Dual-stack `localhost` skips IPv6 `::1` and keeps IPv4 `127.0.0.1`.
+    let pinned = resolve_and_pin_addresses("localhost", 80, &cfg)
+        .expect("dual-stack localhost should pin IPv4 when allow_ipv6=false");
+    assert!(!pinned.is_empty());
+    assert!(pinned.iter().all(|a| a.is_ipv4()));
+}
+
+#[test]
+fn s4a_h2_extreme_max_timeout_does_not_panic_and_wall_clock_deadline_enforced() {
+    let (port, srv) =
+        spawn_one_shot_http(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec());
+    let policy_huge = CompiledPolicy::from_toml_str(&format!(
+        r#"
+version = 1
+name = "s4a-h2-huge-timeout"
+[execution]
+isolation = "L1"
+[network]
+egress_mode = "proxy_only"
+allow_private_ips = true
+max_timeout_ms = 9223372036854775807
+allowed_destinations = ["http://127.0.0.1:{port}/**"]
+"#
+    ))
+    .expect("compile huge timeout policy");
+    let resp = execute_egress_request(
+        &policy_huge,
+        None,
+        &EgressRequest {
+            method: NetMethod::Get,
+            url: format!("http://127.0.0.1:{port}/ok"),
+            headers: vec![],
+            body: vec![],
+            grant_id: None,
+            timeout_ms: 0,
+        },
+        false,
+    )
+    .expect("extreme max_timeout_ms must clamp cleanly without Instant overflow panic");
+    assert_eq!(resp.status_code, 200);
+    assert_eq!(resp.body_utf8_lossy, "ok");
+    let _ = srv.join();
+
+    // Slow upstream holding connection past wall-clock deadline must abort promptly.
+    let stall_listener = TcpListener::bind("127.0.0.1:0").expect("bind stall listener");
+    let stall_port = stall_listener.local_addr().expect("addr").port();
+    let release = Arc::new(AtomicBool::new(false));
+    let release_srv = Arc::clone(&release);
+    let stall_srv = thread::spawn(move || {
+        let (mut conn, _) = stall_listener.accept().expect("accept");
+        let mut req_buf = [0u8; 1024];
+        let _ = conn.read(&mut req_buf);
+        let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nab");
+        let _ = conn.flush();
+        let wait_end = Instant::now() + Duration::from_secs(5);
+        while !release_srv.load(Ordering::Acquire) && Instant::now() < wait_end {
+            thread::sleep(Duration::from_millis(20));
+        }
+    });
+
+    let stall_policy = CompiledPolicy::from_toml_str(&format!(
+        r#"
+version = 1
+name = "s4a-h2-stall-timeout"
+[execution]
+isolation = "L1"
+[network]
+egress_mode = "proxy_only"
+allow_private_ips = true
+max_timeout_ms = 500
+allowed_destinations = ["http://127.0.0.1:{stall_port}/**"]
+"#
+    ))
+    .expect("compile stall timeout policy");
+    let t0 = Instant::now();
+    let err = execute_egress_request(
+        &stall_policy,
+        None,
+        &EgressRequest {
+            method: NetMethod::Get,
+            url: format!("http://127.0.0.1:{stall_port}/stall"),
+            headers: vec![],
+            body: vec![],
+            grant_id: None,
+            timeout_ms: 500,
+        },
+        false,
+    )
+    .expect_err("stalled upstream must fail at deadline");
+    let elapsed = t0.elapsed();
+    release.store(true, Ordering::Release);
+    let _ = stall_srv.join();
+    assert!(matches!(err, EgressError::Transport(_)));
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "deadline exceeded unexpectedly slowly: {elapsed:?}"
+    );
+}
+
+#[test]
+fn s4a_h3_budget_store_rejects_non_regular_and_protects_acls() {
+    let dir = TempDirGuard::new("s4a-h3-acls");
+    // Opening a directory as a budget DB must fail closed.
+    assert!(BudgetStore::open(&dir.path).is_err());
+
+    let db_path = dir.path.join("nested").join("budgets.redb");
+    let store = BudgetStore::open(&db_path).expect("open nested budget store");
+    store
+        .check_and_reserve_request("svc", 10, Some(100), Some(5))
+        .expect("reserve");
+    drop(store);
+
+    // Reopening valid owner-only DB succeeds.
+    let reopened = BudgetStore::open(&db_path).expect("reopen owner-only budget store");
+    assert_eq!(reopened.snapshot("svc").expect("snap"), (10, 1));
+    drop(reopened);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let link_path = dir.path.join("link.redb");
+        symlink(&db_path, &link_path).expect("create symlink");
+        assert!(
+            BudgetStore::open(&link_path).is_err(),
+            "BudgetStore::open must refuse symlinks"
+        );
+
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o644))
+            .expect("widen perms for ACL test");
+        assert!(
+            BudgetStore::open(&db_path).is_err(),
+            "BudgetStore::open must reject world-readable existing DB"
+        );
+    }
+}
+
+#[test]
+fn s4a_h4_no_budget_burn_on_invalid_grant_or_atomic_multi_bucket_rejection() {
+    let dir = TempDirGuard::new("s4a-h4-atomic");
+    let vault = VaultStore::open(&dir.path.join("vault")).expect("open vault");
+    let budgets = BudgetStore::open(dir.path.join("budgets.redb")).expect("open budgets");
+    let dyn_secret = ["ward", "_s4a_h4_", "exp_", "tok"].concat();
+    vault
+        .store_secret(
+            SecretGrant {
+                grant_id: "expired_grant".into(),
+                host_pattern: "127.0.0.1".into(),
+                path_prefix: "/v1".into(),
+                header_name: "Authorization".into(),
+                value_prefix: "Bearer ".into(),
+                methods: vec!["GET".into()],
+                expires_at_unix: Some(100),
+            },
+            dyn_secret.as_bytes(),
+        )
+        .expect("store expired grant");
+
+    let sentinel = TcpListener::bind("127.0.0.1:0").expect("bind sentinel");
+    sentinel.set_nonblocking(true).expect("nonblocking");
+    let port = sentinel.local_addr().expect("addr").port();
+
+    let policy = CompiledPolicy::from_toml_str(&format!(
+        r#"
+version = 1
+name = "s4a-h4-atomic"
+[execution]
+isolation = "L1"
+[network]
+egress_mode = "proxy_only"
+allow_private_ips = true
+max_requests = 1
+[[network.destinations]]
+alias = "svc_a"
+host = "http://127.0.0.1:{port}"
+paths = ["/v1/**"]
+max_requests = 5
+[credentials]
+allowed_grants = ["expired_grant"]
+"#
+    ))
+    .expect("compile policy");
+
+    // 1. Expired grant fails BEFORE budget reservation -> zero budget burned!
+    let err_exp = execute_egress_request_with_budgets(
+        &policy,
+        Some(&vault),
+        Some(&budgets),
+        &EgressRequest {
+            method: NetMethod::Get,
+            url: format!("http://127.0.0.1:{port}/v1/data"),
+            headers: vec![],
+            body: vec![],
+            grant_id: Some("expired_grant".into()),
+            timeout_ms: 1000,
+        },
+        false,
+    )
+    .expect_err("expired grant must fail");
+    assert!(matches!(err_exp, EgressError::CredentialError(_)));
+    assert_eq!(budgets.snapshot("svc_a").expect("snap host"), (0, 0));
+    assert_eq!(
+        budgets.snapshot(GLOBAL_BUDGET_KEY).expect("snap global"),
+        (0, 0)
+    );
+
+    // 2. Missing vault with grant_id fails BEFORE budget reservation -> zero budget burned!
+    let err_no_vault = execute_egress_request_with_budgets(
+        &policy,
+        None,
+        Some(&budgets),
+        &EgressRequest {
+            method: NetMethod::Get,
+            url: format!("http://127.0.0.1:{port}/v1/data"),
+            headers: vec![],
+            body: vec![],
+            grant_id: Some("expired_grant".into()),
+            timeout_ms: 1000,
+        },
+        false,
+    )
+    .expect_err("missing vault must fail");
+    assert!(matches!(err_no_vault, EgressError::CredentialError(_)));
+    assert_eq!(budgets.snapshot("svc_a").expect("snap host"), (0, 0));
+
+    // 3. Exhaust global bucket; next request must fail atomically without incrementing svc_a!
+    budgets
+        .check_and_reserve_request(GLOBAL_BUDGET_KEY, 10, None, Some(1))
+        .expect("exhaust global");
+    let err_global = execute_egress_request_with_budgets(
+        &policy,
+        None,
+        Some(&budgets),
+        &EgressRequest {
+            method: NetMethod::Get,
+            url: format!("http://127.0.0.1:{port}/v1/data"),
+            headers: vec![],
+            body: vec![],
+            grant_id: None,
+            timeout_ms: 1000,
+        },
+        false,
+    )
+    .expect_err("exhausted global cap must deny");
+    assert!(matches!(err_global, EgressError::ByteBudgetExceeded(1)));
+    assert_eq!(
+        budgets.snapshot("svc_a").expect("snap host unchanged"),
+        (0, 0)
+    );
+
+    assert!(matches!(
+        sentinel.accept(),
+        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+    ));
+}
+
+#[test]
+fn s4a_h5_concurrent_vault_rotation_still_scrubs_exact_injected_secret() {
+    let dir = TempDirGuard::new("s4a-h5-rot");
+    let vault = Arc::new(VaultStore::open(&dir.path.join("vault")).expect("open vault"));
+    let sec_v1 = ["ward", "_rot_v1_", "99118822"].concat();
+    let sec_v2 = ["ward", "_rot_v2_", "77665544"].concat();
+    let grant = SecretGrant {
+        grant_id: "rot_tok".into(),
+        host_pattern: "127.0.0.1".into(),
+        path_prefix: "/echo".into(),
+        header_name: "Authorization".into(),
+        value_prefix: "Bearer ".into(),
+        methods: vec!["GET".into()],
+        expires_at_unix: Some(unix_now() + 3600),
+    };
+    vault
+        .store_secret(grant.clone(), sec_v1.as_bytes())
+        .expect("store initial secret");
+
+    const ITERS: usize = 12;
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind echo");
+    let port = listener.local_addr().expect("addr").port();
+    let srv = thread::spawn(move || {
+        for _ in 0..ITERS {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 4096];
+            let n = conn.read(&mut buf).unwrap_or(0);
+            let req_str = String::from_utf8_lossy(&buf[..n]);
+            let auth_val = req_str
+                .lines()
+                .find_map(|l| {
+                    l.split_once(':').and_then(|(k, v)| {
+                        k.eq_ignore_ascii_case("authorization")
+                            .then(|| v.trim().to_string())
+                    })
+                })
+                .unwrap_or_default();
+            let body = format!("echo={auth_val}");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = conn.write_all(resp.as_bytes());
+            let _ = conn.flush();
+        }
+    });
+
+    let stop_rot = Arc::new(AtomicBool::new(false));
+    let stop_rot_bg = Arc::clone(&stop_rot);
+    let rot_vault = Arc::clone(&vault);
+    let rot_v1 = sec_v1.clone();
+    let rot_v2 = sec_v2.clone();
+    let rotator = thread::spawn(move || {
+        let mut toggle = false;
+        while !stop_rot_bg.load(Ordering::Acquire) {
+            let next = if toggle {
+                rot_v1.as_bytes()
+            } else {
+                rot_v2.as_bytes()
+            };
+            let _ = rot_vault.store_secret(grant.clone(), next);
+            toggle = !toggle;
+            thread::yield_now();
+        }
+    });
+
+    let policy = Arc::new(
+        CompiledPolicy::from_toml_str(&format!(
+            r#"
+version = 1
+name = "s4a-h5"
+[execution]
+isolation = "L1"
+[network]
+egress_mode = "proxy_only"
+allow_private_ips = true
+allowed_destinations = ["http://127.0.0.1:{port}/**"]
+[credentials]
+allowed_grants = ["rot_tok"]
+"#
+        ))
+        .expect("compile policy"),
+    );
+    let client = EgressClient::new(Arc::clone(&policy), Some(Arc::clone(&vault)), None);
+    let req = EgressRequest {
+        method: NetMethod::Get,
+        url: format!("http://127.0.0.1:{port}/echo"),
+        headers: vec![],
+        body: vec![],
+        grant_id: Some("rot_tok".into()),
+        timeout_ms: 3000,
+    };
+
+    for i in 0..ITERS {
+        let resp = if i % 2 == 0 {
+            execute_egress_request(&policy, Some(&vault), &req, false).expect("exec fn")
+        } else {
+            client.execute(&req).expect("client exec")
+        };
+        assert!(!resp.body_utf8_lossy.contains(&sec_v1));
+        assert!(!resp.body_utf8_lossy.contains(&sec_v2));
+        assert!(resp.body_utf8_lossy.contains("WARDLINE_REDACTED"));
+        assert!(resp.registered_scrub_hits >= 1);
+    }
+
+    stop_rot.store(true, Ordering::Release);
+    rotator.join().expect("join rotator");
+    srv.join().expect("join echo server");
+}
+
+#[test]
+fn s4a_m2_and_l1_header_cap_scrubbed_header_expansion_and_keepalive_framed_stop() {
+    // 1. Oversized upstream response headers (> 64 KiB) rejected fail-closed even when live_cap is 128 KiB.
+    let big_hdr_listener = TcpListener::bind("127.0.0.1:0").expect("bind big hdr");
+    let big_hdr_port = big_hdr_listener.local_addr().expect("addr").port();
+    let big_hdr_srv = thread::spawn(move || {
+        let (mut conn, _) = big_hdr_listener.accept().expect("accept");
+        let mut req = [0u8; 1024];
+        let _ = conn.read(&mut req);
+        let huge = format!(
+            "HTTP/1.1 200 OK\r\nX-Huge: {}\r\nContent-Length: 2\r\n\r\nok",
+            "a".repeat(70_000)
+        );
+        let _ = conn.write_all(huge.as_bytes());
+        let _ = conn.flush();
+    });
+    let big_policy = CompiledPolicy::from_toml_str(&format!(
+        r#"
+version = 1
+name = "s4a-m2-hdr-cap"
+[execution]
+isolation = "L1"
+[network]
+egress_mode = "proxy_only"
+allow_private_ips = true
+allowed_destinations = ["http://127.0.0.1:{big_hdr_port}/**"]
+[credentials]
+max_bytes_per_request = 131072
+"#
+    ))
+    .expect("compile policy");
+    let err_big_hdr = execute_egress_request(
+        &big_policy,
+        None,
+        &EgressRequest {
+            method: NetMethod::Get,
+            url: format!("http://127.0.0.1:{big_hdr_port}/big"),
+            headers: vec![],
+            body: vec![],
+            grant_id: None,
+            timeout_ms: 2000,
+        },
+        false,
+    )
+    .expect_err("headers > 64 KiB must fail closed");
+    assert!(matches!(
+        err_big_hdr,
+        EgressError::Transport(ref m) if m.contains("exceeded safe size limit")
+    ));
+    let _ = big_hdr_srv.join();
+
+    // 2. Scrubbed header expansion exceeding max_scrubbed_bytes (4096) returns ResponseTooLarge(4096).
+    let tiny_sec = ["z", "9"].concat();
+    let exp_val = tiny_sec.repeat(200);
+    let exp_resp = format!("HTTP/1.1 200 OK\r\nX-Exp: {exp_val}\r\nContent-Length: 2\r\n\r\nok");
+    let (exp_port, exp_srv) = spawn_one_shot_http(exp_resp.into_bytes());
+    let exp_policy = CompiledPolicy::from_toml_str(&format!(
+        r#"
+version = 1
+name = "s4a-m2-hdr-exp"
+[execution]
+isolation = "L1"
+[network]
+egress_mode = "proxy_only"
+allow_private_ips = true
+allowed_destinations = ["http://127.0.0.1:{exp_port}/**"]
+[credentials]
+max_bytes_per_request = 4096
+"#
+    ))
+    .expect("compile policy");
+    let err_exp = execute_egress_request_full(
+        &exp_policy,
+        None,
+        None,
+        &EgressRequest {
+            method: NetMethod::Get,
+            url: format!("http://127.0.0.1:{exp_port}/exp"),
+            headers: vec![],
+            body: vec![],
+            grant_id: None,
+            timeout_ms: 2000,
+        },
+        false,
+        vec![("s4a_m2_exp".into(), SecretBytes::new(tiny_sec.into_bytes()))],
+    )
+    .expect_err("scrubbed header expansion > 4096 must fail with ResponseTooLarge");
+    assert!(matches!(err_exp, EgressError::ResponseTooLarge(4096)));
+    let _ = exp_srv.join();
+
+    // 3. Keep-alive servers that do NOT close TCP after framed responses must NOT hang until timeout.
+    let ka_listener = TcpListener::bind("127.0.0.1:0").expect("bind keepalive");
+    let ka_port = ka_listener.local_addr().expect("addr").port();
+    let done = Arc::new(AtomicBool::new(false));
+    let done_srv = Arc::clone(&done);
+    let ka_srv = thread::spawn(move || {
+        let payloads: [&[u8]; 4] = [
+            b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 5\r\n\r\nhello",
+            b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nworld\r\n0\r\n\r\n",
+            b"HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 100\r\n\r\n",
+        ];
+        let mut held_conns = Vec::new();
+        for payload in payloads {
+            let (mut conn, _) = ka_listener.accept().expect("accept keepalive");
+            let mut req_buf = [0u8; 1024];
+            let _ = conn.read(&mut req_buf);
+            let _ = conn.write_all(payload);
+            let _ = conn.flush();
+            // Intentionally keep socket open until test signals completion!
+            held_conns.push(conn);
+        }
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while !done_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(15));
+        }
+        drop(held_conns);
+    });
+
+    let ka_policy = Arc::new(
+        CompiledPolicy::from_toml_str(&format!(
+            r#"
+version = 1
+name = "s4a-l1-keepalive"
+[execution]
+isolation = "L1"
+[network]
+egress_mode = "proxy_only"
+allow_private_ips = true
+max_timeout_ms = 5000
+allowed_destinations = ["http://127.0.0.1:{ka_port}/**"]
+"#
+        ))
+        .expect("compile keepalive policy"),
+    );
+    let client = EgressClient::new(Arc::clone(&ka_policy), None, None);
+    let t0 = Instant::now();
+
+    let r_cl = execute_egress_request(
+        &ka_policy,
+        None,
+        &EgressRequest {
+            method: NetMethod::Get,
+            url: format!("http://127.0.0.1:{ka_port}/cl"),
+            headers: vec![],
+            body: vec![],
+            grant_id: None,
+            timeout_ms: 4000,
+        },
+        false,
+    )
+    .expect("keep-alive Content-Length response");
+    assert_eq!(r_cl.body_utf8_lossy, "hello");
+
+    let r_chunked = client
+        .execute(&EgressRequest {
+            method: NetMethod::Get,
+            url: format!("http://127.0.0.1:{ka_port}/chunked"),
+            headers: vec![],
+            body: vec![],
+            grant_id: None,
+            timeout_ms: 4000,
+        })
+        .expect("keep-alive chunked response");
+    assert_eq!(r_chunked.body_utf8_lossy, "world");
+
+    let r_204 = execute_egress_request(
+        &ka_policy,
+        None,
+        &EgressRequest {
+            method: NetMethod::Get,
+            url: format!("http://127.0.0.1:{ka_port}/no-content"),
+            headers: vec![],
+            body: vec![],
+            grant_id: None,
+            timeout_ms: 4000,
+        },
+        false,
+    )
+    .expect("keep-alive 204 response");
+    assert_eq!(r_204.status_code, 204);
+    assert!(r_204.body_utf8_lossy.is_empty());
+
+    let r_head = client
+        .execute(&EgressRequest {
+            method: NetMethod::Head,
+            url: format!("http://127.0.0.1:{ka_port}/head"),
+            headers: vec![],
+            body: vec![],
+            grant_id: None,
+            timeout_ms: 4000,
+        })
+        .expect("keep-alive HEAD response");
+    assert_eq!(r_head.status_code, 200);
+    assert!(r_head.body_utf8_lossy.is_empty());
+
+    let total_elapsed = t0.elapsed();
+    done.store(true, Ordering::Release);
+    let _ = ka_srv.join();
+    assert!(
+        total_elapsed < Duration::from_secs(2),
+        "keep-alive framed responses should finish immediately, took {total_elapsed:?}"
+    );
+}
+
+#[test]
+fn s4a_m3_rejects_rfc9110_ctl_header_values_and_strips_or_rejects_reserved_headers() {
+    let dir = TempDirGuard::new("s4a-m3-hdrs");
+    let vault = VaultStore::open(&dir.path.join("vault")).expect("open vault");
+    let clean_sec = ["ward", "_s4a_m3_", "val"].concat();
+    let ctl_sec = ["ward", "_ctl_\x0b", "val"].concat();
+
+    // Grant with reserved header name ("Expect") and grant with CTL byte in secret.
+    vault
+        .store_secret(
+            SecretGrant {
+                grant_id: "reserved_hdr_grant".into(),
+                host_pattern: "127.0.0.1".into(),
+                path_prefix: "/v1".into(),
+                header_name: "Expect".into(),
+                value_prefix: "".into(),
+                methods: vec!["GET".into()],
+                expires_at_unix: Some(unix_now() + 3600),
+            },
+            clean_sec.as_bytes(),
+        )
+        .expect("store reserved hdr grant");
+    vault
+        .store_secret(
+            SecretGrant {
+                grant_id: "ctl_secret_grant".into(),
+                host_pattern: "127.0.0.1".into(),
+                path_prefix: "/v1".into(),
+                header_name: "Authorization".into(),
+                value_prefix: "Bearer ".into(),
+                methods: vec!["GET".into()],
+                expires_at_unix: Some(unix_now() + 3600),
+            },
+            ctl_sec.as_bytes(),
+        )
+        .expect("store ctl secret grant");
+
+    let (port, srv) =
+        spawn_one_shot_http(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec());
+    let policy = CompiledPolicy::from_toml_str(&format!(
+        r#"
+version = 1
+name = "s4a-m3"
+[execution]
+isolation = "L1"
+[network]
+egress_mode = "proxy_only"
+allow_private_ips = true
+allowed_destinations = ["http://127.0.0.1:{port}/**"]
+[credentials]
+allowed_grants = ["reserved_hdr_grant", "ctl_secret_grant"]
+"#
+    ))
+    .expect("compile policy");
+
+    // 1. Control bytes (VT 0x0B, FF 0x0C, DEL 0x7F) in request header values fail closed before dial.
+    for bad_val in ["a\x0bb", "a\x0cb", "a\x7fb"] {
+        let err = execute_egress_request(
+            &policy,
+            None,
+            &EgressRequest {
+                method: NetMethod::Get,
+                url: format!("http://127.0.0.1:{port}/v1/test"),
+                headers: vec![("X-Test".into(), bad_val.into())],
+                body: vec![],
+                grant_id: None,
+                timeout_ms: 1000,
+            },
+            false,
+        )
+        .expect_err("RFC 9110 forbidden CTL header value must fail closed");
+        assert!(matches!(err, EgressError::PolicyDenied(_)));
+    }
+
+    // 2. Grants using reserved framing/hop-by-hop header names or CTL secret bytes fail closed.
+    for gid in ["reserved_hdr_grant", "ctl_secret_grant"] {
+        let err = execute_egress_request(
+            &policy,
+            Some(&vault),
+            &EgressRequest {
+                method: NetMethod::Get,
+                url: format!("http://127.0.0.1:{port}/v1/test"),
+                headers: vec![],
+                body: vec![],
+                grant_id: Some(gid.into()),
+                timeout_ms: 1000,
+            },
+            false,
+        )
+        .expect_err("reserved/CTL grant must fail closed");
+        assert!(matches!(err, EgressError::CredentialError(_)));
+    }
+
+    // 3. Reserved headers (`Keep-Alive`, `Proxy-Connection`, `Expect`) are stripped from wire,
+    // while HTAB inside a valid header value is allowed by RFC 9110 §5.5.
+    let resp = execute_egress_request(
+        &policy,
+        None,
+        &EgressRequest {
+            method: NetMethod::Get,
+            url: format!("http://127.0.0.1:{port}/v1/clean"),
+            headers: vec![
+                ("Keep-Alive".into(), "timeout=5".into()),
+                ("Proxy-Connection".into(), "keep-alive".into()),
+                ("Expect".into(), "100-continue".into()),
+                ("X-Tab-Ok".into(), "a\tb".into()),
+            ],
+            body: vec![],
+            grant_id: None,
+            timeout_ms: 2000,
+        },
+        false,
+    )
+    .expect("clean request should succeed");
+    assert_eq!(resp.status_code, 200);
+    let wire = srv.join().expect("join server");
+    let wire_lc = wire.to_ascii_lowercase();
+    assert!(!wire_lc.contains("keep-alive:"));
+    assert!(!wire_lc.contains("proxy-connection:"));
+    assert!(!wire_lc.contains("expect:"));
+    assert!(wire.contains("X-Tab-Ok: a\tb\r\n"));
 }

@@ -13,7 +13,49 @@ use wardline_vault::SecretBytes;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::daemon::{unix_now_secs, GuardEngine, VerifiedCertInfo};
-use crate::protocol::GuardResponse;
+use crate::protocol::{GuardResponse, MAX_IPC_FRAME_BYTES};
+
+const MAX_HTTP_HEADER_DEREF_BYTES: usize = 64 * 1024;
+
+fn sanitize_url_for_audit(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    if let Ok((scheme, host, port, path)) = parse_canonical_destination(trimmed) {
+        let default_port = (scheme == "https" && port == 443) || (scheme == "http" && port == 80);
+        let formatted_host = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host
+        };
+        return if default_port {
+            format!("{scheme}://{formatted_host}{path}")
+        } else {
+            format!("{scheme}://{formatted_host}:{port}{path}")
+        };
+    }
+    let no_qf = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    if let Some((scheme, rest)) = no_qf.split_once("://") {
+        let (authority, path_part) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        };
+        let clean_auth = match authority.rsplit_once('@') {
+            Some((_, host_port)) => host_port,
+            None => authority,
+        };
+        format!("{scheme}://{clean_auth}{path_part}")
+    } else {
+        match no_qf.rsplit_once('@') {
+            Some((_, tail)) => tail.to_string(),
+            None => no_qf.to_string(),
+        }
+    }
+}
+
+fn zeroize_header_values(headers: Vec<(String, String)>) {
+    for (_, mut v) in headers {
+        v.zeroize();
+    }
+}
 
 impl GuardEngine {
     #[allow(clippy::too_many_arguments)]
@@ -29,6 +71,8 @@ impl GuardEngine {
         verified_cert: Option<&VerifiedCertInfo>,
     ) -> GuardResponse {
         let cert_id = verified_cert.map(|c| c.leaf_cert_id.to_string());
+        let caller_cert_id = verified_cert.map(|c| c.leaf_cert_id);
+        let is_admin = verified_cert.is_some_and(|c| c.is_operator_admin);
         let cert_budget_bytes = verified_cert.and_then(|c| c.effective_budget_bytes);
         let cert_budgets: Vec<(String, u64)> = verified_cert
             .map(|c| {
@@ -38,14 +82,6 @@ impl GuardEngine {
                     .collect()
             })
             .unwrap_or_default();
-        let net_act = format!("net:{url}");
-        let net_digest =
-            compute_argv_digest_hex(&format!("{method:?}"), std::slice::from_ref(&url));
-        let action_id =
-            match self.record_intent(&net_act, &net_digest, "egress_proxy", verified_cert) {
-                Ok(id) => id,
-                Err(resp) => return resp,
-            };
         let raw_body = match body_b64 {
             Some(ref b64) => match B64.decode(b64) {
                 Ok(v) => Zeroizing::new(v),
@@ -58,6 +94,44 @@ impl GuardEngine {
             },
             None => Zeroizing::new(Vec::new()),
         };
+        let audit_url = sanitize_url_for_audit(&url);
+        let net_act = format!("net:{audit_url}");
+        let net_digest =
+            compute_argv_digest_hex(&format!("{method:?}"), std::slice::from_ref(&url));
+        let action_id =
+            match self.record_intent(&net_act, &net_digest, "egress_proxy", verified_cert) {
+                Ok(id) => id,
+                Err(resp) => return resp,
+            };
+
+        if matches!(method, NetMethod::Get | NetMethod::Head) && !raw_body.is_empty() {
+            let reason = format!(
+                "HTTP {method:?} request with non-empty body rejected fail-closed (body exfiltration blocked)"
+            );
+            self.record_outcome(
+                action_id,
+                &net_act,
+                "deny",
+                &reason,
+                None,
+                Some("network.get_head_body_denied"),
+                verified_cert,
+            );
+            self.log_event(AuditEvent::PolicyDecision {
+                action: net_act,
+                decision: "deny".into(),
+                reason: reason.clone(),
+                rule_id: Some("network.get_head_body_denied".into()),
+                cert_id,
+            });
+            return GuardResponse::denied(
+                reason,
+                Some(
+                    "Remove request body from GET/HEAD requests or use an explicitly authorized mutating method."
+                        .into(),
+                ),
+            );
+        }
 
         if !extract_opaque_handles(url.as_bytes()).is_empty() {
             let reason = "opaque handles cannot be embedded in HTTP URLs".to_string();
@@ -75,6 +149,13 @@ impl GuardEngine {
                 Some("provenance.opaque_denied"),
                 verified_cert,
             );
+            self.log_event(AuditEvent::PolicyDecision {
+                action: net_act,
+                decision: "deny".into(),
+                reason: reason.clone(),
+                rule_id: Some("provenance.opaque_denied".into()),
+                cert_id,
+            });
             return GuardResponse::denied(reason, None);
         }
 
@@ -88,15 +169,21 @@ impl GuardEngine {
         if let Ok((_, host, _, _)) = parse_canonical_destination(&url) {
             parsed_host = Some(host.clone());
             for (k, v) in headers {
-                match self
-                    .opaque_registry
-                    .dereference_for_http_host(v.as_bytes(), &host, now_secs)
-                {
+                match self.opaque_registry.dereference_for_http_url_for_caller(
+                    v.as_bytes(),
+                    &url,
+                    &host,
+                    now_secs,
+                    caller_cert_id,
+                    is_admin,
+                    MAX_HTTP_HEADER_DEREF_BYTES,
+                ) {
                     Ok((val_bytes, secrets, handles)) => {
                         let val_bytes = Zeroizing::new(val_bytes);
                         let val_str = match String::from_utf8(val_bytes.to_vec()) {
                             Ok(s) if !s.contains(['\0', '\r', '\n']) => s,
                             _ => {
+                                zeroize_header_values(deref_headers);
                                 let reason =
                                     "dereferenced opaque header value must be valid UTF-8 without control characters"
                                         .to_string();
@@ -114,6 +201,13 @@ impl GuardEngine {
                                     Some("provenance.opaque_denied"),
                                     verified_cert,
                                 );
+                                self.log_event(AuditEvent::PolicyDecision {
+                                    action: net_act,
+                                    decision: "deny".into(),
+                                    reason: reason.clone(),
+                                    rule_id: Some("provenance.opaque_denied".into()),
+                                    cert_id,
+                                });
                                 return GuardResponse::denied(reason, None);
                             }
                         };
@@ -126,6 +220,7 @@ impl GuardEngine {
                         }
                     }
                     Err(reason) => {
+                        zeroize_header_values(deref_headers);
                         self.log_event(AuditEvent::ProvenanceViolation {
                             session_id: self.session_id.clone(),
                             action: net_act.clone(),
@@ -140,14 +235,26 @@ impl GuardEngine {
                             Some("provenance.opaque_denied"),
                             verified_cert,
                         );
+                        self.log_event(AuditEvent::PolicyDecision {
+                            action: net_act,
+                            decision: "deny".into(),
+                            reason: reason.clone(),
+                            rule_id: Some("provenance.opaque_denied".into()),
+                            cert_id,
+                        });
                         return GuardResponse::denied(reason, None);
                     }
                 }
             }
-            match self
-                .opaque_registry
-                .dereference_for_http_host(&raw_body, &host, now_secs)
-            {
+            match self.opaque_registry.dereference_for_http_url_for_caller(
+                &raw_body,
+                &url,
+                &host,
+                now_secs,
+                caller_cert_id,
+                is_admin,
+                MAX_IPC_FRAME_BYTES,
+            ) {
                 Ok((body_bytes, secrets, handles)) => {
                     *deref_body = body_bytes;
                     extra_scrub_secrets.extend(secrets);
@@ -158,6 +265,7 @@ impl GuardEngine {
                     }
                 }
                 Err(reason) => {
+                    zeroize_header_values(deref_headers);
                     self.log_event(AuditEvent::ProvenanceViolation {
                         session_id: self.session_id.clone(),
                         action: net_act.clone(),
@@ -172,6 +280,13 @@ impl GuardEngine {
                         Some("provenance.opaque_denied"),
                         verified_cert,
                     );
+                    self.log_event(AuditEvent::PolicyDecision {
+                        action: net_act,
+                        decision: "deny".into(),
+                        reason: reason.clone(),
+                        rule_id: Some("provenance.opaque_denied".into()),
+                        cert_id,
+                    });
                     return GuardResponse::denied(reason, None);
                 }
             }
@@ -191,9 +306,7 @@ impl GuardEngine {
         let mut decision = explained.decision;
         if !matches!(decision, Decision::Deny { .. }) {
             if let Err(reason) = self.check_cedar_abac(&policy, &action) {
-                for (_, mut v) in deref_headers {
-                    v.zeroize();
-                }
+                zeroize_header_values(deref_headers);
                 self.record_outcome(
                     action_id,
                     &net_act,
@@ -204,7 +317,7 @@ impl GuardEngine {
                     verified_cert,
                 );
                 self.log_event(AuditEvent::PolicyDecision {
-                    action: format!("net:{url}"),
+                    action: net_act,
                     decision: "deny".into(),
                     reason: reason.clone(),
                     rule_id: Some("cedar.abac".into()),
@@ -214,9 +327,7 @@ impl GuardEngine {
             }
         }
         if let Decision::Deny { reason } = decision {
-            for (_, mut v) in deref_headers {
-                v.zeroize();
-            }
+            zeroize_header_values(deref_headers);
             self.record_outcome(
                 action_id,
                 &net_act,
@@ -227,7 +338,7 @@ impl GuardEngine {
                 verified_cert,
             );
             self.log_event(AuditEvent::PolicyDecision {
-                action: format!("net:{url}"),
+                action: net_act,
                 decision: "deny".into(),
                 reason: reason.clone(),
                 rule_id: Some(matched_rule),
@@ -241,13 +352,32 @@ impl GuardEngine {
             );
         }
 
-        if method.is_mutating() && self.is_tainted(&policy) {
+        let carries_opaque_secret = !deref_handles.is_empty();
+        let is_exfiltrating = method.is_mutating() || carries_opaque_secret;
+
+        if carries_opaque_secret
+            && !method.is_mutating()
+            && policy.manifest.approvals.require_on_network_post
+            && matches!(decision, Decision::Allow)
+        {
+            matched_rule = "approvals.require_on_network_post".to_string();
+            decision = Decision::RequireApproval {
+                reason:
+                    "HTTP request carrying dereferenced opaque handle requires explicit approval"
+                        .into(),
+                scope_key: format!("net:{method:?}:{audit_url}"),
+            };
+        }
+
+        if is_exfiltrating && self.is_tainted(&policy) {
             if policy.manifest.provenance.deny_mutating_when_tainted {
-                for (_, mut v) in deref_headers {
-                    v.zeroize();
-                }
-                let reason = "mutating HTTP request denied while session provenance is untrusted"
-                    .to_string();
+                zeroize_header_values(deref_headers);
+                let reason = if method.is_mutating() {
+                    "mutating HTTP request denied while session provenance is untrusted".to_string()
+                } else {
+                    "HTTP request carrying opaque handle denied while session provenance is untrusted"
+                        .to_string()
+                };
                 self.log_event(AuditEvent::ProvenanceViolation {
                     session_id: self.session_id.clone(),
                     action: net_act.clone(),
@@ -262,13 +392,24 @@ impl GuardEngine {
                     Some("provenance.tainted"),
                     verified_cert,
                 );
+                self.log_event(AuditEvent::PolicyDecision {
+                    action: net_act,
+                    decision: "deny".into(),
+                    reason: reason.clone(),
+                    rule_id: Some("provenance.tainted".into()),
+                    cert_id,
+                });
                 return GuardResponse::denied(reason, None);
             } else if policy.manifest.provenance.require_approval_when_tainted
                 && matches!(decision, Decision::Allow)
             {
                 matched_rule = "provenance.tainted".to_string();
                 decision = Decision::RequireApproval {
-                    reason: "session tainted by untrusted provenance; explicit approval required for mutating HTTP request".into(),
+                    reason: if method.is_mutating() {
+                        "session tainted by untrusted provenance; explicit approval required for mutating HTTP request".into()
+                    } else {
+                        "session tainted by untrusted provenance; explicit approval required for HTTP request carrying opaque handle".into()
+                    },
                     scope_key: format!("taint:{net_act}"),
                 };
             }
@@ -277,9 +418,7 @@ impl GuardEngine {
         match decision {
             Decision::Allow => {}
             Decision::Deny { reason } => {
-                for (_, mut v) in deref_headers {
-                    v.zeroize();
-                }
+                zeroize_header_values(deref_headers);
                 self.record_outcome(
                     action_id,
                     &net_act,
@@ -290,7 +429,7 @@ impl GuardEngine {
                     verified_cert,
                 );
                 self.log_event(AuditEvent::PolicyDecision {
-                    action: format!("net:{url}"),
+                    action: net_act,
                     decision: "deny".into(),
                     reason: reason.clone(),
                     rule_id: Some(matched_rule),
@@ -305,9 +444,7 @@ impl GuardEngine {
             }
             Decision::RequireApproval { reason, scope_key } => {
                 let Some(ref store) = self.cfg.approvals else {
-                    for (_, mut v) in deref_headers {
-                        v.zeroize();
-                    }
+                    zeroize_header_values(deref_headers);
                     let msg =
                         "network action requires approval without active ApprovalStore".to_string();
                     self.record_outcome(
@@ -320,7 +457,7 @@ impl GuardEngine {
                         verified_cert,
                     );
                     self.log_event(AuditEvent::PolicyDecision {
-                        action: format!("net:{url}"),
+                        action: net_act,
                         decision: "deny".into(),
                         reason: msg.clone(),
                         rule_id: Some(matched_rule),
@@ -344,20 +481,26 @@ impl GuardEngine {
                 ) {
                     Ok(d) => d,
                     Err(e) => {
-                        for (_, mut v) in deref_headers {
-                            v.zeroize();
-                        }
+                        zeroize_header_values(deref_headers);
+                        let msg = e.to_string();
+                        self.record_outcome(
+                            action_id,
+                            &net_act,
+                            "error",
+                            &msg,
+                            None,
+                            Some("approvals.digest_error"),
+                            verified_cert,
+                        );
                         return GuardResponse::Error {
                             code: "digest_error".into(),
-                            message: e.to_string(),
+                            message: msg,
                         };
                     }
                 };
                 if let Some(tid) = approval_ticket_id {
                     if let Err(e) = store.consume(tid, digest, unix_now_secs()) {
-                        for (_, mut v) in deref_headers {
-                            v.zeroize();
-                        }
+                        zeroize_header_values(deref_headers);
                         let msg = format!("approval verification failed: {e}");
                         self.record_outcome(
                             action_id,
@@ -369,7 +512,7 @@ impl GuardEngine {
                             verified_cert,
                         );
                         self.log_event(AuditEvent::PolicyDecision {
-                            action: format!("net:{url}"),
+                            action: net_act,
                             decision: "deny".into(),
                             reason: msg.clone(),
                             rule_id: Some("approvals.invalid_ticket".into()),
@@ -379,9 +522,7 @@ impl GuardEngine {
                     }
                     approval_granted = true;
                 } else {
-                    for (_, mut v) in deref_headers {
-                        v.zeroize();
-                    }
+                    zeroize_header_values(deref_headers);
                     match store.submit_request(
                         digest,
                         &scope_key,
@@ -400,7 +541,7 @@ impl GuardEngine {
                                 verified_cert,
                             );
                             self.log_event(AuditEvent::PolicyDecision {
-                                action: format!("net:{url}"),
+                                action: net_act,
                                 decision: "require_approval".into(),
                                 reason: reason.clone(),
                                 rule_id: Some(matched_rule),
@@ -414,23 +555,47 @@ impl GuardEngine {
                             };
                         }
                         Err(e) => {
+                            let msg = e.to_string();
+                            self.record_outcome(
+                                action_id,
+                                &net_act,
+                                "error",
+                                &msg,
+                                None,
+                                Some("approvals.store_error"),
+                                verified_cert,
+                            );
                             return GuardResponse::Error {
                                 code: "approval_store_error".into(),
-                                message: e.to_string(),
-                            }
+                                message: msg,
+                            };
                         }
                     }
                 }
             }
         }
 
-        let sink_host = parsed_host.as_deref().unwrap_or(url.as_str());
+        let sink_host = parsed_host.as_deref().unwrap_or(audit_url.as_str());
         for h in deref_handles {
             self.log_event(AuditEvent::OpaqueHandleDereferenced {
                 session_id: self.session_id.clone(),
                 handle_id: h,
                 sink: format!("http:{sink_host}"),
             });
+        }
+
+        // Feed ALL active opaque secrets into response scrubbing so an upstream cannot echo
+        // a previously uploaded opaque secret in a subsequent GET request.
+        for (h_id, sec) in self
+            .opaque_registry
+            .active_secret_payloads_for_scrubbing(unix_now_secs())
+        {
+            if !extra_scrub_secrets
+                .iter()
+                .any(|(existing, _)| existing == &h_id)
+            {
+                extra_scrub_secrets.push((h_id, sec));
+            }
         }
 
         let mut egress_req = EgressRequest {
@@ -453,9 +618,7 @@ impl GuardEngine {
             &cert_budgets,
         );
         egress_req.body.zeroize();
-        for (_, mut v) in egress_req.headers {
-            v.zeroize();
-        }
+        zeroize_header_values(egress_req.headers);
 
         match egress_res {
             Ok(mut resp) => {
@@ -483,7 +646,7 @@ impl GuardEngine {
                     && policy.manifest.provenance.taint_external_http
                     && !policy.is_trusted_http_source(&url)
                 {
-                    let src_host = parsed_host.as_deref().unwrap_or(url.as_str());
+                    let src_host = parsed_host.as_deref().unwrap_or(audit_url.as_str());
                     self.ratchet_provenance(
                         Some(IntegrityLevel::Untrusted),
                         None,
@@ -493,7 +656,7 @@ impl GuardEngine {
                 if let Some(ref gid) = grant_id {
                     self.log_event(AuditEvent::VaultAccess {
                         grant_id: gid.clone(),
-                        destination: url.clone(),
+                        destination: audit_url.clone(),
                         cert_id: cert_id.clone(),
                     });
                 }
@@ -508,7 +671,7 @@ impl GuardEngine {
                 );
                 self.log_event(AuditEvent::EgressRequest {
                     method: format!("{method:?}"),
-                    destination: url,
+                    destination: audit_url,
                     status: resp.status_code,
                     bytes_transferred: resp.bytes_received,
                     rule_id: Some(matched_rule),
@@ -529,7 +692,7 @@ impl GuardEngine {
                     verified_cert,
                 );
                 self.log_event(AuditEvent::PolicyDecision {
-                    action: format!("net:{url}"),
+                    action: net_act,
                     decision: "deny".into(),
                     reason: r.clone(),
                     rule_id: Some(matched_rule),
@@ -548,7 +711,7 @@ impl GuardEngine {
                     verified_cert,
                 );
                 self.log_event(AuditEvent::PolicyDecision {
-                    action: format!("net:{url}"),
+                    action: net_act,
                     decision: "deny".into(),
                     reason: r.clone(),
                     rule_id: Some("network.ssrf_blocked".into()),
@@ -567,7 +730,7 @@ impl GuardEngine {
                     verified_cert,
                 );
                 self.log_event(AuditEvent::PolicyDecision {
-                    action: format!("net:{url}"),
+                    action: net_act,
                     decision: "deny".into(),
                     reason: r.clone(),
                     rule_id: Some("credentials.grant_error".into()),
@@ -592,7 +755,7 @@ impl GuardEngine {
                     verified_cert,
                 );
                 self.log_event(AuditEvent::PolicyDecision {
-                    action: format!("net:{url}"),
+                    action: net_act,
                     decision: "deny".into(),
                     reason: reason.clone(),
                     rule_id: Some(rule_id.to_string()),
@@ -616,6 +779,13 @@ impl GuardEngine {
                     Some(matched_rule.as_str()),
                     verified_cert,
                 );
+                self.log_event(AuditEvent::PolicyDecision {
+                    action: net_act,
+                    decision: "deny".into(),
+                    reason: reason.clone(),
+                    rule_id: Some(matched_rule),
+                    cert_id,
+                });
                 GuardResponse::denied(reason, None)
             }
             Err(e) => {

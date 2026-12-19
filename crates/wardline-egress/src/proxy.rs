@@ -2,7 +2,7 @@
 
 use std::hint::black_box;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -20,9 +20,10 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::budgets::{BudgetStore, InFlightBudgetGuard, GLOBAL_BUDGET_KEY};
 use crate::client::{
-    connect_pinned, is_explicit_loopback_host, is_valid_http_header_name,
-    parse_content_length_strict, resolve_and_pin_with_test_loopback, trim_http_ows, EgressClient,
-    EgressRequest,
+    compute_deadline, connect_pinned, is_explicit_loopback_host, is_valid_http_header_name,
+    is_valid_http_header_value_bytes, parse_content_length_strict,
+    resolve_and_pin_with_test_loopback, trim_http_ows, validate_host_name_with_test_loopback,
+    EgressClient, EgressRequest,
 };
 use crate::stream::{
     read_response_head_streaming, scrub_headers, HeadReadFailure, IncrementalChunkedDecoder,
@@ -690,10 +691,10 @@ fn read_client_request_head(
                             h.name
                         ))
                     })?;
-                    if val.contains(['\0', '\r', '\n']) {
+                    if !is_valid_http_header_value_bytes(val.as_bytes()) {
                         chunk.zeroize();
                         return Err(ClientReadError::BadRequest(format!(
-                            "CRLF/NUL injection in header '{}' rejected",
+                            "control/CRLF injection in header '{}' rejected",
                             h.name
                         )));
                     }
@@ -916,6 +917,7 @@ fn is_hop_by_hop_header(name: &str, connection_tokens: &[String]) -> bool {
         || name.eq_ignore_ascii_case("content-length")
         || name.eq_ignore_ascii_case("host")
         || name.eq_ignore_ascii_case("accept-encoding")
+        || name.eq_ignore_ascii_case("expect")
         || connection_tokens
             .iter()
             .any(|tok| name.eq_ignore_ascii_case(tok))
@@ -1009,19 +1011,16 @@ fn resolve_reverse_proxy_target(
         ));
     }
 
-    let chosen = matching_rules
-        .iter()
-        .copied()
-        .find(|r| {
-            r.matches(&r.scheme, &r.host_pattern, r.port, &rest_path) && r.allows_method(method)
-        })
-        .or_else(|| {
-            matching_rules
-                .iter()
-                .copied()
-                .find(|r| r.matches(&r.scheme, &r.host_pattern, r.port, &rest_path))
-        })
-        .unwrap_or(matching_rules[0]);
+    let Some(chosen) = matching_rules.iter().copied().find(|r| {
+        r.matches(&r.scheme, &r.host_pattern, r.port, &rest_path)
+            && r.allows_method(method)
+            && r.allows_grant(explicit_grant.as_deref())
+    }) else {
+        return Err(format!(
+            "destination alias '{alias}' does not permit {} on '{rest_path}' with requested grant",
+            method.as_str()
+        ));
+    };
 
     if chosen.host_pattern.contains('*') {
         return Err(format!(
@@ -1071,19 +1070,34 @@ fn parse_connect_authority(target: &str) -> Result<(String, u16), String> {
         let Some(p_str) = after.strip_prefix(':') else {
             return Err("CONNECT target missing explicit port".into());
         };
-        (addr.to_ascii_lowercase(), p_str)
+        let ipv6 = addr
+            .parse::<Ipv6Addr>()
+            .map_err(|_| "invalid IPv6 literal in CONNECT target".to_string())?;
+        (ipv6.to_string(), p_str)
     } else {
         let Some((h, p_str)) = target.rsplit_once(':') else {
             return Err("CONNECT target missing explicit port".into());
         };
-        if h.contains(':') {
-            return Err("unbracketed IPv6 literal in CONNECT target".into());
+        if h.contains(':') || h.contains('[') || h.contains(']') {
+            return Err("invalid host syntax in CONNECT target".into());
         }
-        (h.to_ascii_lowercase(), p_str)
+        let h_lc = h.to_ascii_lowercase();
+        if h_lc.is_empty() || h_lc.starts_with('.') || h_lc.contains("..") {
+            return Err("invalid host in CONNECT target".into());
+        }
+        let clean = h_lc.strip_suffix('.').unwrap_or(&h_lc);
+        if clean.is_empty()
+            || !clean
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+            || clean
+                .split('.')
+                .any(|lbl| lbl.is_empty() || lbl.starts_with('-') || lbl.ends_with('-'))
+        {
+            return Err("invalid host characters in CONNECT target".into());
+        }
+        (clean.to_string(), p_str)
     };
-    if host.is_empty() || host.starts_with('.') {
-        return Err("invalid host in CONNECT target".into());
-    }
     if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
         return Err("invalid port in CONNECT target".into());
     }
@@ -1129,51 +1143,43 @@ fn connect_requires_http_approval(policy: &CompiledPolicy, host: &str) -> bool {
     if policy.manifest.approvals.require_on_network_post {
         return true;
     }
+    let host_trimmed = host.trim_end_matches('.');
     policy.manifest.approvals.require_for.iter().any(|rule| {
-        if !rule.action.eq_ignore_ascii_case("http") {
+        if !rule.action.trim().eq_ignore_ascii_case("http") {
             return false;
         }
         rule.hosts.is_empty()
             || rule.hosts.iter().any(|h| {
-                let resolved = policy
-                    .resolve_destination_alias(h)
-                    .map(|d| extract_host_from_spec_local(&d.host))
-                    .unwrap_or(h.as_str());
-                host_matches_pattern(host, resolved)
+                let h_resolved = policy
+                    .resolve_exact_alias_host(h)
+                    .unwrap_or_else(|| extract_host_from_spec_local(h));
+                let h_pat = h_resolved.trim_end_matches('.');
+                h_pat == "*" || host_matches_pattern(host_trimmed, h_pat)
             })
     })
 }
 
-fn find_connect_rule<'a>(
+fn matching_connect_rules<'a>(
     policy: &'a CompiledPolicy,
     host: &str,
     port: u16,
     allow_loopback_for_tests: bool,
-) -> Option<&'a DestinationRule> {
+) -> Vec<&'a DestinationRule> {
     let loopback_http_ok = allow_loopback_for_tests && is_explicit_loopback_host(host);
-    let mut best: Option<(&'a DestinationRule, (bool, bool))> = None;
-    for rule in &policy.destination_rules {
-        if rule.port != port || !host_matches_pattern(host, &rule.host_pattern) {
-            continue;
-        }
-        if rule.scheme != "https" && !(loopback_http_ok && rule.scheme == "http") {
-            continue;
-        }
-        let score = (rule.alias.is_some(), !rule.host_pattern.starts_with("*."));
-        let replace = match best {
-            None => true,
-            Some((_, prev)) => score > prev,
-        };
-        if replace {
-            best = Some((rule, score));
-        }
-    }
-    best.map(|(r, _)| r)
+    policy
+        .destination_rules
+        .iter()
+        .filter(|rule| {
+            rule.port == port
+                && host_matches_pattern(host, &rule.host_pattern)
+                && (rule.scheme == "https" || (loopback_http_ok && rule.scheme == "http"))
+        })
+        .collect()
 }
 
 fn handle_client_connection(mut client: TcpStream, ctx: Arc<ProxyContext>) {
     let io_timeout = Duration::from_millis(ctx.config.io_timeout_ms.max(200));
-    let request_deadline = Instant::now() + io_timeout;
+    let request_deadline = compute_deadline(io_timeout);
     let _ = client.set_read_timeout(Some(io_timeout));
     let _ = client.set_write_timeout(Some(io_timeout));
 
@@ -1246,7 +1252,7 @@ fn handle_client_connection(mut client: TcpStream, ctx: Arc<ProxyContext>) {
             );
             return;
         }
-        handle_connect_tunnel(client, &head.target, &head.excess, &ctx);
+        handle_connect_tunnel(client, &head.target, head.header_bytes, &head.excess, &ctx);
         return;
     }
 
@@ -1425,16 +1431,43 @@ fn handle_http_forward(
         Ok(o) => o,
         Err(err) => {
             ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
-            let (status, code) = match &err {
-                EgressError::BlockedDestination(_) => (403, "blocked_destination"),
-                EgressError::PolicyDenied(_) => (403, "policy_denied"),
-                EgressError::ApprovalRequired { .. } => (403, "approval_required"),
-                EgressError::CredentialError(_) => (403, "credential_error"),
-                EgressError::ByteBudgetExceeded(_) => (403, "byte_budget_exceeded"),
-                EgressError::ResponseTooLarge(_) => (502, "response_too_large"),
-                EgressError::Transport(_) => (502, "bad_gateway"),
+            let (status, code, clean_reason) = match &err {
+                EgressError::BlockedDestination(_) => (
+                    403,
+                    "blocked_destination",
+                    "destination blocked by egress guard".to_string(),
+                ),
+                EgressError::PolicyDenied(_) => (
+                    403,
+                    "policy_denied",
+                    scrub_error_reason(&err.to_string(), None, ctx.vault.as_deref()),
+                ),
+                EgressError::ApprovalRequired { .. } => (
+                    403,
+                    "approval_required",
+                    scrub_error_reason(&err.to_string(), None, ctx.vault.as_deref()),
+                ),
+                EgressError::CredentialError(_) => (
+                    403,
+                    "credential_error",
+                    "credential grant scope mismatch or unavailable".to_string(),
+                ),
+                EgressError::ByteBudgetExceeded(_) => (
+                    403,
+                    "byte_budget_exceeded",
+                    scrub_error_reason(&err.to_string(), None, ctx.vault.as_deref()),
+                ),
+                EgressError::ResponseTooLarge(_) => (
+                    502,
+                    "response_too_large",
+                    scrub_error_reason(&err.to_string(), None, ctx.vault.as_deref()),
+                ),
+                EgressError::Transport(_) => (
+                    502,
+                    "bad_gateway",
+                    scrub_error_reason(&err.to_string(), None, ctx.vault.as_deref()),
+                ),
             };
-            let clean_reason = scrub_error_reason(&err.to_string(), None, ctx.vault.as_deref());
             let _ = write_json_error(&mut client, status, code, &clean_reason, None);
             return;
         }
@@ -1513,7 +1546,7 @@ fn handle_http_forward(
         .filter(|(k, v)| {
             !is_response_hop_by_hop(k, &response_connection_tokens)
                 && is_valid_http_header_name(k)
-                && !v.contains(['\0', '\r', '\n'])
+                && is_valid_http_header_value_bytes(v.as_bytes())
         })
         .collect();
 
@@ -1651,20 +1684,30 @@ fn handle_http_forward(
             }
         }
 
+        opened
+            .stream
+            .set_read_timeout_cap(Some(Duration::from_millis(250)));
         let mut scratch = Zeroizing::new([0u8; 4096]);
-        while need_more && !ctx.shutdown.load(Ordering::Acquire) {
-            let now = Instant::now();
-            if now >= opened.deadline {
+        while need_more {
+            if ctx.shutdown.load(Ordering::Acquire) {
                 stream_ok = false;
                 break;
             }
-            let _ = opened
-                .stream
-                .set_read_timeout(Some((opened.deadline - now).max(Duration::from_millis(1))));
+            if Instant::now() >= opened.deadline {
+                stream_ok = false;
+                break;
+            }
             let n = match opened.stream.read(&mut scratch[..]) {
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    if ctx.shutdown.load(Ordering::Acquire) || Instant::now() >= opened.deadline {
+                        stream_ok = false;
+                        break;
+                    }
+                    continue;
+                }
                 Err(_) => {
                     stream_ok = false;
                     break;
@@ -1859,8 +1902,7 @@ fn handle_http_forward(
 
         let mut scratch = Zeroizing::new([0u8; 8192]);
         while need_more {
-            let now = Instant::now();
-            if now >= opened.deadline {
+            if Instant::now() >= opened.deadline {
                 scratch.zeroize();
                 if total_read > 0 {
                     let _ = egress_client.record_stream_bytes(
@@ -1883,9 +1925,6 @@ fn handle_http_forward(
                 );
                 return;
             }
-            let _ = opened
-                .stream
-                .set_read_timeout(Some((opened.deadline - now).max(Duration::from_millis(1))));
             let n = match opened.stream.read(&mut scratch[..]) {
                 Ok(0) => break,
                 Ok(n) => n,
@@ -2117,13 +2156,28 @@ struct TunnelRelayShared {
     stop: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     idle_timeout: Duration,
+    tunnel_start: Instant,
+    last_activity_ms: AtomicU64,
     tunnel_deadline: Instant,
     in_flight: Mutex<InFlightBudgetGuard<Arc<BudgetStore>>>,
 }
 
+impl TunnelRelayShared {
+    fn mark_activity(&self) {
+        let elapsed_ms = u64::try_from(self.tunnel_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last_activity_ms
+            .fetch_max(elapsed_ms, Ordering::AcqRel);
+    }
+
+    fn idle_elapsed(&self) -> Duration {
+        let now_ms = u64::try_from(self.tunnel_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let last_ms = self.last_activity_ms.load(Ordering::Acquire);
+        Duration::from_millis(now_ms.saturating_sub(last_ms))
+    }
+}
+
 fn relay_one_direction(mut src: TcpStream, mut dst: TcpStream, shared: Arc<TunnelRelayShared>) {
     let mut buf = [0u8; 8192];
-    let mut last_activity = Instant::now();
     loop {
         if shared.stop.load(Ordering::Acquire) || shared.shutdown.load(Ordering::Acquire) {
             let _ = dst.shutdown(Shutdown::Write);
@@ -2141,7 +2195,7 @@ fn relay_one_direction(mut src: TcpStream, mut dst: TcpStream, shared: Arc<Tunne
                 break;
             }
             Ok(n) => {
-                last_activity = Instant::now();
+                shared.mark_activity();
                 let n_u64 = n as u64;
                 let prev = shared.relayed_additional.fetch_add(n_u64, Ordering::AcqRel);
                 let over_cap = prev.saturating_add(n_u64) > shared.cap_bytes;
@@ -2169,7 +2223,7 @@ fn relay_one_direction(mut src: TcpStream, mut dst: TcpStream, shared: Arc<Tunne
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                if last_activity.elapsed() >= shared.idle_timeout
+                if shared.idle_elapsed() >= shared.idle_timeout
                     || Instant::now() >= shared.tunnel_deadline
                 {
                     shared.stop.store(true, Ordering::Release);
@@ -2189,6 +2243,7 @@ fn relay_one_direction(mut src: TcpStream, mut dst: TcpStream, shared: Arc<Tunne
 fn handle_connect_tunnel(
     mut client: TcpStream,
     target: &str,
+    header_bytes: usize,
     excess_bytes: &[u8],
     ctx: &ProxyContext,
 ) {
@@ -2225,14 +2280,11 @@ fn handle_connect_tunnel(
         return;
     }
 
-    if ctx
-        .policy
-        .manifest
-        .operator_forbid
-        .hosts
-        .iter()
-        .any(|h| host_matches_pattern(&host, h))
-    {
+    let host_trimmed = host.trim_end_matches('.');
+    if ctx.policy.manifest.operator_forbid.hosts.iter().any(|h| {
+        let h_trimmed = h.trim();
+        h_trimmed == "*" || host_matches_pattern(host_trimmed, h_trimmed.trim_end_matches('.'))
+    }) {
         ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
         let _ = write_json_error(
             &mut client,
@@ -2244,12 +2296,13 @@ fn handle_connect_tunnel(
         return;
     }
 
-    let Some(matched_rule) = find_connect_rule(
+    let matching = matching_connect_rules(
         &ctx.policy,
         &host,
         port,
         ctx.config.allow_loopback_upstream_for_tests,
-    ) else {
+    );
+    if matching.is_empty() {
         ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
         let _ = write_json_error(
             &mut client,
@@ -2259,7 +2312,7 @@ fn handle_connect_tunnel(
             None,
         );
         return;
-    };
+    }
 
     const ALL_METHODS: [NetMethod; 6] = [
         NetMethod::Get,
@@ -2269,11 +2322,69 @@ fn handle_connect_tunnel(
         NetMethod::Patch,
         NetMethod::Delete,
     ];
-    let narrows_path = matched_rule.path_prefix != "/" || !matched_rule.allow_subpaths;
-    let restricts_methods = !matched_rule.methods.is_empty()
-        && ALL_METHODS.iter().any(|&m| !matched_rule.allows_method(m));
+    let is_unrestricted_root = |r: &DestinationRule| -> bool {
+        let full_path = r.path_prefix == "/" && r.allow_subpaths;
+        let all_methods = r.methods.is_empty() || ALL_METHODS.iter().all(|&m| r.allows_method(m));
+        full_path && all_methods
+    };
+
+    let mut selected_root: Option<(&DestinationRule, (bool, bool))> = None;
+    for &rule in &matching {
+        if !is_unrestricted_root(rule) {
+            continue;
+        }
+        let score = (rule.alias.is_some(), !rule.host_pattern.starts_with("*."));
+        if selected_root.is_none_or(|(_, prev)| score > prev) {
+            selected_root = Some((rule, score));
+        }
+    }
+    let Some((matched_rule, _)) = selected_root else {
+        ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
+        let _ = write_json_error(
+            &mut client,
+            403,
+            "connect_tunnel_denied",
+            "CONNECT tunnel denied because policy requires approval or path/method inspection; use /proxy/<alias>/ reverse proxy instead",
+            None,
+        );
+        return;
+    };
+
+    let has_conflicting_rule = matching.iter().any(|&other| {
+        if std::ptr::eq(other, matched_rule) {
+            return false;
+        }
+        let other_restricts_methods =
+            !other.methods.is_empty() && ALL_METHODS.iter().any(|&m| !other.allows_method(m));
+        let other_tighter_bytes = match (other.max_bytes_total, matched_rule.max_bytes_total) {
+            (Some(ob), Some(mb)) => ob < mb,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        let other_tighter_reqs = match (other.max_requests, matched_rule.max_requests) {
+            (Some(or), Some(mr)) => or < mr,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        let other_distinct_grant = other.bind_grant != matched_rule.bind_grant;
+        let other_narrows_path = other.path_prefix != "/" || !other.allow_subpaths;
+        let other_distinct_cap_bucket = other.alias != matched_rule.alias
+            && (other.max_bytes_total.is_some() || other.max_requests.is_some());
+        let other_narrows_with_restriction = other_narrows_path
+            && (other_restricts_methods
+                || other_distinct_grant
+                || other.bind_grant.is_some()
+                || other.max_bytes_total.is_some()
+                || other.max_requests.is_some());
+        other_restricts_methods
+            || other_tighter_bytes
+            || other_tighter_reqs
+            || other_distinct_grant
+            || other_distinct_cap_bucket
+            || other_narrows_with_restriction
+    });
     let requires_approval = connect_requires_http_approval(&ctx.policy, &host);
-    if narrows_path || restricts_methods || requires_approval {
+    if has_conflicting_rule || requires_approval {
         ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
         let _ = write_json_error(
             &mut client,
@@ -2285,20 +2396,27 @@ fn handle_connect_tunnel(
         return;
     }
 
-    let addrs = match resolve_and_pin_with_test_loopback(
+    if let Err(err) = validate_host_name_with_test_loopback(
         &host,
-        port,
         &ctx.policy.manifest.network,
         ctx.config.allow_loopback_upstream_for_tests,
     ) {
-        Ok(a) => a,
-        Err(err) => {
-            ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
-            let clean_reason = scrub_error_reason(&err.to_string(), None, ctx.vault.as_deref());
-            let _ = write_json_error(&mut client, 403, "blocked_destination", &clean_reason, None);
-            return;
-        }
-    };
+        ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
+        let (status, code, clean_reason) = match &err {
+            EgressError::BlockedDestination(_) => (
+                403,
+                "blocked_destination",
+                "destination blocked by egress guard".to_string(),
+            ),
+            _ => (
+                502,
+                "bad_gateway",
+                scrub_error_reason(&err.to_string(), None, ctx.vault.as_deref()),
+            ),
+        };
+        let _ = write_json_error(&mut client, status, code, &clean_reason, None);
+        return;
+    }
 
     let budget_key = matched_rule.alias.clone().unwrap_or_else(|| host.clone());
     let host_max_bytes = matched_rule.max_bytes_total;
@@ -2325,15 +2443,60 @@ fn handle_connect_tunnel(
         );
         return;
     }
+    if host_max_bytes == Some(0) || global_max_bytes == Some(0) {
+        ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
+        let _ = write_json_error(
+            &mut client,
+            403,
+            "byte_budget_exceeded",
+            "CONNECT tunnel denied: configured byte budget cap is 0 bytes",
+            None,
+        );
+        return;
+    }
 
-    let mut live_cap = per_req_cap.saturating_sub(excess_len);
+    let connect_charge = (header_bytes as u64).saturating_add(excess_len).max(1);
+    let probe_charge = if excess_len == 0 {
+        connect_charge.saturating_add(1)
+    } else {
+        connect_charge
+    };
+
+    let mut precheck_entries: Vec<(&str, u64, Option<u64>, Option<u64>)> = Vec::with_capacity(2);
+    precheck_entries.push((
+        budget_key.as_str(),
+        probe_charge,
+        host_max_bytes,
+        host_max_reqs,
+    ));
+    if global_max_bytes.is_some() || global_max_reqs.is_some() {
+        precheck_entries.push((
+            GLOBAL_BUDGET_KEY,
+            probe_charge,
+            global_max_bytes,
+            global_max_reqs,
+        ));
+    }
+
+    let mut reserve_entries: Vec<(&str, u64, Option<u64>, Option<u64>)> = Vec::with_capacity(2);
+    reserve_entries.push((
+        budget_key.as_str(),
+        connect_charge,
+        host_max_bytes,
+        host_max_reqs,
+    ));
+    if global_max_bytes.is_some() || global_max_reqs.is_some() {
+        reserve_entries.push((
+            GLOBAL_BUDGET_KEY,
+            connect_charge,
+            global_max_bytes,
+            global_max_reqs,
+        ));
+    }
+
+    // Precheck budgets BEFORE DNS lookup (blocks zero/exhausted caps without dialing or DNS).
     if let Some(b_store) = ctx.budgets.as_deref() {
-        if let Err(err) = b_store.check_and_reserve_request(
-            &budget_key,
-            excess_len,
-            host_max_bytes,
-            host_max_reqs,
-        ) {
+        if let Err(err) = b_store.precheck_request_many(&precheck_entries) {
             ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
             let clean_reason = scrub_error_reason(&err.to_string(), None, ctx.vault.as_deref());
             let _ = write_json_error(
@@ -2345,24 +2508,74 @@ fn handle_connect_tunnel(
             );
             return;
         }
-        if global_max_bytes.is_some() || global_max_reqs.is_some() {
-            if let Err(err) = b_store.check_and_reserve_request(
-                GLOBAL_BUDGET_KEY,
-                excess_len,
-                global_max_bytes,
-                global_max_reqs,
-            ) {
+    } else {
+        if let Some(hb) = host_max_bytes {
+            if probe_charge > hb {
                 ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
-                let clean_reason = scrub_error_reason(&err.to_string(), None, ctx.vault.as_deref());
                 let _ = write_json_error(
                     &mut client,
                     403,
                     "byte_budget_exceeded",
-                    &clean_reason,
+                    &format!("CONNECT request exceeded host byte cap of {hb} bytes"),
                     None,
                 );
                 return;
             }
+        }
+        if let Some(gb) = global_max_bytes {
+            if probe_charge > gb {
+                ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
+                let _ = write_json_error(
+                    &mut client,
+                    403,
+                    "byte_budget_exceeded",
+                    &format!("CONNECT request exceeded global byte cap of {gb} bytes"),
+                    None,
+                );
+                return;
+            }
+        }
+    }
+
+    let addrs = match resolve_and_pin_with_test_loopback(
+        &host,
+        port,
+        &ctx.policy.manifest.network,
+        ctx.config.allow_loopback_upstream_for_tests,
+    ) {
+        Ok(a) => a,
+        Err(err) => {
+            ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
+            let (status, code, clean_reason) = match &err {
+                EgressError::BlockedDestination(_) => (
+                    403,
+                    "blocked_destination",
+                    "destination blocked by egress guard".to_string(),
+                ),
+                _ => (
+                    502,
+                    "bad_gateway",
+                    scrub_error_reason(&err.to_string(), None, ctx.vault.as_deref()),
+                ),
+            };
+            let _ = write_json_error(&mut client, status, code, &clean_reason, None);
+            return;
+        }
+    };
+
+    let mut live_cap = per_req_cap.saturating_sub(excess_len);
+    if let Some(b_store) = ctx.budgets.as_deref() {
+        if let Err(err) = b_store.check_and_reserve_many(&reserve_entries) {
+            ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
+            let clean_reason = scrub_error_reason(&err.to_string(), None, ctx.vault.as_deref());
+            let _ = write_json_error(
+                &mut client,
+                403,
+                "byte_budget_exceeded",
+                &clean_reason,
+                None,
+            );
+            return;
         }
         match b_store.remaining_bytes(&budget_key, host_max_bytes) {
             Ok(Some(rem)) => live_cap = live_cap.min(rem),
@@ -2388,33 +2601,23 @@ fn handle_connect_tunnel(
         }
     } else {
         if let Some(hb) = host_max_bytes {
-            if excess_len > hb {
-                ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
-                let _ = write_json_error(
-                    &mut client,
-                    403,
-                    "byte_budget_exceeded",
-                    &format!("CONNECT payload exceeded host byte cap of {hb} bytes"),
-                    None,
-                );
-                return;
-            }
-            live_cap = live_cap.min(hb.saturating_sub(excess_len));
+            live_cap = live_cap.min(hb.saturating_sub(connect_charge));
         }
         if let Some(gb) = global_max_bytes {
-            if excess_len > gb {
-                ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
-                let _ = write_json_error(
-                    &mut client,
-                    403,
-                    "byte_budget_exceeded",
-                    &format!("CONNECT payload exceeded global byte cap of {gb} bytes"),
-                    None,
-                );
-                return;
-            }
-            live_cap = live_cap.min(gb.saturating_sub(excess_len));
+            live_cap = live_cap.min(gb.saturating_sub(connect_charge));
         }
+    }
+
+    if live_cap == 0 && excess_len == 0 {
+        ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
+        let _ = write_json_error(
+            &mut client,
+            403,
+            "byte_budget_exceeded",
+            "CONNECT tunnel denied: remaining byte budget exhausted",
+            None,
+        );
+        return;
     }
 
     let io_timeout = Duration::from_millis(ctx.config.io_timeout_ms.max(200));
@@ -2423,7 +2626,9 @@ fn handle_connect_tunnel(
         .connect_timeout_ms
         .min(ctx.policy.manifest.network.connect_timeout_ms.max(500))
         .max(200);
-    let mut upstream = match connect_pinned(&addrs, Duration::from_millis(connect_ms), io_timeout) {
+    let connect_timeout = Duration::from_millis(connect_ms);
+    let connect_deadline = compute_deadline(connect_timeout);
+    let mut upstream = match connect_pinned(&addrs, connect_timeout, io_timeout, connect_deadline) {
         Ok(s) => s,
         Err(err) => {
             ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
@@ -2432,6 +2637,7 @@ fn handle_connect_tunnel(
             return;
         }
     };
+    let _ = upstream.set_write_timeout(Some(io_timeout));
 
     if client
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -2469,7 +2675,8 @@ fn handle_connect_tunnel(
 
     let relayed_additional = Arc::new(AtomicU64::new(0));
     let max_tunnel_duration = io_timeout.saturating_mul(4).max(Duration::from_secs(60));
-    let tunnel_deadline = Instant::now() + max_tunnel_duration;
+    let tunnel_start = Instant::now();
+    let tunnel_deadline = compute_deadline(max_tunnel_duration);
     let in_flight_guard = InFlightBudgetGuard::new(
         ctx.budgets.clone(),
         &[
@@ -2485,6 +2692,8 @@ fn handle_connect_tunnel(
         stop: Arc::new(AtomicBool::new(false)),
         shutdown: Arc::clone(&ctx.shutdown),
         idle_timeout: io_timeout,
+        tunnel_start,
+        last_activity_ms: AtomicU64::new(0),
         tunnel_deadline,
         in_flight: Mutex::new(in_flight_guard),
     });

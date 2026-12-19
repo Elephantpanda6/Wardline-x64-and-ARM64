@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -17,7 +17,7 @@ use wardline_egress::{
     ProxyConfig, SseEvent, SseParser, StreamScrubber, GLOBAL_BUDGET_KEY,
 };
 use wardline_policy::CompiledPolicy;
-use wardline_vault::{SecretGrant, VaultStore};
+use wardline_vault::{SecretBytes, SecretGrant, VaultStore};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1544,4 +1544,828 @@ require_on_network_post = false
 
     srv.join().expect("join mock upstream");
     proxy.join();
+}
+
+// =========================================================================
+// 8. Session 4 Deep Hardening Regression Tests (S4B-H1..H4, M2..M4, L1..L2)
+// =========================================================================
+
+#[test]
+fn s4b_h1_reverse_proxy_fails_closed_on_path_method_and_grant_mismatch() {
+    let dir = TempDirGuard::new("s4b-h1-revproxy");
+    let vault = Arc::new(VaultStore::open(&dir.path.join("vault")).expect("open vault"));
+    let svc_secret = ["ward", "_s4b_h1_", "bound_8821"].concat();
+    let other_secret = ["ward", "_s4b_h1_", "other_1199"].concat();
+    vault
+        .store_secret(
+            SecretGrant {
+                grant_id: "svc_tok".into(),
+                host_pattern: "127.0.0.1".into(),
+                path_prefix: "/".into(),
+                header_name: "Authorization".into(),
+                value_prefix: "Bearer ".into(),
+                methods: vec![],
+                expires_at_unix: Some(unix_now() + 3600),
+            },
+            svc_secret.as_bytes(),
+        )
+        .expect("store svc_tok");
+    vault
+        .store_secret(
+            SecretGrant {
+                grant_id: "other_tok".into(),
+                host_pattern: "127.0.0.1".into(),
+                path_prefix: "/".into(),
+                header_name: "Authorization".into(),
+                value_prefix: "Bearer ".into(),
+                methods: vec![],
+                expires_at_unix: Some(unix_now() + 3600),
+            },
+            other_secret.as_bytes(),
+        )
+        .expect("store other_tok");
+
+    let sentinel = TcpListener::bind("127.0.0.1:0").expect("bind sentinel");
+    sentinel.set_nonblocking(true).expect("nonblocking");
+    let port = sentinel.local_addr().expect("addr").port();
+
+    // Catch-all allowed_destinations on the same host + narrow bound alias `svc`:
+    // mismatched method, path, or explicit grant on `/proxy/svc/...` MUST fail closed with 403
+    // inside reverse-proxy resolution and NEVER auto-inject `svc_tok` onto unrelated paths/methods!
+    let policy = Arc::new(
+        CompiledPolicy::from_toml_str(&format!(
+            r#"
+version = 1
+name = "s4b-h1"
+[execution]
+isolation = "L1"
+[network]
+egress_mode = "proxy_only"
+allowed_destinations = ["http://127.0.0.1:{port}/**"]
+[[network.destinations]]
+alias = "svc"
+host = "http://127.0.0.1:{port}"
+paths = ["/v1/**"]
+methods = ["GET"]
+bind_grant = "svc_tok"
+[credentials]
+allowed_grants = ["svc_tok", "other_tok"]
+[approvals]
+require_on_network_post = false
+"#
+        ))
+        .expect("compile policy"),
+    );
+
+    let proxy = start_egress_proxy(
+        policy,
+        Some(vault),
+        None,
+        ProxyConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            allow_loopback_upstream_for_tests: true,
+            ..ProxyConfig::default()
+        },
+    )
+    .expect("start proxy");
+
+    // 1. Method mismatch (POST vs allowed GET)
+    let r_method = send_raw_http(
+        proxy.bind_addr(),
+        b"POST /proxy/svc/v1/items HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
+    );
+    assert_eq!(http_status_code(&r_method), 403);
+
+    // 2. Path mismatch (/admin vs /v1/**)
+    let r_path = send_raw_http(
+        proxy.bind_addr(),
+        b"GET /proxy/svc/admin/delete HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert_eq!(http_status_code(&r_path), 403);
+
+    // 3. Explicit grant mismatch (other_tok vs bind_grant = svc_tok)
+    let r_grant = send_raw_http(
+        proxy.bind_addr(),
+        b"GET /proxy/svc/v1/items HTTP/1.1\r\nHost: localhost\r\nX-Wardline-Grant: other_tok\r\n\r\n",
+    );
+    assert_eq!(http_status_code(&r_grant), 403);
+
+    proxy.join();
+    assert!(
+        matches!(sentinel.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "mismatched /proxy/<alias> requests must never dial upstream or inject bind_grant"
+    );
+}
+
+#[test]
+fn s4b_h2_connect_operator_forbid_and_approval_parity_with_eval() {
+    let sentinel = TcpListener::bind("127.0.0.1:0").expect("bind sentinel");
+    sentinel.set_nonblocking(true).expect("nonblocking");
+    let port = sentinel.local_addr().expect("addr").port();
+
+    let policies = [
+        // 1. operator_forbid wildcard "*"
+        format!(
+            r#"
+version = 1
+name = "s4b-h2-forbid-star"
+[operator_forbid]
+hosts = ["*"]
+[execution]
+isolation = "L1"
+[network]
+egress_mode = "proxy_only"
+allowed_destinations = ["http://127.0.0.1:{port}/**"]
+[approvals]
+require_on_network_post = false
+"#
+        ),
+        // 2. operator_forbid with whitespace + trailing dot
+        format!(
+            r#"
+version = 1
+name = "s4b-h2-forbid-dot"
+[operator_forbid]
+hosts = [" 127.0.0.1. "]
+[execution]
+isolation = "L1"
+[network]
+egress_mode = "proxy_only"
+allowed_destinations = ["http://127.0.0.1:{port}/**"]
+[approvals]
+require_on_network_post = false
+"#
+        ),
+        // 3. approvals.require_for with padded action `" http "` and `"*"`
+        format!(
+            r#"
+version = 1
+name = "s4b-h2-appr-star"
+[execution]
+isolation = "L1"
+[network]
+egress_mode = "proxy_only"
+allowed_destinations = ["http://127.0.0.1:{port}/**"]
+[approvals]
+require_on_network_post = false
+[[approvals.require_for]]
+action = " http "
+hosts = ["*"]
+"#
+        ),
+        // 4. approvals.require_for with full URL host spec
+        format!(
+            r#"
+version = 1
+name = "s4b-h2-appr-url"
+[execution]
+isolation = "L1"
+[network]
+egress_mode = "proxy_only"
+allowed_destinations = ["http://127.0.0.1:{port}/**"]
+[approvals]
+require_on_network_post = false
+[[approvals.require_for]]
+action = "http"
+hosts = ["http://127.0.0.1:{port}/v1"]
+"#
+        ),
+        // 5. approvals.require_for referencing exact destination alias name
+        format!(
+            r#"
+version = 1
+name = "s4b-h2-appr-alias"
+[execution]
+isolation = "L1"
+[network]
+egress_mode = "proxy_only"
+[[network.destinations]]
+alias = "local_svc"
+host = "http://127.0.0.1:{port}"
+[approvals]
+require_on_network_post = false
+[[approvals.require_for]]
+action = "http"
+hosts = ["local_svc"]
+"#
+        ),
+    ];
+
+    for (idx, toml_src) in policies.iter().enumerate() {
+        let policy = Arc::new(CompiledPolicy::from_toml_str(toml_src).expect("compile policy"));
+        let proxy = start_egress_proxy(
+            policy,
+            None,
+            None,
+            ProxyConfig {
+                bind_addr: "127.0.0.1:0".into(),
+                allow_connect_tunnel: true,
+                allow_loopback_upstream_for_tests: true,
+                ..ProxyConfig::default()
+            },
+        )
+        .expect("start proxy");
+        let resp = send_raw_http(
+            proxy.bind_addr(),
+            format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n")
+                .as_bytes(),
+        );
+        assert_eq!(
+            http_status_code(&resp),
+            403,
+            "case {idx} must deny CONNECT with 403, got: {resp}"
+        );
+        proxy.join();
+    }
+
+    assert!(
+        matches!(sentinel.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "denied CONNECT tunnels must never dial upstream"
+    );
+}
+
+#[test]
+fn s4b_h3_connect_multi_rule_conflict_denied_fail_closed() {
+    let sentinel = TcpListener::bind("127.0.0.1:0").expect("bind sentinel");
+    sentinel.set_nonblocking(true).expect("nonblocking");
+    let port = sentinel.local_addr().expect("addr").port();
+
+    let conflicting_policies = [
+        // Root rule + narrower path with GET-only restriction
+        format!(
+            r#"
+version = 1
+name = "s4b-h3-methods"
+[execution]
+isolation = "L1"
+[network]
+egress_mode = "proxy_only"
+allowed_destinations = ["http://127.0.0.1:{port}/**"]
+[[network.destinations]]
+alias = "admin_ro"
+host = "http://127.0.0.1:{port}"
+paths = ["/admin/**"]
+methods = ["GET"]
+[approvals]
+require_on_network_post = false
+"#
+        ),
+        // Root alias + tighter max_bytes_total cap on subpath sibling alias
+        format!(
+            r#"
+version = 1
+name = "s4b-h3-bytes"
+[execution]
+isolation = "L1"
+[network]
+egress_mode = "proxy_only"
+[[network.destinations]]
+alias = "api_general"
+host = "http://127.0.0.1:{port}"
+max_bytes_total = 10000000
+[[network.destinations]]
+alias = "tight_bytes"
+host = "http://127.0.0.1:{port}"
+paths = ["/admin/**"]
+max_bytes_total = 1024
+[approvals]
+require_on_network_post = false
+"#
+        ),
+        // Root alias + tighter max_requests cap on tied sibling alias
+        format!(
+            r#"
+version = 1
+name = "s4b-h3-reqs"
+[execution]
+isolation = "L1"
+[network]
+egress_mode = "proxy_only"
+[[network.destinations]]
+alias = "api_general"
+host = "http://127.0.0.1:{port}"
+max_requests = 100
+[[network.destinations]]
+alias = "tight_reqs"
+host = "http://127.0.0.1:{port}"
+max_requests = 1
+[approvals]
+require_on_network_post = false
+"#
+        ),
+    ];
+
+    for (idx, toml_src) in conflicting_policies.iter().enumerate() {
+        let policy = Arc::new(CompiledPolicy::from_toml_str(toml_src).expect("compile policy"));
+        let proxy = start_egress_proxy(
+            policy,
+            None,
+            None,
+            ProxyConfig {
+                bind_addr: "127.0.0.1:0".into(),
+                allow_connect_tunnel: true,
+                allow_loopback_upstream_for_tests: true,
+                ..ProxyConfig::default()
+            },
+        )
+        .expect("start proxy");
+        let resp = send_raw_http(
+            proxy.bind_addr(),
+            format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n")
+                .as_bytes(),
+        );
+        assert_eq!(
+            http_status_code(&resp),
+            403,
+            "multi-rule conflict case {idx} must deny CONNECT with 403, got: {resp}"
+        );
+        proxy.join();
+    }
+
+    assert!(
+        matches!(sentinel.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "conflicting CONNECT rules must fail closed before dialing"
+    );
+}
+
+#[test]
+fn s4b_h4_connect_zero_and_exhausted_byte_budgets_denied_before_dialing() {
+    let dir = TempDirGuard::new("s4b-h4-connect-zero");
+    let budgets = Arc::new(BudgetStore::open(dir.path.join("b.redb")).expect("open budgets"));
+
+    let sentinel = TcpListener::bind("127.0.0.1:0").expect("bind sentinel");
+    sentinel.set_nonblocking(true).expect("nonblocking");
+    let port = sentinel.local_addr().expect("addr").port();
+
+    // 1. max_bytes_total = 0 (with AND without BudgetStore) denies CONNECT before dialing.
+    let zero_policy = Arc::new(
+        CompiledPolicy::from_toml_str(&format!(
+            r#"
+version = 1
+name = "s4b-h4-zero"
+[execution]
+isolation = "L1"
+[network]
+egress_mode = "proxy_only"
+[[network.destinations]]
+alias = "zero_tun"
+host = "http://127.0.0.1:{port}"
+max_bytes_total = 0
+[approvals]
+require_on_network_post = false
+"#
+        ))
+        .expect("compile zero policy"),
+    );
+
+    for opt_budgets in [None, Some(Arc::clone(&budgets))] {
+        let proxy = start_egress_proxy(
+            Arc::clone(&zero_policy),
+            None,
+            opt_budgets,
+            ProxyConfig {
+                bind_addr: "127.0.0.1:0".into(),
+                allow_connect_tunnel: true,
+                allow_loopback_upstream_for_tests: true,
+                ..ProxyConfig::default()
+            },
+        )
+        .expect("start zero proxy");
+        let resp = send_raw_http(
+            proxy.bind_addr(),
+            format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n")
+                .as_bytes(),
+        );
+        assert_eq!(http_status_code(&resp), 403);
+        assert!(resp.contains("byte_budget_exceeded"));
+        proxy.join();
+    }
+
+    // 2. Exhausted cumulative host budget denies CONNECT before dialing.
+    budgets
+        .check_and_reserve_request("spent_tun", 200, Some(200), None)
+        .expect("exhaust spent_tun");
+    let spent_policy = Arc::new(
+        CompiledPolicy::from_toml_str(&format!(
+            r#"
+version = 1
+name = "s4b-h4-spent"
+[execution]
+isolation = "L1"
+[network]
+egress_mode = "proxy_only"
+[[network.destinations]]
+alias = "spent_tun"
+host = "http://127.0.0.1:{port}"
+max_bytes_total = 200
+[approvals]
+require_on_network_post = false
+"#
+        ))
+        .expect("compile spent policy"),
+    );
+    let proxy_spent = start_egress_proxy(
+        spent_policy,
+        None,
+        Some(budgets),
+        ProxyConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            allow_connect_tunnel: true,
+            allow_loopback_upstream_for_tests: true,
+            ..ProxyConfig::default()
+        },
+    )
+    .expect("start spent proxy");
+    let resp_spent = send_raw_http(
+        proxy_spent.bind_addr(),
+        format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes(),
+    );
+    assert_eq!(http_status_code(&resp_spent), 403);
+    assert!(resp_spent.contains("byte_budget_exceeded"));
+    proxy_spent.join();
+
+    assert!(
+        matches!(sentinel.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "zero/exhausted CONNECT budget must never dial upstream"
+    );
+}
+
+#[test]
+fn s4b_m2_execute_sse_enforces_max_scrubbed_bytes_cap() {
+    let tiny_secret = ["q", "7", "z"].concat();
+    let sse_body = format!("data: {}\n\n", tiny_secret.repeat(20));
+    let raw_resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n{sse_body}");
+    // Wire size (~120B) fits comfortably under live_cap=256B, while scrubbed output (~388B) exceeds 256B.
+    assert!(raw_resp.len() < 256);
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind sse");
+    let port = listener.local_addr().expect("addr").port();
+    let srv = thread::spawn(move || {
+        let (mut conn, _) = listener.accept().expect("accept");
+        let _ = read_full_http_request(&mut conn);
+        let _ = conn.write_all(raw_resp.as_bytes());
+        let _ = conn.flush();
+    });
+
+    let policy = Arc::new(
+        CompiledPolicy::from_toml_str(&format!(
+            r#"
+version = 1
+name = "s4b-m2-sse-cap"
+[execution]
+isolation = "L1"
+[network]
+egress_mode = "proxy_only"
+allowed_destinations = ["http://127.0.0.1:{port}/**"]
+[approvals]
+require_on_network_post = false
+"#
+        ))
+        .expect("compile policy"),
+    );
+
+    let client = EgressClient::new(policy, None, None)
+        .with_allow_loopback_for_tests(true)
+        .with_max_response_bytes(256)
+        .with_extra_scrub_secrets(vec![(
+            "s4b_m2".into(),
+            SecretBytes::new(tiny_secret.into_bytes()),
+        )]);
+
+    let mut seen = Vec::new();
+    let err = client
+        .execute_sse(
+            &EgressRequest {
+                method: NetMethod::Get,
+                url: format!("http://127.0.0.1:{port}/events"),
+                headers: vec![],
+                body: vec![],
+                grant_id: None,
+                timeout_ms: 3000,
+            },
+            &mut |ev| seen.push(ev.clone()),
+        )
+        .expect_err("expanded scrubbed SSE payload exceeding 256 bytes must fail closed");
+    srv.join().expect("join sse server");
+    assert!(
+        matches!(err, EgressError::ResponseTooLarge(256)),
+        "expected ResponseTooLarge(256), got: {err:?}"
+    );
+    assert!(seen.is_empty());
+}
+
+#[test]
+fn s4b_m3_connect_unidirectional_stream_survives_past_idle_timeout() {
+    let upstream = TcpListener::bind("127.0.0.1:0").expect("bind unidirectional server");
+    let up_port = upstream.local_addr().expect("addr").port();
+    let srv = thread::spawn(move || {
+        let (mut conn, _) = upstream.accept().expect("accept tunnel");
+        // Send 6 unidirectional server->client chunks 100ms apart (600ms > 300ms idle_timeout)
+        // while the client sends ZERO bytes after CONNECT establishment.
+        for i in 0..6 {
+            let msg = format!("chunk-{i}\n");
+            conn.write_all(msg.as_bytes()).expect("write chunk");
+            conn.flush().expect("flush chunk");
+            thread::sleep(Duration::from_millis(100));
+        }
+        let _ = conn.shutdown(Shutdown::Both);
+    });
+
+    let policy = Arc::new(
+        CompiledPolicy::from_toml_str(&format!(
+            r#"
+version = 1
+name = "s4b-m3-unidir"
+[execution]
+isolation = "L1"
+[network]
+egress_mode = "proxy_only"
+allowed_destinations = ["http://127.0.0.1:{up_port}/**"]
+[approvals]
+require_on_network_post = false
+"#
+        ))
+        .expect("compile policy"),
+    );
+
+    let proxy = start_egress_proxy(
+        policy,
+        None,
+        None,
+        ProxyConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            allow_connect_tunnel: true,
+            allow_loopback_upstream_for_tests: true,
+            io_timeout_ms: 300,
+            ..ProxyConfig::default()
+        },
+    )
+    .expect("start proxy");
+
+    let mut tunnel = TcpStream::connect(proxy.bind_addr()).expect("connect proxy");
+    tunnel
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("timeout");
+    tunnel
+        .write_all(
+            format!("CONNECT 127.0.0.1:{up_port} HTTP/1.1\r\nHost: 127.0.0.1:{up_port}\r\n\r\n")
+                .as_bytes(),
+        )
+        .expect("send CONNECT");
+    tunnel.flush().expect("flush");
+
+    let mut head = Vec::new();
+    let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        assert_eq!(tunnel.read(&mut b).expect("read connect head"), 1);
+        head.push(b[0]);
+    }
+    assert!(String::from_utf8_lossy(&head).starts_with("HTTP/1.1 200"));
+
+    let mut received = Vec::new();
+    tunnel.read_to_end(&mut received).expect("read stream");
+    let text = String::from_utf8_lossy(&received);
+    assert_eq!(
+        text,
+        "chunk-0\nchunk-1\nchunk-2\nchunk-3\nchunk-4\nchunk-5\n"
+    );
+
+    srv.join().expect("join server");
+    proxy.join();
+}
+
+#[test]
+fn s4b_m4_proxy_sse_shutdown_aborts_promptly_without_forged_chunked_eof() {
+    let upstream = TcpListener::bind("127.0.0.1:0").expect("bind sse upstream");
+    let up_port = upstream.local_addr().expect("addr").port();
+    let release = Arc::new(AtomicBool::new(false));
+    let release_srv = Arc::clone(&release);
+
+    let srv = thread::spawn(move || {
+        let (mut conn, _) = upstream.accept().expect("accept sse");
+        let _ = read_full_http_request(&mut conn);
+        let _ = conn.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: hello-before-shutdown\n\n",
+        );
+        let _ = conn.flush();
+        let end = Instant::now() + Duration::from_secs(6);
+        while !release_srv.load(Ordering::Acquire) && Instant::now() < end {
+            thread::sleep(Duration::from_millis(15));
+        }
+    });
+
+    let policy = Arc::new(
+        CompiledPolicy::from_toml_str(&format!(
+            r#"
+version = 1
+name = "s4b-m4-sse-shutdown"
+[execution]
+isolation = "L1"
+[network]
+egress_mode = "proxy_only"
+allowed_destinations = ["http://127.0.0.1:{up_port}/**"]
+[approvals]
+require_on_network_post = false
+"#
+        ))
+        .expect("compile policy"),
+    );
+
+    let proxy = start_egress_proxy(
+        policy,
+        None,
+        None,
+        ProxyConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            allow_loopback_upstream_for_tests: true,
+            io_timeout_ms: 15_000,
+            ..ProxyConfig::default()
+        },
+    )
+    .expect("start proxy");
+
+    let mut client = TcpStream::connect(proxy.bind_addr()).expect("connect proxy");
+    client
+        .set_read_timeout(Some(Duration::from_secs(4)))
+        .expect("set timeout");
+    client
+        .write_all(
+            format!(
+                "GET http://127.0.0.1:{up_port}/sse HTTP/1.1\r\nHost: 127.0.0.1:{up_port}\r\nAccept: text/event-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .expect("write req");
+    client.flush().expect("flush req");
+
+    let mut received = Vec::new();
+    let mut tmp = [0u8; 512];
+    while !String::from_utf8_lossy(&received).contains("hello-before-shutdown") {
+        let n = client.read(&mut tmp).expect("read initial SSE chunk");
+        assert!(n > 0, "unexpected EOF before initial SSE event");
+        received.extend_from_slice(&tmp[..n]);
+    }
+
+    let t0 = Instant::now();
+    proxy.shutdown();
+    let mut tail = Vec::new();
+    let _ = client.read_to_end(&mut tail);
+    let shutdown_elapsed = t0.elapsed();
+    received.extend_from_slice(&tail);
+
+    release.store(true, Ordering::Release);
+    srv.join().expect("join upstream");
+    proxy.join();
+
+    assert!(
+        shutdown_elapsed < Duration::from_secs(2),
+        "SSE shutdown took too long ({shutdown_elapsed:?}), expected prompt <= 250ms poll abort"
+    );
+    assert!(
+        !received.ends_with(b"0\r\n\r\n"),
+        "aborted SSE proxy stream must NOT forge clean chunked EOF 0\\r\\n\\r\\n: {}",
+        String::from_utf8_lossy(&received)
+    );
+}
+
+#[test]
+fn s4b_l1_and_l2_sanitizes_403_reasons_and_validates_connect_authority() {
+    let dir = TempDirGuard::new("s4b-l1-l2");
+    let vault = Arc::new(VaultStore::open(&dir.path.join("vault")).expect("open vault"));
+    let budgets = Arc::new(BudgetStore::open(dir.path.join("b.redb")).expect("open budgets"));
+    let sec = ["ward", "_s4b_l1_", "tok_3311"].concat();
+    vault
+        .store_secret(
+            SecretGrant {
+                grant_id: "scoped_tok".into(),
+                host_pattern: "api.allowed.example".into(),
+                path_prefix: "/secret-admin-path".into(),
+                header_name: "Authorization".into(),
+                value_prefix: "Bearer ".into(),
+                methods: vec!["GET".into()],
+                expires_at_unix: Some(unix_now() + 3600),
+            },
+            sec.as_bytes(),
+        )
+        .expect("store grant");
+
+    let echo = TcpListener::bind("127.0.0.1:0").expect("bind echo");
+    let echo_port = echo.local_addr().expect("addr").port();
+    let echo_srv = thread::spawn(move || {
+        for _ in 0..2 {
+            let (conn, _) = echo.accept().expect("accept");
+            let _ = conn.shutdown(Shutdown::Both);
+        }
+    });
+
+    let policy = Arc::new(
+        CompiledPolicy::from_toml_str(&format!(
+            r#"
+version = 1
+name = "s4b-l1-l2"
+[execution]
+isolation = "L1"
+[network]
+egress_mode = "proxy_only"
+allowed_destinations = [
+    "http://127.0.0.1:{echo_port}/**",
+    "http://169.254.169.254/**",
+    "https://10.0.0.9/**"
+]
+[credentials]
+allowed_grants = ["scoped_tok"]
+[approvals]
+require_on_network_post = false
+"#
+        ))
+        .expect("compile policy"),
+    );
+
+    let proxy = start_egress_proxy(
+        policy,
+        Some(vault),
+        Some(Arc::clone(&budgets)),
+        ProxyConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            allow_connect_tunnel: true,
+            allow_loopback_upstream_for_tests: true,
+            ..ProxyConfig::default()
+        },
+    )
+    .expect("start proxy");
+
+    // S4B-L1: BlockedDestination 403 JSON reason is static and never leaks resolved IP/reason.
+    let resp_imds = send_raw_http(
+        proxy.bind_addr(),
+        b"GET http://169.254.169.254/latest/meta-data HTTP/1.1\r\nHost: 169.254.169.254\r\n\r\n",
+    );
+    assert_eq!(http_status_code(&resp_imds), 403);
+    assert!(resp_imds.contains("\"reason\":\"destination blocked by egress guard\""));
+    assert!(!resp_imds.contains("169.254.169.254"));
+
+    let resp_conn_10 = send_raw_http(
+        proxy.bind_addr(),
+        b"CONNECT 10.0.0.9:443 HTTP/1.1\r\nHost: 10.0.0.9:443\r\n\r\n",
+    );
+    assert_eq!(http_status_code(&resp_conn_10), 403);
+    assert!(resp_conn_10.contains("\"reason\":\"destination blocked by egress guard\""));
+    assert!(!resp_conn_10.contains("10.0.0.9"));
+
+    // S4B-L1: CredentialError 403 JSON reason is static and never leaks grant host/path metadata.
+    let resp_cred = send_raw_http(
+        proxy.bind_addr(),
+        format!(
+            "GET http://127.0.0.1:{echo_port}/other HTTP/1.1\r\nHost: 127.0.0.1:{echo_port}\r\nX-Wardline-Grant: scoped_tok\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    assert_eq!(http_status_code(&resp_cred), 403);
+    assert!(resp_cred.contains("\"reason\":\"credential grant scope mismatch or unavailable\""));
+    assert!(!resp_cred.contains("api.allowed.example"));
+    assert!(!resp_cred.contains("secret-admin-path"));
+
+    // S4B-L2: Invalid IPv6 / malformed host CONNECT authorities rejected with 403.
+    for bad_auth in [
+        "[not-an-ipv6]:443",
+        "[::1%25eth0]:443",
+        "example..com:443",
+        "bad!host.example:443",
+        "-bad.example:443",
+    ] {
+        let r = send_raw_http(
+            proxy.bind_addr(),
+            format!("CONNECT {bad_auth} HTTP/1.1\r\nHost: {bad_auth}\r\n\r\n").as_bytes(),
+        );
+        assert_eq!(
+            http_status_code(&r),
+            403,
+            "malformed CONNECT authority '{bad_auth}' must be denied with 403, got: {r}"
+        );
+        assert!(r.contains("invalid_connect_target"));
+    }
+
+    // S4B-L2: Trailing FQDN dot on CONNECT authority normalizes to the same budget key (`127.0.0.1`).
+    for auth in [
+        format!("127.0.0.1:{echo_port}"),
+        format!("127.0.0.1.:{echo_port}"),
+    ] {
+        let r = send_raw_http(
+            proxy.bind_addr(),
+            format!("CONNECT {auth} HTTP/1.1\r\nHost: {auth}\r\n\r\n").as_bytes(),
+        );
+        assert_eq!(
+            http_status_code(&r),
+            200,
+            "expected 200 for '{auth}', got: {r}"
+        );
+    }
+
+    echo_srv.join().expect("join echo");
+    proxy.join();
+
+    // Both CONNECTs (with and without trailing dot) MUST have been accounted under `"127.0.0.1"`!
+    let (_, reqs_norm) = budgets.snapshot("127.0.0.1").expect("snap normalized key");
+    let (_, reqs_dot) = budgets.snapshot("127.0.0.1.").expect("snap dotted key");
+    assert_eq!(reqs_norm, 2);
+    assert_eq!(reqs_dot, 0);
 }

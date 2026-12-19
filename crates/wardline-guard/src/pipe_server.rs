@@ -17,6 +17,33 @@ pub enum PipeError {
     Frame(String),
 }
 
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn encode_response_frame(resp: &GuardResponse) -> Result<Vec<u8>, String> {
+    match encode_frame(resp) {
+        Ok(frame) => Ok(frame),
+        Err(e) => {
+            let err_resp = GuardResponse::Error {
+                code: "response_too_large".into(),
+                message: format!(
+                    "response exceeded maximum IPC frame size ({})",
+                    truncate_utf8(&e, 256)
+                ),
+            };
+            encode_frame(&err_resp)
+        }
+    }
+}
+
 fn dispatch_payload(engine: &mut GuardEngine, payload: &[u8]) -> Result<Vec<u8>, String> {
     let resp = match serde_json::from_slice::<GuardRequest>(payload) {
         Ok(req) => engine.handle_request(req),
@@ -25,7 +52,7 @@ fn dispatch_payload(engine: &mut GuardEngine, payload: &[u8]) -> Result<Vec<u8>,
             message: e.to_string(),
         },
     };
-    encode_frame(&resp)
+    encode_response_frame(&resp)
 }
 
 fn invalid_len_frame(len: usize) -> Result<Vec<u8>, String> {
@@ -172,5 +199,30 @@ deny_lolbins = true
 
         drop(client);
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn oversized_response_encodes_bounded_error_frame_instead_of_failing() {
+        let huge = GuardResponse::Ok {
+            payload: serde_json::json!({
+                "blob": "A".repeat(MAX_IPC_FRAME_BYTES + 1024),
+            }),
+        };
+        assert!(encode_frame(&huge).is_err());
+
+        let wire = encode_response_frame(&huge)
+            .expect("oversized response must fall back to compact response_too_large frame");
+        assert!(wire.len() > 4);
+        let len = u32::from_le_bytes([wire[0], wire[1], wire[2], wire[3]]) as usize;
+        assert_eq!(len + 4, wire.len());
+        assert!(len <= MAX_IPC_FRAME_BYTES);
+        let decoded: GuardResponse = serde_json::from_slice(&wire[4..]).unwrap();
+        match decoded {
+            GuardResponse::Error { code, message } => {
+                assert_eq!(code, "response_too_large");
+                assert!(message.contains("maximum IPC frame size"));
+            }
+            other => panic!("expected response_too_large Error, got {other:?}"),
+        }
     }
 }

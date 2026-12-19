@@ -7,6 +7,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use uuid::Uuid;
 use wardline_approval::{compute_bound_action_digest, ApprovalError, ApprovalStatus};
+use wardline_core::capability::CapabilityScope;
 use wardline_core::path::{
     is_host_prefix_match, normalize_host_lexical_path, validate_safe_host_path,
 };
@@ -22,10 +23,13 @@ use wardline_policy::{CompiledPolicy, SessionPhase};
 use wardline_sandbox::engine_identity;
 
 use crate::daemon::{
-    canonicalize_if_exists, unix_now_ms, unix_now_secs, GuardEngine, VerifiedCertInfo,
+    anchor_scope_path, canonicalize_if_exists, unix_now_ms, unix_now_secs, CedarPathOp,
+    GuardEngine, VerifiedCertInfo,
 };
 use crate::file_broker::{check_denied_prefixes, find_matching_fs_approval_rule};
-use crate::pe_och::ActiveEscrow;
+use crate::pe_och::{ActiveEscrow, MAX_OPAQUE_TOTAL_BYTES};
+
+pub(crate) const MAX_CONCURRENT_ESCROWS: usize = 4;
 use crate::protocol::{
     ApprovalDecidePayload, CertRevokeListPayload, ConsoleSnapshotPayload, EscrowBeginPayload,
     EscrowCommitPayload, EscrowRollbackPayload, EscrowStatusPayload, GuardResponse,
@@ -73,7 +77,7 @@ fn resolve_host_root_pair(raw: &str, base_dir: &Path) -> Option<(String, String)
     Some((lex, canon))
 }
 
-fn canonicalize_path_or_ancestor(path: &Path) -> Option<PathBuf> {
+pub(crate) fn canonicalize_path_or_ancestor(path: &Path) -> Option<PathBuf> {
     let mut suffix = Vec::new();
     let mut cur = path;
     loop {
@@ -119,13 +123,18 @@ impl GuardEngine {
             }
         };
         match outcome {
-            ReloadOutcome::Unchanged => PolicyReloadPayload {
-                outcome: "unchanged".into(),
-                old_digest_hex: Some(current_digest.clone()),
-                new_digest_hex: Some(current_digest),
-                policy_name: Some(self.cfg.policy.manifest.name.clone()),
-                detail: None,
-            },
+            ReloadOutcome::Unchanged => {
+                if force {
+                    self.deny_all_lockdown = false;
+                }
+                PolicyReloadPayload {
+                    outcome: "unchanged".into(),
+                    old_digest_hex: Some(current_digest.clone()),
+                    new_digest_hex: Some(current_digest),
+                    policy_name: Some(self.cfg.policy.manifest.name.clone()),
+                    detail: None,
+                }
+            }
             ReloadOutcome::Reloaded {
                 old_digest_hex,
                 new_digest_hex,
@@ -293,11 +302,28 @@ impl GuardEngine {
             }
         }
         out.manifest.operator_forbid.paths.extend(extra_forbid);
+        let mut extra_denied_manifest = Vec::new();
+        for denied in &out.manifest.filesystem.denied_prefixes {
+            let remapped = self.remap_path_into_escrow(denied, shadow_dir);
+            if remapped != *denied
+                && !out.manifest.filesystem.denied_prefixes.contains(&remapped)
+                && !extra_denied_manifest.contains(&remapped)
+            {
+                extra_denied_manifest.push(remapped);
+            }
+        }
+        out.manifest
+            .filesystem
+            .denied_prefixes
+            .extend(extra_denied_manifest);
         let mut extra_denied = Vec::new();
         for denied in &out.denied_prefixes_raw_lc {
             let remapped = self.remap_path_into_escrow(denied, shadow_dir);
             let remapped_lc = remapped.to_ascii_lowercase();
-            if remapped_lc != *denied {
+            if remapped_lc != *denied
+                && !out.denied_prefixes_raw_lc.contains(&remapped_lc)
+                && !extra_denied.contains(&remapped_lc)
+            {
                 extra_denied.push(remapped_lc);
             }
         }
@@ -339,6 +365,17 @@ impl GuardEngine {
                 code: "escrow_already_active".into(),
                 message: "an escrow transaction is already active; commit or rollback first".into(),
             });
+        }
+        if self.total_active_escrow_count() >= MAX_CONCURRENT_ESCROWS {
+            return Err(GuardResponse::denied(
+                format!(
+                    "maximum concurrent active escrows ({MAX_CONCURRENT_ESCROWS}) reached; commit or rollback an active escrow first"
+                ),
+                Some(
+                    "Commit or roll back an active root or subagent escrow before starting another."
+                        .into(),
+                ),
+            ));
         }
         let shadow = match ShadowWorkspace::create(&self.cfg.base_dir) {
             Ok(s) => s,
@@ -455,13 +492,21 @@ impl GuardEngine {
         label.confidentiality = ConfidentialityLevel::VaultSecret;
         label.record_source("opaque_mint");
 
-        match self.opaque_registry.mint(
+        let now = unix_now_secs();
+        self.opaque_registry.sweep_expired(now);
+        let aggregate = self.aggregate_opaque_bytes();
+        let remaining = MAX_OPAQUE_TOTAL_BYTES.saturating_sub(aggregate);
+        let owner_cert_id = verified_cert.map(|c| c.leaf_cert_id);
+
+        match self.opaque_registry.mint_with_owner(
             bytes,
             label,
             allowed_hosts,
             allow_fs_write,
-            unix_now_secs(),
+            now,
             ttl_secs,
+            owner_cert_id,
+            remaining,
         ) {
             Ok(meta) => {
                 self.log_event(AuditEvent::OpaqueHandleMinted {
@@ -509,8 +554,19 @@ impl GuardEngine {
         }
     }
 
-    pub(crate) fn handle_opaque_inspect(&mut self, handle: String) -> GuardResponse {
-        match self.opaque_registry.inspect(&handle, unix_now_secs()) {
+    pub(crate) fn handle_opaque_inspect(
+        &mut self,
+        handle: String,
+        verified_cert: Option<&VerifiedCertInfo>,
+    ) -> GuardResponse {
+        let caller_cert_id = verified_cert.map(|c| c.leaf_cert_id);
+        let is_admin = verified_cert.is_some_and(|c| c.is_operator_admin);
+        match self.opaque_registry.inspect_for_caller(
+            &handle,
+            unix_now_secs(),
+            caller_cert_id,
+            is_admin,
+        ) {
             Ok(meta) => {
                 let payload = OpaqueInspectPayload {
                     handle: meta.handle,
@@ -589,7 +645,10 @@ impl GuardEngine {
         }
     }
 
-    pub(crate) fn handle_escrow_status(&self) -> GuardResponse {
+    pub(crate) fn handle_escrow_status(
+        &self,
+        verified_cert: Option<&VerifiedCertInfo>,
+    ) -> GuardResponse {
         let Some(ref escrow) = self.active_escrow else {
             let payload = EscrowStatusPayload {
                 active: false,
@@ -602,6 +661,20 @@ impl GuardEngine {
                 payload: serde_json::to_value(payload).unwrap_or_default(),
             };
         };
+        let redact_details = (self.cfg.require_cert || self.cfg.cert_root_pubkey.is_some())
+            && verified_cert.is_none();
+        if redact_details {
+            let payload = EscrowStatusPayload {
+                active: true,
+                tx_id: Some(escrow.tx_id.clone()),
+                strategy: Some(escrow.shadow.strategy()),
+                label: None,
+                diff: None,
+            };
+            return GuardResponse::Ok {
+                payload: serde_json::to_value(payload).unwrap_or_default(),
+            };
+        }
         match escrow.shadow.diff() {
             Ok(diff) => {
                 let payload = EscrowStatusPayload {
@@ -623,14 +696,24 @@ impl GuardEngine {
         }
     }
 
-    pub(crate) fn handle_escrow_rollback(&mut self) -> GuardResponse {
-        let Some(escrow) = self.active_escrow.take() else {
+    pub(crate) fn handle_escrow_rollback(
+        &mut self,
+        verified_cert: Option<&VerifiedCertInfo>,
+    ) -> GuardResponse {
+        let Some(ref escrow_ref) = self.active_escrow else {
             return GuardResponse::Error {
                 code: "no_active_escrow".into(),
                 message: "no active escrow transaction to roll back".into(),
             };
         };
-        let tx_id = escrow.tx_id.clone();
+        let tx_id = escrow_ref.tx_id.clone();
+        let act = format!("escrow_rollback:{tx_id}");
+        let digest = compute_argv_digest_hex("escrow_rollback", std::slice::from_ref(&tx_id));
+        let action_id = match self.record_intent(&act, &digest, "cow_escrow", verified_cert) {
+            Ok(id) => id,
+            Err(resp) => return resp,
+        };
+        let escrow = self.active_escrow.take().expect("escrow present");
         match escrow.shadow.rollback() {
             Ok(()) => {
                 self.log_event(AuditEvent::EscrowRolledBack {
@@ -638,6 +721,15 @@ impl GuardEngine {
                     tx_id: tx_id.clone(),
                     reason: "explicit rollback".into(),
                 });
+                self.record_outcome(
+                    action_id,
+                    &act,
+                    "allow",
+                    "escrow rolled back",
+                    Some(0),
+                    Some("escrow.rollback_allow"),
+                    verified_cert,
+                );
                 let payload = EscrowRollbackPayload {
                     tx_id,
                     rolled_back: true,
@@ -646,10 +738,22 @@ impl GuardEngine {
                     payload: serde_json::to_value(payload).unwrap_or_default(),
                 }
             }
-            Err(e) => GuardResponse::Error {
-                code: "escrow_rollback_error".into(),
-                message: e.to_string(),
-            },
+            Err(e) => {
+                let msg = e.to_string();
+                self.record_outcome(
+                    action_id,
+                    &act,
+                    "error",
+                    &msg,
+                    None,
+                    Some("escrow.rollback_error"),
+                    verified_cert,
+                );
+                GuardResponse::Error {
+                    code: "escrow_rollback_error".into(),
+                    message: msg,
+                }
+            }
         }
     }
 
@@ -806,6 +910,81 @@ impl GuardEngine {
                         host_targets.push(cn);
                     }
                 }
+            }
+            if let Some(cert) = verified_cert {
+                if !cert.is_operator_admin {
+                    let scope_ok = cert.scopes.iter().any(|s| match s {
+                        CapabilityScope::FsWrite { root } => {
+                            anchor_scope_path(root, &self.cfg.base_dir)
+                                .map(|r| host_targets.iter().any(|ht| is_host_prefix_match(ht, &r)))
+                                .unwrap_or(false)
+                        }
+                        CapabilityScope::FsDelete { root } if is_delete => {
+                            anchor_scope_path(root, &self.cfg.base_dir)
+                                .map(|r| host_targets.iter().any(|ht| is_host_prefix_match(ht, &r)))
+                                .unwrap_or(false)
+                        }
+                        _ => false,
+                    });
+                    if !scope_ok {
+                        let kind = if is_delete {
+                            "FsWrite/FsDelete"
+                        } else {
+                            "FsWrite"
+                        };
+                        let msg = format!(
+                            "WardCert missing {kind} scope for escrow diff entry '{}'",
+                            entry.rel_path
+                        );
+                        self.record_outcome(
+                            action_id,
+                            &act,
+                            "deny",
+                            &msg,
+                            None,
+                            Some("cert.scope_denied"),
+                            verified_cert,
+                        );
+                        self.log_event(AuditEvent::PolicyDecision {
+                            action: act,
+                            decision: "deny".into(),
+                            reason: msg.clone(),
+                            rule_id: Some("cert.scope_denied".into()),
+                            cert_id,
+                        });
+                        return GuardResponse::denied(
+                            msg,
+                            Some(format!(
+                                "Present a WardCert with {kind} scope covering '{}' (or operator:admin).",
+                                entry.rel_path
+                            )),
+                        );
+                    }
+                }
+            }
+            let cedar_op = if is_delete {
+                CedarPathOp::Delete
+            } else {
+                CedarPathOp::Write
+            };
+            if let Err(reason) = self.check_cedar_host_path(&policy, cedar_op, &entry.rel_path) {
+                self.record_outcome(
+                    action_id,
+                    &act,
+                    "deny",
+                    &reason,
+                    None,
+                    Some("cedar.abac"),
+                    verified_cert,
+                );
+                self.log_event(AuditEvent::PolicyDecision {
+                    action: act,
+                    decision: "deny".into(),
+                    reason: reason.clone(),
+                    rule_id: Some("cedar.abac".into()),
+                    cert_id,
+                });
+                return GuardResponse::denied(reason, None);
             }
             for forbidden in &policy.manifest.operator_forbid.paths {
                 let f_norm =
@@ -1026,10 +1205,20 @@ impl GuardEngine {
             ) {
                 Ok(d) => d,
                 Err(e) => {
+                    let msg = e.to_string();
+                    self.record_outcome(
+                        action_id,
+                        &act,
+                        "error",
+                        &msg,
+                        None,
+                        Some("approvals.digest_error"),
+                        verified_cert,
+                    );
                     return GuardResponse::Error {
                         code: "digest_error".into(),
-                        message: e.to_string(),
-                    }
+                        message: msg,
+                    };
                 }
             };
             if let Some(tid) = approval_ticket_id {
@@ -1079,17 +1268,27 @@ impl GuardEngine {
                         };
                     }
                     Err(e) => {
+                        let msg = e.to_string();
+                        self.record_outcome(
+                            action_id,
+                            &act,
+                            "error",
+                            &msg,
+                            None,
+                            Some("approvals.store_error"),
+                            verified_cert,
+                        );
                         return GuardResponse::Error {
                             code: "approval_store_error".into(),
-                            message: e.to_string(),
-                        }
+                            message: msg,
+                        };
                     }
                 }
             }
         }
 
         let escrow = self.active_escrow.take().expect("escrow present");
-        match escrow.shadow.commit() {
+        match escrow.shadow.commit_expected_digest(&diff.diff_digest_hex) {
             Ok(report) => {
                 let files_changed = (report.files_written + report.files_deleted) as u64;
                 self.log_event(AuditEvent::EscrowCommitted {
@@ -1127,6 +1326,37 @@ impl GuardEngine {
                     Some("filesystem.reparse_blocked"),
                     verified_cert,
                 );
+                self.log_event(AuditEvent::PolicyDecision {
+                    action: act,
+                    decision: "deny".into(),
+                    reason: r.clone(),
+                    rule_id: Some("filesystem.reparse_blocked".into()),
+                    cert_id,
+                });
+                GuardResponse::denied(r, None)
+            }
+            Err(PlatformError::Denied(r)) => {
+                self.log_event(AuditEvent::ProvenanceViolation {
+                    session_id: self.session_id.clone(),
+                    action: act.clone(),
+                    reason: r.clone(),
+                });
+                self.record_outcome(
+                    action_id,
+                    &act,
+                    "deny",
+                    &r,
+                    None,
+                    Some("escrow.digest_mismatch"),
+                    verified_cert,
+                );
+                self.log_event(AuditEvent::PolicyDecision {
+                    action: act,
+                    decision: "deny".into(),
+                    reason: r.clone(),
+                    rule_id: Some("escrow.digest_mismatch".into()),
+                    cert_id,
+                });
                 GuardResponse::denied(r, None)
             }
             Err(e) => {

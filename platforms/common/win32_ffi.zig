@@ -35,6 +35,14 @@ pub const GENERIC_READ: DWORD = 0x80000000;
 pub const GENERIC_WRITE: DWORD = 0x40000000;
 pub const GENERIC_EXECUTE: DWORD = 0x20000000;
 pub const GENERIC_ALL: DWORD = 0x10000000;
+pub const FILE_WRITE_DATA: DWORD = 0x00000002;
+pub const FILE_APPEND_DATA: DWORD = 0x00000004;
+pub const FILE_WRITE_EA: DWORD = 0x00000010;
+pub const FILE_DELETE_CHILD: DWORD = 0x00000040;
+pub const FILE_WRITE_ATTRIBUTES: DWORD = 0x00000100;
+pub const DELETE: DWORD = 0x00010000;
+pub const WRITE_DAC: DWORD = 0x00040000;
+pub const WRITE_OWNER: DWORD = 0x00080000;
 pub const FILE_SHARE_READ: DWORD = 0x00000001;
 pub const FILE_SHARE_WRITE: DWORD = 0x00000002;
 pub const FILE_SHARE_DELETE: DWORD = 0x00000004;
@@ -125,7 +133,12 @@ pub const TRUSTEE_IS_SID: i32 = 0;
 pub const TRUSTEE_IS_WELL_KNOWN_GROUP: i32 = 5;
 pub const NO_MULTIPLE_TRUSTEE: i32 = 0;
 pub const SET_ACCESS: i32 = 2;
+pub const DENY_ACCESS: i32 = 3;
 pub const REVOKE_ACCESS: i32 = 4;
+pub const AclSizeInformation: i32 = 2;
+pub const ACCESS_ALLOWED_ACE_TYPE: u8 = 0x00;
+pub const ACCESS_DENIED_ACE_TYPE: u8 = 0x01;
+pub const INHERITED_ACE: u8 = 0x10;
 pub const NO_INHERITANCE: DWORD = 0x0;
 pub const SUB_CONTAINERS_AND_OBJECTS_INHERIT: DWORD = 0x3;
 
@@ -271,6 +284,24 @@ pub const EXPLICIT_ACCESS_W = extern struct {
     Trustee: TRUSTEE_W,
 };
 
+pub const ACL_SIZE_INFORMATION = extern struct {
+    AceCount: DWORD,
+    AclBytesInUse: DWORD,
+    AclBytesFree: DWORD,
+};
+
+pub const ACE_HEADER = extern struct {
+    AceType: u8,
+    AceFlags: u8,
+    AceSize: WORD,
+};
+
+pub const ACCESS_ALLOWED_ACE = extern struct {
+    Header: ACE_HEADER,
+    Mask: DWORD,
+    SidStart: DWORD,
+};
+
 pub const SYSTEM_INFO = extern struct {
     wProcessorArchitecture: WORD,
     wReserved: WORD,
@@ -352,6 +383,10 @@ pub extern "advapi32" fn SetNamedSecurityInfoW(pObjectName: LPWSTR, ObjectType: 
 pub extern "advapi32" fn GetNamedSecurityInfoW(pObjectName: LPCWSTR, ObjectType: i32, SecurityInfo: DWORD, ppsidOwner: ?*PSID, ppsidGroup: ?*PSID, ppDacl: ?*PACL, ppSacl: ?*PACL, ppSecurityDescriptor: *PSECURITY_DESCRIPTOR) callconv(.winapi) DWORD;
 pub extern "advapi32" fn SetSecurityInfo(handle: HANDLE, ObjectType: i32, SecurityInfo: DWORD, psidOwner: PSID, psidGroup: PSID, pDacl: PACL, pSacl: PACL) callconv(.winapi) DWORD;
 pub extern "advapi32" fn SetEntriesInAclW(cCountOfExplicitEntries: DWORD, pListOfExplicitEntries: *EXPLICIT_ACCESS_W, OldAcl: PACL, NewAcl: *PACL) callconv(.winapi) DWORD;
+pub extern "advapi32" fn GetAclInformation(pAcl: PACL, pAclInformation: LPVOID, nAclInformationLength: DWORD, dwAclInformationClass: i32) callconv(.winapi) BOOL;
+pub extern "advapi32" fn GetAce(pAcl: PACL, dwAceIndex: DWORD, pAce: *?*anyopaque) callconv(.winapi) BOOL;
+pub extern "advapi32" fn DeleteAce(pAcl: PACL, dwAceIndex: DWORD) callconv(.winapi) BOOL;
+pub extern "advapi32" fn EqualSid(pSid1: PSID, pSid2: PSID) callconv(.winapi) BOOL;
 pub extern "advapi32" fn FreeSid(pSid: PSID) callconv(.winapi) ?*anyopaque;
 
 pub extern "userenv" fn CreateAppContainerProfile(pszAppContainerName: LPCWSTR, pszDisplayName: LPCWSTR, pszDescription: LPCWSTR, pCapabilities: ?*anyopaque, dwCapabilityCount: DWORD, ppSidAppContainerSid: *PSID) callconv(.winapi) HRESULT;

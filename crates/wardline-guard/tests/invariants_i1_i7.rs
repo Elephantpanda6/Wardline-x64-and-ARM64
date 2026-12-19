@@ -1409,3 +1409,1116 @@ fn b_m6_mutating_control_rpcs_require_cert_and_pop_when_armed() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn s4d_system_test_binary() -> String {
+    #[cfg(windows)]
+    {
+        r"C:\Windows\System32\whoami.exe".to_string()
+    }
+    #[cfg(unix)]
+    {
+        for p in ["/usr/bin/id", "/bin/echo", "/usr/bin/uname"] {
+            if std::path::Path::new(p).is_file() {
+                return p.to_string();
+            }
+        }
+        "id".to_string()
+    }
+}
+
+fn s4d_build_synthetic_token(seed: u8) -> String {
+    let mut s = String::from("gh");
+    s.push('p');
+    s.push('_');
+    let alphabet = b"aBcDeFgHjKmNpQrStUvWxYz23456789";
+    for i in 0..36u8 {
+        let idx = usize::from(i.wrapping_mul(11).wrapping_add(seed)) % alphabet.len();
+        s.push(alphabet[idx] as char);
+    }
+    s
+}
+
+#[test]
+fn s4d_h1_run_tool_approval_digest_binds_cwd_and_env() {
+    let dir = fresh_temp_dir("s4d_h1");
+    std::fs::create_dir_all(dir.join("dir_a")).unwrap();
+    std::fs::create_dir_all(dir.join("dir_b")).unwrap();
+    let approvals_path = dir.join("approvals.redb");
+
+    let sys_bin = s4d_system_test_binary();
+    let sys_bin_toml = sys_bin.replace('\\', "\\\\");
+    let sys_bin_name = std::path::Path::new(&sys_bin)
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let policy = CompiledPolicy::from_toml_str(&format!(
+        r#"
+version = 1
+name = "s4d-h1-bind"
+[execution]
+isolation = "L0"
+allow_binaries = ["{sys_bin_toml}", "{sys_bin_name}"]
+allowed_env = ["WL_TEST_VAR"]
+[filesystem]
+workspace_read = ["."]
+workspace_write = ["."]
+[approvals]
+require_on_write = false
+[[approvals.require_for]]
+action = "exec"
+binaries = ["{sys_bin_name}"]
+reason = "exec requires approval"
+[provenance]
+enabled = false
+"#
+    ))
+    .unwrap();
+
+    let mut engine = GuardEngine::new(GuardRuntimeConfig {
+        policy,
+        base_dir: dir.clone(),
+        vault: None,
+        approvals: Some(ApprovalStore::open(&approvals_path).unwrap()),
+        crl: None,
+        revocation_list: None,
+        budgets: None,
+        session_state: Some(SessionState::new(SessionPhase::Run)),
+        wal: None,
+        cert_root_pubkey: None,
+        require_cert: false,
+    });
+
+    let ticket_id = match engine.handle_request(GuardRequest::RunTool {
+        executable: sys_bin.clone(),
+        args: vec![],
+        working_dir: Some("dir_a".into()),
+        env_overrides: vec![("WL_TEST_VAR".into(), "alpha".into())],
+        cert_chain: None,
+        approval_ticket_id: None,
+    }) {
+        GuardResponse::ApprovalRequired { ticket_id, .. } => ticket_id,
+        other => panic!("expected ApprovalRequired for RunTool, got {other:?}"),
+    };
+    ApprovalStore::open(&approvals_path)
+        .unwrap()
+        .approve(ticket_id, "ops", unix_now_secs_test(), None)
+        .unwrap();
+
+    // Mutating working_dir MUST fail digest check.
+    let diff_cwd = engine.handle_request(GuardRequest::RunTool {
+        executable: sys_bin.clone(),
+        args: vec![],
+        working_dir: Some("dir_b".into()),
+        env_overrides: vec![("WL_TEST_VAR".into(), "alpha".into())],
+        cert_chain: None,
+        approval_ticket_id: Some(ticket_id),
+    });
+    assert!(
+        matches!(diff_cwd, GuardResponse::Denied { .. }),
+        "changing working_dir must invalidate RunTool approval ticket, got {diff_cwd:?}"
+    );
+
+    // Mutating resolved env_overrides MUST fail digest check.
+    let diff_env = engine.handle_request(GuardRequest::RunTool {
+        executable: sys_bin.clone(),
+        args: vec![],
+        working_dir: Some("dir_a".into()),
+        env_overrides: vec![("WL_TEST_VAR".into(), "beta".into())],
+        cert_chain: None,
+        approval_ticket_id: Some(ticket_id),
+    });
+    assert!(
+        matches!(diff_env, GuardResponse::Denied { .. }),
+        "changing env_overrides must invalidate RunTool approval ticket, got {diff_env:?}"
+    );
+
+    // Exact original working_dir + env_overrides succeeds!
+    let ok = engine.handle_request(GuardRequest::RunTool {
+        executable: sys_bin,
+        args: vec![],
+        working_dir: Some("dir_a".into()),
+        env_overrides: vec![("WL_TEST_VAR".into(), "alpha".into())],
+        cert_chain: None,
+        approval_ticket_id: Some(ticket_id),
+    });
+    assert!(
+        matches!(ok, GuardResponse::Ok { .. }),
+        "exact approved RunTool must succeed, got {ok:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn s4d_h2_escrow_commit_enforces_cert_fs_write_and_fs_delete_attenuation() {
+    use wardline_guard::protocol::EscrowBeginPayload;
+
+    let dir = fresh_temp_dir("s4d_h2");
+    std::fs::create_dir_all(dir.join("out/allowed")).unwrap();
+    std::fs::create_dir_all(dir.join("out/other")).unwrap();
+    std::fs::write(dir.join("out/allowed/del_ok.txt"), b"ok-del").unwrap();
+    std::fs::write(dir.join("out/other/del_no.txt"), b"no-del").unwrap();
+    let log_path = dir.join("audit.wlog");
+
+    let root = CertAuthority::generate();
+    let holder = CertAuthority::generate();
+    let now = unix_now_secs_test();
+
+    let narrow_write_cert = root
+        .issue_root(
+            "org/agents/narrow-writer",
+            holder.public_key_bytes(),
+            now - 10,
+            now + 600,
+            IsolationLevel::L0,
+            None,
+            1,
+            vec![CapabilityScope::FsWrite {
+                root: "./out/allowed".into(),
+            }],
+        )
+        .unwrap();
+    let narrow_delete_cert = root
+        .issue_root(
+            "org/agents/narrow-deleter",
+            holder.public_key_bytes(),
+            now - 10,
+            now + 600,
+            IsolationLevel::L0,
+            None,
+            1,
+            vec![CapabilityScope::FsDelete {
+                root: "./out/allowed".into(),
+            }],
+        )
+        .unwrap();
+
+    let policy = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "s4d-h2-escrow-scope"
+[execution]
+isolation = "L0"
+[filesystem]
+workspace_read = ["."]
+workspace_write = ["./out"]
+workspace_mode = "escrow"
+[approvals]
+require_on_write = false
+[provenance]
+enabled = false
+"#,
+    )
+    .unwrap();
+
+    let mut engine = GuardEngine::new(GuardRuntimeConfig {
+        policy,
+        base_dir: dir.clone(),
+        vault: None,
+        approvals: None,
+        crl: None,
+        revocation_list: None,
+        budgets: None,
+        session_state: Some(SessionState::new(SessionPhase::Run)),
+        wal: Some(WalWriter::new(&log_path, None, 1).unwrap()),
+        cert_root_pubkey: Some(root.public_key_bytes()),
+        require_cert: true,
+    });
+
+    // 1. Write inside out/other in shadow dir, attempt commit with cert restricted to ./out/allowed -> DENIED!
+    let begin: EscrowBeginPayload = match engine.handle_request(GuardRequest::EscrowBegin {
+        label: Some("narrow-write".into()),
+        cert_chain: Some(narrow_write_cert.clone()),
+    }) {
+        GuardResponse::Ok { payload } => serde_json::from_value(payload).unwrap(),
+        other => panic!("expected EscrowBegin Ok, got {other:?}"),
+    };
+    let shadow = std::path::PathBuf::from(&begin.shadow_dir);
+    std::fs::write(shadow.join("out/other/escaped.txt"), b"outside-cert-scope").unwrap();
+
+    let commit_denied = engine.handle_request(GuardRequest::EscrowCommit {
+        approval_ticket_id: None,
+        cert_chain: Some(narrow_write_cert.clone()),
+    });
+    assert!(
+        matches!(commit_denied, GuardResponse::Denied { .. }),
+        "EscrowCommit outside cert FsWrite root must be denied, got {commit_denied:?}"
+    );
+    assert!(!dir.join("out/other/escaped.txt").exists());
+    assert!(matches!(
+        engine.handle_request(GuardRequest::EscrowRollback {
+            cert_chain: Some(narrow_write_cert.clone()),
+        }),
+        GuardResponse::Ok { .. }
+    ));
+
+    // 2. Delete inside out/other denied by FsDelete cert scoped to ./out/allowed; delete inside ./out/allowed succeeds!
+    let begin2: EscrowBeginPayload = match engine.handle_request(GuardRequest::EscrowBegin {
+        label: Some("narrow-delete".into()),
+        cert_chain: Some(narrow_write_cert.clone()),
+    }) {
+        GuardResponse::Ok { payload } => serde_json::from_value(payload).unwrap(),
+        other => panic!("expected EscrowBegin Ok, got {other:?}"),
+    };
+    let shadow2 = std::path::PathBuf::from(&begin2.shadow_dir);
+    std::fs::remove_file(shadow2.join("out/other/del_no.txt")).unwrap();
+    let del_other_denied = engine.handle_request(GuardRequest::EscrowCommit {
+        approval_ticket_id: None,
+        cert_chain: Some(narrow_delete_cert.clone()),
+    });
+    assert!(matches!(del_other_denied, GuardResponse::Denied { .. }));
+    assert!(dir.join("out/other/del_no.txt").exists());
+
+    // Restore out/other/del_no.txt in shadow and delete out/allowed/del_ok.txt -> FsDelete cert succeeds!
+    std::fs::write(shadow2.join("out/other/del_no.txt"), b"no-del").unwrap();
+    std::fs::remove_file(shadow2.join("out/allowed/del_ok.txt")).unwrap();
+    let del_ok = engine.handle_request(GuardRequest::EscrowCommit {
+        approval_ticket_id: None,
+        cert_chain: Some(narrow_delete_cert),
+    });
+    assert!(
+        matches!(del_ok, GuardResponse::Ok { .. }),
+        "EscrowCommit delete inside cert FsDelete root must succeed, got {del_ok:?}"
+    );
+    assert!(!dir.join("out/allowed/del_ok.txt").exists());
+    assert!(dir.join("out/other/del_no.txt").exists());
+
+    drop(engine);
+    let scope_denies = query_events(
+        &log_path,
+        &EventFilter {
+            rule_id: Some("cert.scope_denied".into()),
+            ..EventFilter::default()
+        },
+    )
+    .unwrap();
+    assert!(!scope_denies.is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn s4d_h3_cedar_blocks_relative_absolute_escrow_and_escrow_commit_aliases() {
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine;
+    use wardline_guard::protocol::EscrowBeginPayload;
+    use wardline_policy::CedarEvaluator;
+
+    let dir = fresh_temp_dir("s4d_h3");
+    let out_dir = dir.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::write(out_dir.join("secret.txt"), b"top-secret").unwrap();
+    std::fs::write(out_dir.join("keep_me.txt"), b"do-not-delete").unwrap();
+    std::fs::write(out_dir.join("public.txt"), b"ok-public").unwrap();
+
+    let abs_blocked_write = out_dir
+        .join("blocked_write.txt")
+        .to_string_lossy()
+        .replace('\\', "\\\\");
+    let cedar_src = format!(
+        r#"
+permit(principal == Wardline::Principal::"agent", action == Wardline::Action::"fs_read", resource);
+permit(principal == Wardline::Principal::"agent", action == Wardline::Action::"fs_write", resource);
+permit(principal == Wardline::Principal::"agent", action == Wardline::Action::"fs_delete", resource);
+forbid(principal, action == Wardline::Action::"fs_read", resource == Wardline::Path::"out/secret.txt");
+forbid(principal, action == Wardline::Action::"fs_write", resource == Wardline::Path::"{abs_blocked_write}");
+forbid(principal, action == Wardline::Action::"fs_delete", resource == Wardline::Path::"out/keep_me.txt");
+"#
+    );
+    let cedar = CedarEvaluator::from_cedar_str(&cedar_src).unwrap();
+
+    let policy = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "s4d-h3-cedar"
+[execution]
+isolation = "L0"
+[filesystem]
+workspace_read = ["."]
+workspace_write = ["./out"]
+workspace_mode = "escrow"
+[approvals]
+require_on_write = false
+[provenance]
+enabled = false
+"#,
+    )
+    .unwrap();
+
+    let mut engine = GuardEngine::new(GuardRuntimeConfig {
+        policy,
+        base_dir: dir.clone(),
+        vault: None,
+        approvals: None,
+        crl: None,
+        revocation_list: None,
+        budgets: None,
+        session_state: Some(SessionState::new(SessionPhase::Run)),
+        wal: None,
+        cert_root_pubkey: None,
+        require_cert: false,
+    })
+    .with_cedar(cedar);
+
+    // 1. Reading relative-forbidden file via ABSOLUTE path MUST be denied!
+    let abs_read = engine.handle_request(GuardRequest::BrokerFileRead {
+        path: out_dir.join("secret.txt").to_string_lossy().into_owned(),
+        max_bytes: None,
+        as_opaque_handle: false,
+        allowed_hosts: vec![],
+        allow_fs_write: None,
+        cert_chain: None,
+    });
+    assert!(
+        matches!(abs_read, GuardResponse::Denied { .. }),
+        "absolute path must not bypass relative Cedar forbid, got {abs_read:?}"
+    );
+
+    // 2. Open escrow: reading relative-forbidden file and writing absolute-forbidden file via relative path MUST BOTH be denied!
+    let begin: EscrowBeginPayload = match engine.handle_request(GuardRequest::EscrowBegin {
+        label: Some("cedar-escrow".into()),
+        cert_chain: None,
+    }) {
+        GuardResponse::Ok { payload } => serde_json::from_value(payload).unwrap(),
+        other => panic!("expected EscrowBegin Ok, got {other:?}"),
+    };
+    let shadow = std::path::PathBuf::from(&begin.shadow_dir);
+
+    assert!(matches!(
+        engine.handle_request(GuardRequest::BrokerFileRead {
+            path: "out/secret.txt".into(),
+            max_bytes: None,
+            as_opaque_handle: false,
+            allowed_hosts: vec![],
+            allow_fs_write: None,
+            cert_chain: None,
+        }),
+        GuardResponse::Denied { .. }
+    ));
+    assert!(matches!(
+        engine.handle_request(GuardRequest::BrokerFileWrite {
+            path: "out/blocked_write.txt".into(),
+            content_b64: B64.encode(b"bypass"),
+            append: false,
+            cert_chain: None,
+            approval_ticket_id: None,
+        }),
+        GuardResponse::Denied { .. }
+    ));
+
+    // 3. Planting forbidden write or forbidden delete directly in shadow_dir MUST be blocked on EscrowCommit!
+    std::fs::write(shadow.join("out/blocked_write.txt"), b"direct-shadow-write").unwrap();
+    let commit_bad_write = engine.handle_request(GuardRequest::EscrowCommit {
+        approval_ticket_id: None,
+        cert_chain: None,
+    });
+    assert!(
+        matches!(commit_bad_write, GuardResponse::Denied { .. }),
+        "EscrowCommit must enforce Cedar FsWrite forbid, got {commit_bad_write:?}"
+    );
+    assert!(!out_dir.join("blocked_write.txt").exists());
+    std::fs::remove_file(shadow.join("out/blocked_write.txt")).unwrap();
+
+    std::fs::remove_file(shadow.join("out/keep_me.txt")).unwrap();
+    let commit_bad_del = engine.handle_request(GuardRequest::EscrowCommit {
+        approval_ticket_id: None,
+        cert_chain: None,
+    });
+    assert!(
+        matches!(commit_bad_del, GuardResponse::Denied { .. }),
+        "EscrowCommit must enforce Cedar FsDelete forbid, got {commit_bad_del:?}"
+    );
+    assert!(out_dir.join("keep_me.txt").exists());
+
+    // Restore keep_me.txt and write permitted out/ok.txt -> EscrowCommit succeeds!
+    std::fs::write(shadow.join("out/keep_me.txt"), b"do-not-delete").unwrap();
+    assert!(matches!(
+        engine.handle_request(GuardRequest::BrokerFileWrite {
+            path: "out/ok.txt".into(),
+            content_b64: B64.encode(b"allowed-cedar"),
+            append: false,
+            cert_chain: None,
+            approval_ticket_id: None,
+        }),
+        GuardResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        engine.handle_request(GuardRequest::EscrowCommit {
+            approval_ticket_id: None,
+            cert_chain: None,
+        }),
+        GuardResponse::Ok { .. }
+    ));
+    assert_eq!(
+        std::fs::read(out_dir.join("ok.txt")).unwrap(),
+        b"allowed-cedar"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn s4d_h5_subagent_list_requires_admin_and_pop_cache_never_evicts_unexpired() {
+    let dir = fresh_temp_dir("s4d_h5");
+    std::fs::write(dir.join("ok.txt"), b"hello").unwrap();
+    let log_path = dir.join("audit.wlog");
+
+    let root = CertAuthority::generate();
+    let holder_a = CertAuthority::generate();
+    let holder_b = CertAuthority::generate();
+    let admin_holder = CertAuthority::generate();
+    let now = unix_now_secs_test();
+
+    let cert_a = root
+        .issue_root(
+            "org/agents/a",
+            holder_a.public_key_bytes(),
+            now - 10,
+            now + 600,
+            IsolationLevel::L0,
+            None,
+            1,
+            vec![CapabilityScope::FsRead { root: ".".into() }],
+        )
+        .unwrap();
+    let cert_b = root
+        .issue_root(
+            "org/agents/b",
+            holder_b.public_key_bytes(),
+            now - 10,
+            now + 600,
+            IsolationLevel::L0,
+            None,
+            1,
+            vec![CapabilityScope::FsRead { root: ".".into() }],
+        )
+        .unwrap();
+    let admin_cert = root
+        .issue_root(
+            "org/ops/admin",
+            admin_holder.public_key_bytes(),
+            now - 10,
+            now + 600,
+            IsolationLevel::L0,
+            None,
+            1,
+            vec![CapabilityScope::OperatorAdmin],
+        )
+        .unwrap();
+
+    let leaf_a = cert_a.nodes[0].claim.cert_id;
+    let leaf_b = cert_b.nodes[0].claim.cert_id;
+    let leaf_admin = admin_cert.nodes[0].claim.cert_id;
+
+    let policy = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "s4d-h5-pop"
+[execution]
+isolation = "L0"
+[filesystem]
+workspace_read = ["."]
+[provenance]
+enabled = false
+"#,
+    )
+    .unwrap();
+
+    let mut engine = GuardEngine::new(GuardRuntimeConfig {
+        policy,
+        base_dir: dir.clone(),
+        vault: None,
+        approvals: None,
+        crl: None,
+        revocation_list: None,
+        budgets: None,
+        session_state: Some(SessionState::new(SessionPhase::Run)),
+        wal: Some(WalWriter::new(&log_path, None, 1024).unwrap()),
+        cert_root_pubkey: Some(root.public_key_bytes()),
+        require_cert: true,
+    })
+    .with_require_holder_pop(true);
+
+    // 1. SubagentList requires OperatorAdmin; non-admin cert MUST be denied!
+    let non_admin_list = GuardRequest::SubagentList {
+        cert_chain: Some(cert_a.clone()),
+    };
+    let d_na = compute_request_pop_digest(&non_admin_list).unwrap();
+    let p_na = holder_a.sign_request_proof(leaf_a, &d_na, now);
+    assert!(matches!(
+        engine.handle_request(GuardRequest::Authenticated {
+            request: Box::new(non_admin_list),
+            cert_proof: p_na,
+        }),
+        GuardResponse::Denied { .. }
+    ));
+
+    // 2. Partitioned PoP replay table: fill all 2,048 nonces for admin_cert (fast, zero WAL fsyncs per Ok)
+    //    -> 2,049th fails closed with cert.pop_replay_cache_full,
+    //    nonce #0 STILL fails replay (never evicted!), and cert_b is completely unaffected!
+    let admin_list_fill = GuardRequest::SubagentList {
+        cert_chain: Some(admin_cert),
+    };
+    let digest_admin = compute_request_pop_digest(&admin_list_fill).unwrap();
+    let first_proof_admin = admin_holder.sign_request_proof(leaf_admin, &digest_admin, now);
+    assert!(matches!(
+        engine.handle_request(GuardRequest::Authenticated {
+            request: Box::new(admin_list_fill.clone()),
+            cert_proof: first_proof_admin.clone(),
+        }),
+        GuardResponse::Ok { .. }
+    ));
+    // First admin call above already inserted 1 nonce; insert remaining 2,047 (total 2,048).
+    for _ in 2..=2_048 {
+        let proof = admin_holder.sign_request_proof(leaf_admin, &digest_admin, now);
+        assert!(matches!(
+            engine.handle_request(GuardRequest::Authenticated {
+                request: Box::new(admin_list_fill.clone()),
+                cert_proof: proof,
+            }),
+            GuardResponse::Ok { .. }
+        ));
+    }
+
+    // 2,049th unexpired nonce for admin_cert fails closed (cert.pop_replay_cache_full).
+    let overflow_proof = admin_holder.sign_request_proof(leaf_admin, &digest_admin, now);
+    assert!(matches!(
+        engine.handle_request(GuardRequest::Authenticated {
+            request: Box::new(admin_list_fill.clone()),
+            cert_proof: overflow_proof,
+        }),
+        GuardResponse::Denied { .. }
+    ));
+
+    // Replaying first_proof_admin MUST still be caught as replay!
+    assert!(matches!(
+        engine.handle_request(GuardRequest::Authenticated {
+            request: Box::new(admin_list_fill),
+            cert_proof: first_proof_admin,
+        }),
+        GuardResponse::Denied { .. }
+    ));
+
+    // Cert B has its own partition -> succeeds cleanly even while Cert A's table is full!
+    let read_b = GuardRequest::BrokerFileRead {
+        path: "ok.txt".into(),
+        max_bytes: None,
+        as_opaque_handle: false,
+        allowed_hosts: vec![],
+        allow_fs_write: None,
+        cert_chain: Some(cert_b),
+    };
+    let digest_b = compute_request_pop_digest(&read_b).unwrap();
+    let proof_b = holder_b.sign_request_proof(leaf_b, &digest_b, now);
+    assert!(matches!(
+        engine.handle_request(GuardRequest::Authenticated {
+            request: Box::new(read_b),
+            cert_proof: proof_b,
+        }),
+        GuardResponse::Ok { .. }
+    ));
+
+    drop(engine);
+    let cache_full = query_events(
+        &log_path,
+        &EventFilter {
+            rule_id: Some("cert.pop_replay_cache_full".into()),
+            ..EventFilter::default()
+        },
+    )
+    .unwrap();
+    assert!(!cache_full.is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn s4d_h8_m1_c_h5_vault_scrub_before_opaque_nul_bypass_scopes_and_read_cap() {
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine;
+    use wardline_guard::protocol::{FileReadPayload, OpaqueMintPayload};
+
+    let dir = fresh_temp_dir("s4d_h8_m1");
+    std::fs::create_dir_all(dir.join("out")).unwrap();
+
+    let vault_secret = "wl_vault_reg_secret_s4d_h8_998877";
+    let vault = VaultStore::open(&dir.join("vault")).unwrap();
+    vault
+        .store_secret(
+            SecretGrant {
+                grant_id: "h8_grant".into(),
+                host_pattern: "api.example.com".into(),
+                path_prefix: "/".into(),
+                header_name: "Authorization".into(),
+                value_prefix: "Bearer ".into(),
+                methods: vec!["GET".into()],
+                expires_at_unix: None,
+            },
+            vault_secret.as_bytes(),
+        )
+        .unwrap();
+
+    std::fs::write(
+        dir.join("has_vault.txt"),
+        format!("prefix {vault_secret} suffix"),
+    )
+    .unwrap();
+
+    let syn_tok = s4d_build_synthetic_token(77);
+    let mut nul_payload = b"\x00header ".to_vec();
+    nul_payload.extend_from_slice(syn_tok.as_bytes());
+    nul_payload.extend_from_slice(b" tail");
+    std::fs::write(dir.join("nul_secret.bin"), &nul_payload).unwrap();
+
+    let big_file = vec![b'A'; 12 * 1024 * 1024];
+    std::fs::write(dir.join("big.bin"), &big_file).unwrap();
+
+    let policy = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "s4d-h8-m1"
+[execution]
+isolation = "L0"
+[filesystem]
+workspace_read = ["."]
+workspace_write = ["./out"]
+[approvals]
+require_on_write = false
+[provenance]
+enabled = false
+"#,
+    )
+    .unwrap();
+
+    let mut engine = GuardEngine::new(GuardRuntimeConfig {
+        policy: policy.clone(),
+        base_dir: dir.clone(),
+        vault: Some(vault),
+        approvals: None,
+        crl: None,
+        revocation_list: None,
+        budgets: None,
+        session_state: Some(SessionState::new(SessionPhase::Run)),
+        wal: None,
+        cert_root_pubkey: None,
+        require_cert: false,
+    });
+
+    // Part A (S4D-H8): Registered vault secret scrubbed BEFORE minting opaque handle.
+    let opq_read: FileReadPayload = match engine.handle_request(GuardRequest::BrokerFileRead {
+        path: "has_vault.txt".into(),
+        max_bytes: None,
+        as_opaque_handle: true,
+        allowed_hosts: vec!["api.example.com".into()],
+        allow_fs_write: Some(true),
+        cert_chain: None,
+    }) {
+        GuardResponse::Ok { payload } => serde_json::from_value(payload).unwrap(),
+        other => panic!("expected opaque read Ok, got {other:?}"),
+    };
+    let h_vault = opq_read.opaque_handle.unwrap();
+    assert!(matches!(
+        engine.handle_request(GuardRequest::BrokerFileWrite {
+            path: "out/dumped_vault.txt".into(),
+            content_b64: B64.encode(h_vault.as_bytes()),
+            append: false,
+            cert_chain: None,
+            approval_ticket_id: None,
+        }),
+        GuardResponse::Ok { .. }
+    ));
+    let dumped = std::fs::read_to_string(dir.join("out/dumped_vault.txt")).unwrap();
+    assert!(
+        !dumped.contains(vault_secret),
+        "registered vault secret leaked via as_opaque_handle: {dumped}"
+    );
+    assert!(dumped.contains("[WARDLINE_REDACTED:h8_grant]"));
+
+    // Part B (S4D-H8): 2-step disk round-trip of an active opaque secret is scrubbed on plain BrokerFileRead!
+    let opaque_val = "OPAQUE_ROUNDTRIP_SECRET_12345678";
+    let minted: OpaqueMintPayload = match engine.handle_request(GuardRequest::OpaqueMint {
+        content_b64: B64.encode(opaque_val.as_bytes()),
+        allowed_hosts: vec![],
+        allow_fs_write: true,
+        ttl_secs: Some(300),
+        cert_chain: None,
+    }) {
+        GuardResponse::Ok { payload } => serde_json::from_value(payload).unwrap(),
+        other => panic!("expected OpaqueMint Ok, got {other:?}"),
+    };
+    assert!(matches!(
+        engine.handle_request(GuardRequest::BrokerFileWrite {
+            path: "out/roundtrip.txt".into(),
+            content_b64: B64.encode(minted.handle.as_bytes()),
+            append: false,
+            cert_chain: None,
+            approval_ticket_id: None,
+        }),
+        GuardResponse::Ok { .. }
+    ));
+    let rt_read: FileReadPayload = match engine.handle_request(GuardRequest::BrokerFileRead {
+        path: "out/roundtrip.txt".into(),
+        max_bytes: None,
+        as_opaque_handle: false,
+        allowed_hosts: vec![],
+        allow_fs_write: None,
+        cert_chain: None,
+    }) {
+        GuardResponse::Ok { payload } => serde_json::from_value(payload).unwrap(),
+        other => panic!("expected plain read Ok, got {other:?}"),
+    };
+    let rt_text = String::from_utf8_lossy(&B64.decode(&rt_read.content_b64).unwrap()).into_owned();
+    assert!(
+        !rt_text.contains(opaque_val),
+        "active opaque secret leaked on plain BrokerFileRead round-trip: {rt_text}"
+    );
+    assert!(rt_text.contains("[WARDLINE_REDACTED:opaque:"));
+
+    // Part C (S4D-M1): NUL-prefixed unregistered secret pattern MUST still be redacted!
+    let nul_read: FileReadPayload = match engine.handle_request(GuardRequest::BrokerFileRead {
+        path: "nul_secret.bin".into(),
+        max_bytes: None,
+        as_opaque_handle: false,
+        allowed_hosts: vec![],
+        allow_fs_write: None,
+        cert_chain: None,
+    }) {
+        GuardResponse::Ok { payload } => serde_json::from_value(payload).unwrap(),
+        other => panic!("expected nul_secret read Ok, got {other:?}"),
+    };
+    let nul_out = B64.decode(&nul_read.content_b64).unwrap();
+    let nul_lossy = String::from_utf8_lossy(&nul_out);
+    assert!(
+        !nul_lossy.contains(&syn_tok),
+        "NUL byte bypassed unregistered secret redaction: {nul_lossy}"
+    );
+    assert!(nul_lossy.contains("[WARDLINE_PATTERN_REDACTED:github_token]"));
+
+    // Part D (S4C-H5): Non-opaque file read capped at 11 MiB so Base64 frame fits within MAX_IPC_FRAME_BYTES!
+    let big_resp = engine.handle_request(GuardRequest::BrokerFileRead {
+        path: "big.bin".into(),
+        max_bytes: Some(15 * 1024 * 1024),
+        as_opaque_handle: false,
+        allowed_hosts: vec![],
+        allow_fs_write: None,
+        cert_chain: None,
+    });
+    assert!(encode_frame(&big_resp).is_ok());
+    match big_resp {
+        GuardResponse::Ok { payload } => {
+            let p: FileReadPayload = serde_json::from_value(payload).unwrap();
+            assert_eq!(p.bytes_read, 11 * 1024 * 1024);
+            assert!(p.truncated);
+        }
+        other => panic!("expected Ok capped read, got {other:?}"),
+    }
+
+    // Part E (S4D-H8): OpaqueMint & opaque BrokerFileRead enforce BOTH Net and FsWrite cert scopes!
+    let root = CertAuthority::generate();
+    let holder = CertAuthority::generate();
+    let now = unix_now_secs_test();
+    let net_only = root
+        .issue_root(
+            "org/agents/net-only",
+            holder.public_key_bytes(),
+            now - 10,
+            now + 600,
+            IsolationLevel::L0,
+            None,
+            1,
+            vec![CapabilityScope::Net {
+                host_pattern: "api.example.com".into(),
+                path_prefix: "/".into(),
+                methods: vec![],
+            }],
+        )
+        .unwrap();
+    let read_only = root
+        .issue_root(
+            "org/agents/read-only",
+            holder.public_key_bytes(),
+            now - 10,
+            now + 600,
+            IsolationLevel::L0,
+            None,
+            1,
+            vec![CapabilityScope::FsRead { root: ".".into() }],
+        )
+        .unwrap();
+
+    let mut cert_eng = GuardEngine::new(GuardRuntimeConfig {
+        policy,
+        base_dir: dir.clone(),
+        vault: None,
+        approvals: None,
+        crl: None,
+        revocation_list: None,
+        budgets: None,
+        session_state: Some(SessionState::new(SessionPhase::Run)),
+        wal: None,
+        cert_root_pubkey: Some(root.public_key_bytes()),
+        require_cert: true,
+    });
+
+    // Net-only cert requesting OpaqueMint with allowed_hosts + allow_fs_write=true MUST be denied!
+    assert!(matches!(
+        cert_eng.handle_request(GuardRequest::OpaqueMint {
+            content_b64: B64.encode(b"secret-12345678"),
+            allowed_hosts: vec!["api.example.com".into()],
+            allow_fs_write: true,
+            ttl_secs: Some(60),
+            cert_chain: Some(net_only),
+        }),
+        GuardResponse::Denied { .. }
+    ));
+
+    // Read-only cert requesting opaque BrokerFileRead with allowed_hosts or default allow_fs_write=true MUST be denied!
+    assert!(matches!(
+        cert_eng.handle_request(GuardRequest::BrokerFileRead {
+            path: "has_vault.txt".into(),
+            max_bytes: None,
+            as_opaque_handle: true,
+            allowed_hosts: vec!["api.example.com".into()],
+            allow_fs_write: Some(false),
+            cert_chain: Some(read_only.clone()),
+        }),
+        GuardResponse::Denied { .. }
+    ));
+    assert!(matches!(
+        cert_eng.handle_request(GuardRequest::BrokerFileRead {
+            path: "has_vault.txt".into(),
+            max_bytes: None,
+            as_opaque_handle: true,
+            allowed_hosts: vec![],
+            allow_fs_write: None,
+            cert_chain: Some(read_only),
+        }),
+        GuardResponse::Denied { .. }
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn s4d_m2_m5_m6_egress_get_body_opaque_gating_wal_url_sanitization_and_reload_recovery() {
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine;
+    use wardline_guard::protocol::{EscrowStatusPayload, OpaqueMintPayload};
+    use wardline_guard::PolicyReloader;
+
+    let dir = fresh_temp_dir("s4d_m2_m5_m6");
+    let approvals_path = dir.join("approvals.redb");
+    let log_path = dir.join("audit.wlog");
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = std::thread::spawn(move || {
+        // Expect exactly 1 legitimate GET with query string (GET/HEAD body requests must never dial!).
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut buf = [0u8; 2048];
+        let _ = stream.read(&mut buf);
+        let body = b"untrusted-page";
+        let hdr = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(hdr.as_bytes());
+        let _ = stream.write_all(body);
+        let _ = stream.flush();
+    });
+
+    let policy_toml = format!(
+        r#"
+version = 1
+name = "s4d-m2-m5-m6"
+[execution]
+isolation = "L0"
+[filesystem]
+workspace_read = ["."]
+workspace_write = ["."]
+[network]
+egress_mode = "proxy_only"
+allow_private_ips = true
+allowed_destinations = ["http://127.0.0.1:{port}/**"]
+[approvals]
+require_on_write = false
+require_on_network_post = true
+[provenance]
+enabled = true
+taint_external_http = true
+require_approval_when_tainted = false
+deny_mutating_when_tainted = true
+"#
+    );
+    let policy_path = dir.join("policy.toml");
+    std::fs::write(&policy_path, &policy_toml).unwrap();
+    let policy = CompiledPolicy::from_toml_str(&policy_toml).unwrap();
+    let reloader = PolicyReloader::new(&policy_path, &policy, true).unwrap();
+
+    let mut engine = GuardEngine::new(GuardRuntimeConfig {
+        policy,
+        base_dir: dir.clone(),
+        vault: None,
+        approvals: Some(ApprovalStore::open(&approvals_path).unwrap()),
+        crl: None,
+        revocation_list: None,
+        budgets: None,
+        session_state: Some(SessionState::new(SessionPhase::Run)),
+        wal: Some(WalWriter::new(&log_path, None, 1).unwrap()),
+        cert_root_pubkey: None,
+        require_cert: false,
+    })
+    .with_reloader(reloader);
+
+    // 1. S4D-M2: Non-empty body on GET and HEAD MUST be denied fail-closed.
+    for method in [NetMethod::Get, NetMethod::Head] {
+        let resp = engine.handle_request(GuardRequest::HttpFetch {
+            method,
+            url: format!("http://127.0.0.1:{port}/exfil"),
+            headers: vec![],
+            body_b64: Some(B64.encode(b"hidden-body")),
+            grant_id: None,
+            timeout_ms: Some(1000),
+            cert_chain: None,
+            approval_ticket_id: None,
+        });
+        assert!(
+            matches!(resp, GuardResponse::Denied { .. }),
+            "non-empty body on {method:?} must be denied, got {resp:?}"
+        );
+    }
+
+    // 2. S4D-M2: GET carrying opaque handle requires approval when require_on_network_post = true.
+    let minted: OpaqueMintPayload = match engine.handle_request(GuardRequest::OpaqueMint {
+        content_b64: B64.encode(b"opaque-header-secret-999"),
+        allowed_hosts: vec!["127.0.0.1".into()],
+        allow_fs_write: false,
+        ttl_secs: Some(300),
+        cert_chain: None,
+    }) {
+        GuardResponse::Ok { payload } => serde_json::from_value(payload).unwrap(),
+        other => panic!("expected OpaqueMint Ok, got {other:?}"),
+    };
+    let opq_get_appr = engine.handle_request(GuardRequest::HttpFetch {
+        method: NetMethod::Get,
+        url: format!("http://127.0.0.1:{port}/hdr-exfil"),
+        headers: vec![("X-Token".into(), minted.handle.clone())],
+        body_b64: None,
+        grant_id: None,
+        timeout_ms: Some(1000),
+        cert_chain: None,
+        approval_ticket_id: None,
+    });
+    assert!(
+        matches!(opq_get_appr, GuardResponse::ApprovalRequired { .. }),
+        "GET carrying opaque handle must require approval when require_on_network_post=true, got {opq_get_appr:?}"
+    );
+
+    // 3. S4D-M5: Query string, fragment, and userinfo MUST be stripped from WAL events!
+    let query_get = engine.handle_request(GuardRequest::HttpFetch {
+        method: NetMethod::Get,
+        url: format!("http://127.0.0.1:{port}/clean?api_key=QUERY_SECRET_XYZ#FRAG_SECRET"),
+        headers: vec![],
+        body_b64: None,
+        grant_id: None,
+        timeout_ms: Some(2000),
+        cert_chain: None,
+        approval_ticket_id: None,
+    });
+    assert!(matches!(query_get, GuardResponse::Ok { .. }));
+    srv.join().unwrap();
+
+    // Now session is tainted -> GET carrying opaque handle MUST be denied under deny_mutating_when_tainted!
+    let tainted_opq_get = engine.handle_request(GuardRequest::HttpFetch {
+        method: NetMethod::Get,
+        url: format!("http://127.0.0.1:{port}/tainted-hdr"),
+        headers: vec![("X-Token".into(), minted.handle)],
+        body_b64: None,
+        grant_id: None,
+        timeout_ms: Some(1000),
+        cert_chain: None,
+        approval_ticket_id: None,
+    });
+    assert!(matches!(tainted_opq_get, GuardResponse::Denied { .. }));
+
+    // Malformed URL with user:pass@ -> denied, and userinfo MUST NOT leak into WAL!
+    let _ = engine.handle_request(GuardRequest::HttpFetch {
+        method: NetMethod::Get,
+        url: format!("http://alice:USERINFO_SECRET_99@127.0.0.1:{port}/auth?q=1"),
+        headers: vec![],
+        body_b64: None,
+        grant_id: None,
+        timeout_ms: Some(1000),
+        cert_chain: None,
+        approval_ticket_id: None,
+    });
+
+    // 4. S4D-M6 + S4D-M5: Corrupt TOML triggers strict deny_all_lockdown (logged in WAL);
+    //    restoring exact original valid TOML bytes + forced PolicyReload clears deny_all_lockdown!
+    std::fs::write(&policy_path, "not valid toml [[[").unwrap();
+    assert!(matches!(
+        engine.handle_request(GuardRequest::PolicyReload { cert_chain: None }),
+        GuardResponse::Denied { .. }
+    ));
+    assert!(matches!(
+        engine.handle_request(GuardRequest::EscrowBegin {
+            label: Some("blocked-during-lockdown".into()),
+            cert_chain: None,
+        }),
+        GuardResponse::Denied { .. }
+    ));
+    // Restore exact original bytes -> forced PolicyReload returns Unchanged AND clears lockdown!
+    std::fs::write(&policy_path, &policy_toml).unwrap();
+    assert!(matches!(
+        engine.handle_request(GuardRequest::PolicyReload { cert_chain: None }),
+        GuardResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        engine.handle_request(GuardRequest::EscrowBegin {
+            label: Some("recovered".into()),
+            cert_chain: None,
+        }),
+        GuardResponse::Ok { .. }
+    ));
+
+    // 5. S4D-M5: EscrowRollback blocked when WAL is panic-frozen (escrow stays active!).
+    let wal_freezer = WalWriter::new(&log_path, None, 1).unwrap();
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    trigger_panic_freeze(&wal_freezer, now_ms, "freeze before rollback").unwrap();
+    assert!(matches!(
+        engine.handle_request(GuardRequest::EscrowRollback { cert_chain: None }),
+        GuardResponse::Denied { .. }
+    ));
+    let st: EscrowStatusPayload = match engine.handle_request(GuardRequest::EscrowStatus) {
+        GuardResponse::Ok { payload } => serde_json::from_value(payload).unwrap(),
+        other => panic!("expected EscrowStatus Ok, got {other:?}"),
+    };
+    assert!(
+        st.active,
+        "panic-frozen EscrowRollback must not drop active escrow"
+    );
+
+    drop(engine);
+    let wal_raw = String::from_utf8_lossy(&std::fs::read(&log_path).unwrap()).into_owned();
+    assert!(!wal_raw.contains("QUERY_SECRET_XYZ"));
+    assert!(!wal_raw.contains("FRAG_SECRET"));
+    assert!(!wal_raw.contains("USERINFO_SECRET_99"));
+
+    let lockdown_events = query_events(
+        &log_path,
+        &EventFilter {
+            rule_id: Some("policy.deny_all_lockdown".into()),
+            ..EventFilter::default()
+        },
+    )
+    .unwrap();
+    assert!(!lockdown_events.is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

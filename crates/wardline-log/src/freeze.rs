@@ -40,6 +40,126 @@ pub fn check_not_frozen(log_path: &Path, frames: &[AuditFrame]) -> Result<(), Lo
     Ok(())
 }
 
+/// Safely creates a `.tainted` killswitch marker without truncating any existing marker
+/// and without following symlinks, Windows reparse points, or non-regular paths (including
+/// any existing ancestor directory components).
+///
+/// Returns `Ok(true)` if the marker was newly created, `Ok(false)` if a regular `.tainted`
+/// marker already existed on disk.
+pub fn write_tainted_marker_only(
+    log_path: &Path,
+    timestamp_unix_ms: u64,
+    reason: &str,
+) -> Result<bool, LogError> {
+    let marker = tainted_marker_path(log_path);
+
+    // Reject any symlink/reparse point along existing ancestor directories before create_dir_all.
+    let mut prefix = PathBuf::new();
+    if let Some(parent) = marker.parent() {
+        for comp in parent.components() {
+            prefix.push(comp.as_os_str());
+            if !matches!(comp, std::path::Component::Normal(_)) {
+                continue;
+            }
+            #[cfg(target_os = "macos")]
+            if prefix == Path::new("/var")
+                || prefix == Path::new("/tmp")
+                || prefix == Path::new("/etc")
+            {
+                continue;
+            }
+            match std::fs::symlink_metadata(&prefix) {
+                Ok(meta) => {
+                    if is_symlink_or_reparse(&meta) {
+                        return Err(LogError::Io(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!(
+                                "refusing to traverse symlink/reparse ancestor '{}' for panic marker",
+                                prefix.display()
+                            ),
+                        )));
+                    }
+                    if !meta.is_dir() {
+                        return Err(LogError::Io(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!(
+                                "panic marker ancestor '{}' is not a directory",
+                                prefix.display()
+                            ),
+                        )));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(LogError::Io(e)),
+            }
+        }
+    }
+
+    match std::fs::symlink_metadata(&marker) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) || !meta.is_file() {
+                return Err(LogError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing to write panic freeze marker to symlink/reparse/non-regular path '{}'",
+                        marker.display()
+                    ),
+                )));
+            }
+            return Ok(false);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(LogError::Io(e)),
+    }
+
+    if let Some(parent) = marker.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600)
+            .custom_flags(crate::wal::unix_open_nofollow_cloexec_flags());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    match opts.open(&marker) {
+        Ok(mut f) => {
+            writeln!(
+                f,
+                "seq=fallback timestamp_ms={} reason={}",
+                timestamp_unix_ms, reason
+            )?;
+            f.sync_all()?;
+            drop(f);
+            let _ = protect_path_owner_only(&marker);
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            match std::fs::symlink_metadata(&marker) {
+                Ok(meta) if !is_symlink_or_reparse(&meta) && meta.is_file() => Ok(false),
+                _ => Err(LogError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing to write panic freeze marker to symlink/reparse/non-regular path '{}'",
+                        marker.display()
+                    ),
+                ))),
+            }
+        }
+        Err(e) => Err(LogError::Io(e)),
+    }
+}
+
 /// Triggers an irreversible fail-closed panic freeze:
 /// 1. Refuses to clobber an existing `.tainted` marker or follow symlinks/reparse points.
 /// 2. Atomically creates (`create_new(true)`) and fsyncs the initial `seq=pending` `.tainted`

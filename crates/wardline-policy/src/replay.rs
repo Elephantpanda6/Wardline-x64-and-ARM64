@@ -686,6 +686,15 @@ fn active_effective_aliases(policy: &CompiledPolicy) -> Vec<DestinationAlias> {
         .collect()
 }
 
+fn fs_root_specificity(root: &str) -> usize {
+    let trimmed = root.trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() || trimmed == "." {
+        0
+    } else {
+        trimmed.len()
+    }
+}
+
 fn compare_workspace_read_roots(
     builder: &mut DiffBuilder,
     old_read_roots: &[String],
@@ -706,9 +715,9 @@ fn compare_workspace_read_roots(
         });
     }
     for removed in old_set.difference(&new_set) {
-        let removed_len = removed.trim_end_matches(['\\', '/']).len();
+        let removed_len = fs_root_specificity(removed);
         let unblocks_write = new_write_roots.iter().any(|w| {
-            let write_len = w.trim_end_matches(['\\', '/']).len();
+            let write_len = fs_root_specificity(w);
             is_host_prefix_match(removed, w) && removed_len > write_len
         });
         let (kind, summary) = if unblocks_write {
@@ -1788,5 +1797,95 @@ pub fn replay_records(candidate: &CompiledPolicy, records: &[ReplayRecord]) -> R
         newly_allowed,
         newly_approval_required,
         deltas,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r1_m2_removing_one_char_ro_override_under_dot_write_root_is_loosened() {
+        let old = CompiledPolicy::from_toml_str(
+            r#"
+version = 1
+name = "r1-m2-old"
+
+[execution]
+isolation = "L1"
+
+[filesystem]
+workspace_read = ["a"]
+workspace_write = ["."]
+
+[approvals]
+require_on_write = false
+"#,
+        )
+        .unwrap();
+        let new = CompiledPolicy::from_toml_str(
+            r#"
+version = 1
+name = "r1-m2-new"
+
+[execution]
+isolation = "L1"
+
+[filesystem]
+workspace_read = []
+workspace_write = ["."]
+
+[approvals]
+require_on_write = false
+"#,
+        )
+        .unwrap();
+
+        // Confirm runtime evaluator parity: removing 1-char RO override "a" unblocks writes under ".".
+        let write_req = ActionRequest::FsWrite {
+            path: "a/file.txt".into(),
+        };
+        assert!(matches!(
+            evaluate_action_explained(&old, &write_req, None).decision,
+            Decision::Deny { .. }
+        ));
+        assert_eq!(
+            evaluate_action_explained(&new, &write_req, None).decision,
+            Decision::Allow
+        );
+
+        let diff = diff_policies(&old, &new);
+        assert!(diff.has_loosened());
+        assert_eq!(diff.loosened_count, 1);
+        assert_eq!(diff.tightened_count, 0);
+        let ro_change = diff
+            .changes
+            .iter()
+            .find(|c| c.section == "filesystem" && c.field == "workspace_read")
+            .expect("expected filesystem.workspace_read diff entry");
+        assert_eq!(ro_change.kind, ChangeKind::Loosened);
+        assert_eq!(ro_change.old_value, "a");
+
+        // Removing "." itself from workspace_read under workspace_write = ["."] is not a RO override.
+        let old_dot_ro = CompiledPolicy::from_toml_str(
+            r#"
+version = 1
+name = "r1-m2-dot-ro"
+
+[execution]
+isolation = "L1"
+
+[filesystem]
+workspace_read = ["."]
+workspace_write = ["."]
+
+[approvals]
+require_on_write = false
+"#,
+        )
+        .unwrap();
+        let dot_diff = diff_policies(&old_dot_ro, &new);
+        assert!(!dot_diff.has_loosened());
+        assert_eq!(dot_diff.tightened_count, 1);
     }
 }
