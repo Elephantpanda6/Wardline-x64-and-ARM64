@@ -1,7 +1,9 @@
 use std::fs::File;
 use std::ptr::null_mut;
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
+use wardline_core::IsolationLevel;
 
 use crate::{
     build_spawn_request_buffers, wl_spawn_streaming, wl_stream_poll_or_wait, wl_stream_terminate,
@@ -20,20 +22,29 @@ pub struct StreamExit {
     pub cpu_time_us: u64,
 }
 
+struct StreamState {
+    raw: WlStreamHandle,
+    terminated: bool,
+    cached_exit: Option<StreamExit>,
+}
+
 /// Safe RAII wrapper around a long-lived sandboxed child process spawned via C-ABI v4
 /// `wl_spawn_streaming`.
 ///
-/// Handle ownership invariant (zero double-close):
+/// Handle ownership invariant (zero double-close / zero PID-reuse kill):
 /// - `stdin`, `stdout`, `stderr` are transferred immediately into `std::fs::File`.
-/// - `process_handle` / `aux_handle` (Windows Job Object) remain owned by the Zig engine
-///   and are terminated & closed idempotently in `wl_stream_terminate` on `Drop`.
+/// - `process_handle` / `aux_handle` (Windows Job Object) and POSIX `pid` are synchronized
+///   through `Mutex<StreamState>`. Once `poll_exit` observes `exited != 0`, the exit result is
+///   cached, POSIX `pid` is zeroed so `terminate()`/`Drop` never kill or re-`wait4` an already
+///   reaped PID, and Windows kernel handles are closed once idempotently.
 pub struct SandboxedChild {
-    raw: WlStreamHandle,
+    state: Mutex<StreamState>,
+    pid: u32,
+    flags: u32,
     stdin: Option<File>,
     stdout: Option<File>,
     stderr: Option<File>,
     detail: String,
-    terminated: bool,
 }
 
 #[cfg(windows)]
@@ -58,8 +69,30 @@ fn os_handle_to_file(raw: usize) -> Option<File> {
     Some(unsafe { File::from_raw_fd(fd) })
 }
 
+fn validate_streaming_isolation_for_os(
+    is_linux: bool,
+    isolation: IsolationLevel,
+) -> Result<(), SandboxError> {
+    if is_linux && isolation >= IsolationLevel::L1_5 {
+        return Err(SandboxError::Engine {
+            status: EngineStatus::IsolationUnavailable,
+            win32_error: 0,
+            detail: format!(
+                "Linux streaming spawn does not support {isolation:?} (prevents silent downgrade to L1; use GvisorBackend or L2 MicroVM driver)"
+            ),
+        });
+    }
+    Ok(())
+}
+
 pub fn spawn_streaming(cfg: &SpawnConfig) -> Result<SandboxedChild, SandboxError> {
-    let bufs = build_spawn_request_buffers(cfg);
+    validate_streaming_isolation_for_os(cfg!(target_os = "linux"), cfg.isolation)?;
+    let bufs =
+        build_spawn_request_buffers(cfg).map_err(|(status, detail)| SandboxError::Engine {
+            status,
+            win32_error: 0,
+            detail,
+        })?;
     let req = bufs.as_ffi_request(cfg);
 
     let mut handle = WlStreamHandle::default();
@@ -93,24 +126,31 @@ pub fn spawn_streaming(cfg: &SpawnConfig) -> Result<SandboxedChild, SandboxError
     let stdin = os_handle_to_file(handle.stdin_handle);
     let stdout = os_handle_to_file(handle.stdout_handle);
     let stderr = os_handle_to_file(handle.stderr_handle);
+    let pid = handle.pid;
+    let flags = handle.flags;
     // Clear raw pipe slots so nothing ever inspects them after transfer to Rust File.
     handle.stdin_handle = 0;
     handle.stdout_handle = 0;
     handle.stderr_handle = 0;
 
     Ok(SandboxedChild {
-        raw: handle,
+        state: Mutex::new(StreamState {
+            raw: handle,
+            terminated: false,
+            cached_exit: None,
+        }),
+        pid,
+        flags,
         stdin,
         stdout,
         stderr,
         detail,
-        terminated: false,
     })
 }
 
 impl SandboxedChild {
     pub fn pid(&self) -> u32 {
-        self.raw.pid
+        self.pid
     }
 
     pub fn detail(&self) -> &str {
@@ -118,7 +158,7 @@ impl SandboxedChild {
     }
 
     pub fn flags(&self) -> u32 {
-        self.raw.flags
+        self.flags
     }
 
     pub fn take_stdin(&mut self) -> Option<File> {
@@ -134,9 +174,28 @@ impl SandboxedChild {
     }
 
     pub fn poll_exit(&self, wait_ms: u32) -> StreamExit {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = state.cached_exit {
+            return cached;
+        }
+        if state.terminated {
+            return StreamExit {
+                status: EngineStatus::Ok,
+                win32_error: 0,
+                exit_code: 0,
+                exited: true,
+                timed_out: false,
+                oom_killed: false,
+                peak_memory_bytes: 0,
+                cpu_time_us: 0,
+            };
+        }
         let mut raw_exit = WlStreamExit::default();
-        let code = unsafe { wl_stream_poll_or_wait(&self.raw, wait_ms, &mut raw_exit) };
-        StreamExit {
+        let code = unsafe { wl_stream_poll_or_wait(&state.raw, wait_ms, &mut raw_exit) };
+        let exit = StreamExit {
             status: EngineStatus::from_u32(code),
             win32_error: raw_exit.win32_error,
             exit_code: raw_exit.exit_code,
@@ -145,18 +204,42 @@ impl SandboxedChild {
             oom_killed: raw_exit.oom_killed != 0,
             peak_memory_bytes: raw_exit.peak_memory_bytes,
             cpu_time_us: raw_exit.cpu_time_us,
+        };
+        if exit.exited {
+            state.cached_exit = Some(exit);
+            #[cfg(windows)]
+            {
+                // Close Job/Process kernel handles once exit status and accounting are read.
+                let _ = unsafe { wl_stream_terminate(&mut state.raw) };
+            }
+            #[cfg(not(windows))]
+            {
+                // POSIX child was already reaped by wait4; zero PID so terminate()/Drop
+                // can never signal a reused PID or call wait4 a second time.
+                state.raw.pid = 0;
+            }
+            state.terminated = true;
         }
+        exit
     }
 
     pub fn terminate(&mut self) -> EngineStatus {
         self.stdin.take();
         self.stdout.take();
         self.stderr.take();
-        if self.terminated {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.terminated {
             return EngineStatus::Ok;
         }
-        self.terminated = true;
-        let code = unsafe { wl_stream_terminate(&mut self.raw) };
+        state.terminated = true;
+        let code = unsafe { wl_stream_terminate(&mut state.raw) };
+        #[cfg(not(windows))]
+        {
+            state.raw.pid = 0;
+        }
         EngineStatus::from_u32(code)
     }
 }
@@ -164,5 +247,97 @@ impl SandboxedChild {
 impl Drop for SandboxedChild {
     fn drop(&mut self) {
         let _ = self.terminate();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux_streaming_rejects_l1_5_and_l2_while_permitting_l0_and_l1() {
+        assert!(validate_streaming_isolation_for_os(true, IsolationLevel::L0).is_ok());
+        assert!(validate_streaming_isolation_for_os(true, IsolationLevel::L1).is_ok());
+        assert!(matches!(
+            validate_streaming_isolation_for_os(true, IsolationLevel::L1_5),
+            Err(SandboxError::Engine {
+                status: EngineStatus::IsolationUnavailable,
+                ..
+            })
+        ));
+        assert!(matches!(
+            validate_streaming_isolation_for_os(true, IsolationLevel::L2),
+            Err(SandboxError::Engine {
+                status: EngineStatus::IsolationUnavailable,
+                ..
+            })
+        ));
+        // Non-Linux keeps existing native streaming behavior.
+        assert!(validate_streaming_isolation_for_os(false, IsolationLevel::L1_5).is_ok());
+    }
+
+    #[test]
+    fn spawn_streaming_rejects_nul_and_newline_inputs_before_ffi() {
+        let mut cfg = SpawnConfig {
+            executable: "/bin/echo".into(),
+            isolation: IsolationLevel::L0,
+            ..Default::default()
+        };
+        cfg.rw_paths.push("/work\n/etc".into());
+        assert!(matches!(
+            spawn_streaming(&cfg),
+            Err(SandboxError::Engine {
+                status: EngineStatus::InvalidArg,
+                ..
+            })
+        ));
+
+        #[cfg(target_os = "linux")]
+        {
+            let l15_cfg = SpawnConfig {
+                executable: "/bin/true".into(),
+                isolation: IsolationLevel::L1_5,
+                ..Default::default()
+            };
+            assert!(matches!(
+                spawn_streaming(&l15_cfg),
+                Err(SandboxError::Engine {
+                    status: EngineStatus::IsolationUnavailable,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn cached_exit_short_circuits_poll_and_terminate_without_re_signaling_pid() {
+        let cached = StreamExit {
+            status: EngineStatus::Ok,
+            win32_error: 0,
+            exit_code: 42,
+            exited: true,
+            timed_out: false,
+            oom_killed: false,
+            peak_memory_bytes: 1024,
+            cpu_time_us: 250,
+        };
+        let mut child = SandboxedChild {
+            state: Mutex::new(StreamState {
+                raw: WlStreamHandle::default(),
+                terminated: true,
+                cached_exit: Some(cached),
+            }),
+            pid: 999_999,
+            flags: 0,
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            detail: "synthetic".into(),
+        };
+        assert_eq!(child.pid(), 999_999);
+        assert_eq!(child.poll_exit(0), cached);
+        assert_eq!(child.poll_exit(100), cached);
+        assert_eq!(child.terminate(), EngineStatus::Ok);
+        assert_eq!(child.poll_exit(0), cached);
     }
 }

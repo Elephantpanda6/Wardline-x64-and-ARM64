@@ -7,8 +7,12 @@ use serde_json::{json, Value};
 use wardline_core::IsolationLevel;
 
 use crate::driver::{IsolationBackend, SandboxInitError};
-use crate::golden_image::verify_golden_image_dir;
+use crate::golden_image::{validate_manifest_rel_filename, verify_golden_image_dir};
 use crate::l15_gvisor::read_capped_and_drain;
+use crate::l2_firecracker::{extract_guest_args, DEFAULT_VSOCK_AGENT_PORT};
+use crate::l2_hcs::{
+    has_runner_error_json_prefix, HELPER_TIMEOUT_HEADROOM_MS, RUNNER_ERROR_PARSE_MIN_CAP,
+};
 use crate::{EngineStatus, HostCapabilitiesRaw, SpawnConfig, SpawnOutput};
 
 pub const VZ_RUNNER_FILENAME: &str = "wardline-vz-runner";
@@ -45,7 +49,16 @@ pub fn find_vz_runner_with(
 }
 
 pub fn build_vz_vm_spec(cfg: &SpawnConfig, image_dir: &Path) -> Value {
+    build_vz_vm_spec_with_port(cfg, image_dir, None)
+}
+
+pub fn build_vz_vm_spec_with_port(
+    cfg: &SpawnConfig,
+    image_dir: &Path,
+    vsock_port: Option<u32>,
+) -> Value {
     let mem_bytes = cfg.max_memory_bytes.max(128 * 1024 * 1024);
+    let port = vsock_port.unwrap_or(DEFAULT_VSOCK_AGENT_PORT);
     json!({
         "framework": "Virtualization.framework",
         "cpu_count": 2,
@@ -57,7 +70,7 @@ pub fn build_vz_vm_spec(cfg: &SpawnConfig, image_dir: &Path) -> Value {
             "command_line": "console=hvc0 root=/dev/vda ro init=/init"
         },
         "socket_devices": [
-            { "class": "VZVirtioSocketDeviceConfiguration", "port": 5000 }
+            { "class": "VZVirtioSocketDeviceConfiguration", "port": port }
         ],
         "network_devices": []
     })
@@ -101,6 +114,15 @@ pub fn run_vz_helper_capped(
     spec: &Value,
     cfg: &SpawnConfig,
 ) -> Result<SpawnOutput, SandboxInitError> {
+    run_vz_helper_capped_with_headroom(runner_bin, spec, cfg, HELPER_TIMEOUT_HEADROOM_MS)
+}
+
+pub(crate) fn run_vz_helper_capped_with_headroom(
+    runner_bin: &Path,
+    spec: &Value,
+    cfg: &SpawnConfig,
+    headroom_ms: u64,
+) -> Result<SpawnOutput, SandboxInitError> {
     if !runner_bin.is_file() {
         return Err(SandboxInitError::IsolationUnavailable {
             required: cfg.isolation,
@@ -112,11 +134,8 @@ pub fn run_vz_helper_capped(
     }
     let spec_json =
         serde_json::to_string(spec).map_err(|e| SandboxInitError::InvalidConfig(e.to_string()))?;
-    let exec_args: &[String] = match cfg.argv.as_deref() {
-        Some([_, rest @ ..]) => rest,
-        _ => &[],
-    };
-    let args_json = serde_json::to_string(exec_args)
+    let exec_args = extract_guest_args(cfg);
+    let args_json = serde_json::to_string(&exec_args)
         .map_err(|e| SandboxInitError::InvalidConfig(e.to_string()))?;
     let timeout_ms = cfg.timeout_ms.max(100);
 
@@ -143,6 +162,7 @@ pub fn run_vz_helper_capped(
     } else {
         cfg.max_output_bytes
     };
+    let err_cap = cap.max(RUNNER_ERROR_PARSE_MIN_CAP);
     let out_rx = child.stdout.take().map(|out| {
         let (tx, rx) = std::sync::mpsc::channel();
         thread::spawn(move || {
@@ -153,12 +173,12 @@ pub fn run_vz_helper_capped(
     let err_rx = child.stderr.take().map(|err| {
         let (tx, rx) = std::sync::mpsc::channel();
         thread::spawn(move || {
-            let _ = tx.send(read_capped_and_drain(err, cap));
+            let _ = tx.send(read_capped_and_drain(err, err_cap));
         });
         rx
     });
 
-    let timeout = Duration::from_millis(u64::from(cfg.timeout_ms.max(100)));
+    let timeout = Duration::from_millis(u64::from(timeout_ms).saturating_add(headroom_ms));
     let start = Instant::now();
     let mut timed_out = false;
     let exit_code = loop {
@@ -188,12 +208,13 @@ pub fn run_vz_helper_capped(
                 .ok()
         })
         .unwrap_or_default();
-    let (stderr, stderr_truncated) = err_rx
+    let (mut stderr, raw_stderr_truncated) = err_rx
         .and_then(|rx| {
             rx.recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
                 .ok()
         })
         .unwrap_or_default();
+    let stderr_truncated = raw_stderr_truncated || stderr.len() > cap;
 
     if !timed_out && exit_code != 0 && stdout.is_empty() {
         if let Some(reason) = parse_vz_runner_error_json(&stderr) {
@@ -202,6 +223,17 @@ pub fn run_vz_helper_capped(
                 reason: format!("macOS Virtualization.framework runner failed: {reason}"),
             });
         }
+        if stderr_truncated && has_runner_error_json_prefix(&stderr) {
+            return Err(SandboxInitError::IsolationUnavailable {
+                required: cfg.isolation,
+                reason:
+                    "macOS Virtualization.framework runner failed with truncated JSON error payload"
+                        .into(),
+            });
+        }
+    }
+    if stderr.len() > cap {
+        stderr.truncate(cap);
     }
 
     Ok(SpawnOutput {
@@ -233,6 +265,7 @@ pub struct VzBackend {
     pub image_dir: Option<PathBuf>,
     pub image_pubkey: Option<[u8; 32]>,
     pub runner_path: Option<PathBuf>,
+    pub vsock_port: Option<u32>,
 }
 
 impl IsolationBackend for VzBackend {
@@ -265,12 +298,18 @@ impl IsolationBackend for VzBackend {
             SandboxInitError::InvalidConfig("VZ image pubkey must be configured".into())
         })?;
         let manifest = verify_golden_image_dir(dir, pk)?;
+        let canon_dir = std::fs::canonicalize(dir).map_err(|e| {
+            SandboxInitError::ImageVerificationFailed(format!(
+                "failed canonicalizing VZ image_dir '{}': {e}",
+                dir.display()
+            ))
+        })?;
+        let kernel_path = validate_manifest_rel_filename(&canon_dir, &manifest.kernel_file)?;
+        let rootfs_path = validate_manifest_rel_filename(&canon_dir, &manifest.rootfs_file)?;
 
-        let mut spec = build_vz_vm_spec(cfg, dir);
-        spec["boot_loader"]["kernel_path"] =
-            json!(dir.join(&manifest.kernel_file).display().to_string());
-        spec["boot_loader"]["initial_ramdisk_path"] =
-            json!(dir.join(&manifest.rootfs_file).display().to_string());
+        let mut spec = build_vz_vm_spec_with_port(cfg, &canon_dir, self.vsock_port);
+        spec["boot_loader"]["kernel_path"] = json!(kernel_path.display().to_string());
+        spec["boot_loader"]["initial_ramdisk_path"] = json!(rootfs_path.display().to_string());
         let Some(runner_bin) = find_vz_runner(self.runner_path.as_deref()) else {
             return Err(SandboxInitError::IsolationUnavailable {
                 required: cfg.isolation,
@@ -289,7 +328,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vz_spec_uses_virtio_vsock_with_empty_network_devices() {
+    fn vz_spec_uses_virtio_vsock_with_empty_network_devices_and_custom_port() {
         let cfg = SpawnConfig::default();
         let spec = build_vz_vm_spec(&cfg, Path::new("/opt/wardline/image"));
         assert_eq!(spec["network_devices"].as_array().unwrap().len(), 0);
@@ -297,5 +336,9 @@ mod tests {
             spec["socket_devices"][0]["class"],
             "VZVirtioSocketDeviceConfiguration"
         );
+        assert_eq!(spec["socket_devices"][0]["port"], 5000);
+
+        let custom = build_vz_vm_spec_with_port(&cfg, Path::new("/opt/wardline/image"), Some(6123));
+        assert_eq!(custom["socket_devices"][0]["port"], 6123);
     }
 }

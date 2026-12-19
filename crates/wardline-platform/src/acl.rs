@@ -1,4 +1,6 @@
+#[cfg(not(windows))]
 use std::fs::OpenOptions;
+#[cfg(not(windows))]
 use std::io::Write;
 use std::path::Path;
 
@@ -7,29 +9,67 @@ use crate::PlatformError;
 #[cfg(windows)]
 mod win_acl {
     use std::ffi::OsStr;
+    use std::fs::File;
+    use std::io::Write;
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::MetadataExt;
+    use std::os::windows::io::FromRawHandle;
     use std::path::Path;
-    use std::ptr::null_mut;
+    use std::ptr::{addr_of, null, null_mut};
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, LocalFree, BOOL, HANDLE, HLOCAL,
+        CloseHandle, GetLastError, LocalFree, BOOL, GENERIC_WRITE, HANDLE, HLOCAL,
+        INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        GetNamedSecurityInfoW, SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
+        GetSecurityInfo, SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
     };
     use windows_sys::Win32::Security::{
-        GetAce, GetSecurityDescriptorDacl, GetTokenInformation, TokenUser, ACCESS_ALLOWED_ACE, ACL,
-        DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-        PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER,
+        GetAce, GetSecurityDescriptorDacl, GetTokenInformation, InitializeSecurityDescriptor,
+        SetSecurityDescriptorControl, SetSecurityDescriptorDacl, TokenUser, ACCESS_ALLOWED_ACE,
+        ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+        SECURITY_DESCRIPTOR, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
     };
-    const ACCESS_ALLOWED_ACE_TYPE_U8: u8 = 0;
     use windows_sys::Win32::Storage::FileSystem::{
-        GetFileAttributesW, FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES,
+        CreateFileW, GetFileInformationByHandle, MoveFileExW, BY_HANDLE_FILE_INFORMATION,
+        CREATE_NEW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, MOVEFILE_REPLACE_EXISTING,
+        MOVEFILE_WRITE_THROUGH, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     use crate::PlatformError;
+
+    const ACCESS_ALLOWED_ACE_TYPE_U8: u8 = 0;
+    const ACCESS_DENIED_ACE_TYPE_U8: u8 = 1;
+    const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
+
+    struct OwnedWinHandle(HANDLE);
+
+    impl Drop for OwnedWinHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct OwnedLocalSd(PSECURITY_DESCRIPTOR);
+
+    impl Drop for OwnedLocalSd {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = LocalFree(self.0 as HLOCAL);
+                }
+            }
+        }
+    }
 
     fn to_wide_nul(s: &OsStr) -> Vec<u16> {
         s.encode_wide().chain(std::iter::once(0)).collect()
@@ -64,54 +104,56 @@ mod win_acl {
         Ok(sid_str)
     }
 
-    pub fn current_user_sid_string() -> Result<String, PlatformError> {
-        let mut token: HANDLE = null_mut();
-        let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
-        if ok == 0 {
-            return Err(PlatformError::Win32(
-                unsafe { GetLastError() },
-                "OpenProcessToken failed".into(),
-            ));
-        }
-
-        let mut needed: u32 = 0;
-        unsafe {
-            GetTokenInformation(token, TokenUser, null_mut(), 0, &mut needed);
-        }
-        if needed == 0 {
-            let err = unsafe { GetLastError() };
-            unsafe { CloseHandle(token) };
-            return Err(PlatformError::Win32(
-                err,
-                "GetTokenInformation size query failed".into(),
-            ));
-        }
-
-        let mut buf = vec![0u8; needed as usize];
-        let ok = unsafe {
-            GetTokenInformation(
-                token,
-                TokenUser,
-                buf.as_mut_ptr().cast(),
-                needed,
-                &mut needed,
+    fn open_no_follow_checked(
+        path: &Path,
+        desired_access: u32,
+        op_name: &str,
+    ) -> Result<(OwnedWinHandle, BY_HANDLE_FILE_INFORMATION), PlatformError> {
+        let path_w = to_wide_nul(path.as_os_str());
+        let h = unsafe {
+            CreateFileW(
+                path_w.as_ptr(),
+                desired_access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                null_mut(),
             )
         };
-        unsafe { CloseHandle(token) };
-        if ok == 0 {
+        if h == INVALID_HANDLE_VALUE {
             return Err(PlatformError::Win32(
                 unsafe { GetLastError() },
-                "GetTokenInformation(TokenUser) failed".into(),
+                format!("{op_name}: CreateFileW failed on {}", path.display()),
             ));
         }
-
-        let token_user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
-        sid_to_string(token_user.User.Sid)
+        let handle = OwnedWinHandle(h);
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(handle.0, &mut info) } == 0 {
+            return Err(PlatformError::Win32(
+                unsafe { GetLastError() },
+                format!(
+                    "{op_name}: GetFileInformationByHandle failed on {}",
+                    path.display()
+                ),
+            ));
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(PlatformError::ReparseBlocked(format!(
+                "path '{}' must not be a symlink or reparse point",
+                path.display()
+            )));
+        }
+        Ok((handle, info))
     }
 
-    pub fn protect_path_owner_only(path: &Path) -> Result<(), PlatformError> {
+    fn build_owner_only_dacl(is_dir: bool) -> Result<(OwnedLocalSd, *mut ACL), PlatformError> {
         let user_sid = current_user_sid_string()?;
-        let sddl = format!("D:P(A;OICI;GA;;;{user_sid})(A;OICI;GA;;;SY)");
+        let sddl = if is_dir {
+            format!("D:P(A;OICI;GA;;;{user_sid})(A;OICI;GA;;;SY)")
+        } else {
+            format!("D:P(A;;GA;;;{user_sid})(A;;GA;;;SY)")
+        };
         let sddl_w = to_wide_nul(OsStr::new(&sddl));
         let mut sd: PSECURITY_DESCRIPTOR = null_mut();
         let ok = unsafe {
@@ -128,26 +170,98 @@ mod win_acl {
                 "ConvertStringSecurityDescriptorToSecurityDescriptorW failed".into(),
             ));
         }
+        let owned_sd = OwnedLocalSd(sd);
 
         let mut dacl_present: BOOL = 0;
         let mut dacl: *mut ACL = null_mut();
         let mut dacl_defaulted: BOOL = 0;
         let ok = unsafe {
-            GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
+            GetSecurityDescriptorDacl(
+                owned_sd.0,
+                &mut dacl_present,
+                &mut dacl,
+                &mut dacl_defaulted,
+            )
         };
         if ok == 0 || dacl_present == 0 || dacl.is_null() {
-            let err = unsafe { GetLastError() };
-            unsafe { LocalFree(sd as HLOCAL) };
             return Err(PlatformError::Win32(
-                err,
+                unsafe { GetLastError() },
                 "GetSecurityDescriptorDacl failed".into(),
             ));
         }
+        Ok((owned_sd, dacl))
+    }
 
-        let path_w = to_wide_nul(path.as_os_str());
+    pub fn current_user_sid_string() -> Result<String, PlatformError> {
+        let mut token: HANDLE = null_mut();
+        let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+        if ok == 0 {
+            return Err(PlatformError::Win32(
+                unsafe { GetLastError() },
+                "OpenProcessToken failed".into(),
+            ));
+        }
+        let token = OwnedWinHandle(token);
+
+        let mut needed: u32 = 0;
+        unsafe {
+            GetTokenInformation(token.0, TokenUser, null_mut(), 0, &mut needed);
+        }
+        if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
+            let err = unsafe { GetLastError() };
+            return Err(PlatformError::Win32(
+                err,
+                "GetTokenInformation size query failed".into(),
+            ));
+        }
+
+        let word_count = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut buf = vec![0usize; word_count];
+        let mut returned: u32 = 0;
+        let ok = unsafe {
+            GetTokenInformation(
+                token.0,
+                TokenUser,
+                buf.as_mut_ptr().cast(),
+                needed,
+                &mut returned,
+            )
+        };
+        let err = if ok == 0 {
+            unsafe { GetLastError() }
+        } else {
+            0
+        };
+        drop(token);
+        if ok == 0 {
+            return Err(PlatformError::Win32(
+                err,
+                "GetTokenInformation(TokenUser) failed".into(),
+            ));
+        }
+        if (returned as usize) < std::mem::size_of::<TOKEN_USER>() {
+            return Err(PlatformError::Win32(
+                122,
+                "GetTokenInformation(TokenUser) returned truncated struct".into(),
+            ));
+        }
+
+        let token_user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
+        sid_to_string(token_user.User.Sid)
+    }
+
+    pub fn protect_path_owner_only(path: &Path) -> Result<(), PlatformError> {
+        let (handle, info) = open_no_follow_checked(
+            path,
+            READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES,
+            "protect_path_owner_only",
+        )?;
+        let is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        let (_owned_sd, dacl) = build_owner_only_dacl(is_dir)?;
+
         let win32_err = unsafe {
-            SetNamedSecurityInfoW(
-                path_w.as_ptr().cast_mut(),
+            SetSecurityInfo(
+                handle.0,
                 SE_FILE_OBJECT,
                 DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
                 null_mut(),
@@ -156,41 +270,89 @@ mod win_acl {
                 null_mut(),
             )
         };
-        unsafe {
-            let _ = LocalFree(sd as HLOCAL);
-        }
         if win32_err != 0 {
             return Err(PlatformError::Win32(
                 win32_err,
-                format!("SetNamedSecurityInfoW failed on {}", path.display()),
+                format!("SetSecurityInfo failed on {}", path.display()),
             ));
         }
         Ok(())
     }
 
-    pub fn verify_owner_only_file_win(path: &Path) -> Result<(), PlatformError> {
-        let path_w = to_wide_nul(path.as_os_str());
-        let attrs = unsafe { GetFileAttributesW(path_w.as_ptr()) };
-        if attrs == INVALID_FILE_ATTRIBUTES {
-            return Err(PlatformError::Win32(
-                unsafe { GetLastError() },
-                format!("GetFileAttributesW failed on {}", path.display()),
-            ));
-        }
-        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return Err(PlatformError::ReparseBlocked(format!(
-                "secret file '{}' must not be a symlink or reparse point",
+    pub(super) unsafe fn validate_dacl_aces(
+        dacl: *const ACL,
+        my_sid: &str,
+        path: &Path,
+    ) -> Result<(), PlatformError> {
+        if dacl.is_null() {
+            return Err(PlatformError::InsecurePermissions(format!(
+                "{} has NULL DACL (world-accessible)",
                 path.display()
             )));
         }
+        let ace_count = (*dacl).AceCount;
+        for i in 0..ace_count {
+            let mut ace_ptr: *mut core::ffi::c_void = null_mut();
+            if GetAce(dacl, u32::from(i), &mut ace_ptr) == 0 || ace_ptr.is_null() {
+                return Err(PlatformError::InsecurePermissions(format!(
+                    "{} failed to inspect DACL ACE #{i}",
+                    path.display()
+                )));
+            }
+            let hdr = &*(ace_ptr.cast::<ACE_HEADER>());
+            match hdr.AceType {
+                ACCESS_ALLOWED_ACE_TYPE_U8 => {
+                    if usize::from(hdr.AceSize) < std::mem::size_of::<ACCESS_ALLOWED_ACE>() {
+                        return Err(PlatformError::InsecurePermissions(format!(
+                            "{} contains truncated ACCESS_ALLOWED_ACE at index {i}",
+                            path.display()
+                        )));
+                    }
+                    let ace = &*(ace_ptr.cast::<ACCESS_ALLOWED_ACE>());
+                    let trustee_sid = addr_of!(ace.SidStart) as PSID;
+                    let sid_str = sid_to_string(trustee_sid).map_err(|e| {
+                        PlatformError::InsecurePermissions(format!(
+                            "{} has unreadable trustee SID in ACE #{i}: {e}",
+                            path.display()
+                        ))
+                    })?;
+                    let trusted = sid_str.eq_ignore_ascii_case(my_sid)
+                        || sid_str.eq_ignore_ascii_case("S-1-5-18") // LOCAL SYSTEM
+                        || sid_str.eq_ignore_ascii_case("S-1-5-32-544"); // Administrators
+                    if !trusted {
+                        return Err(PlatformError::InsecurePermissions(format!(
+                            "{} grants access to non-owner SID {}",
+                            path.display(),
+                            sid_str
+                        )));
+                    }
+                }
+                ACCESS_DENIED_ACE_TYPE_U8 => {}
+                other => {
+                    return Err(PlatformError::InsecurePermissions(format!(
+                        "{} contains disallowed or unknown ACE type {other} at index {i}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn verify_owner_only_file_win(path: &Path) -> Result<(), PlatformError> {
+        let (handle, _info) = open_no_follow_checked(
+            path,
+            READ_CONTROL | FILE_READ_ATTRIBUTES,
+            "verify_owner_only_file",
+        )?;
 
         let my_sid = current_user_sid_string()?;
         let mut owner_sid: PSID = null_mut();
         let mut dacl: *mut ACL = null_mut();
         let mut sd: PSECURITY_DESCRIPTOR = null_mut();
         let rc = unsafe {
-            GetNamedSecurityInfoW(
-                path_w.as_ptr(),
+            GetSecurityInfo(
+                handle.0,
                 SE_FILE_OBJECT,
                 OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
                 &mut owner_sid,
@@ -203,58 +365,125 @@ mod win_acl {
         if rc != 0 || sd.is_null() {
             return Err(PlatformError::Win32(
                 rc,
-                format!("GetNamedSecurityInfoW failed on {}", path.display()),
+                format!("GetSecurityInfo failed on {}", path.display()),
+            ));
+        }
+        let _owned_sd = OwnedLocalSd(sd);
+
+        let owner_str = sid_to_string(owner_sid)?;
+        if !owner_str.eq_ignore_ascii_case(&my_sid)
+            && !owner_str.eq_ignore_ascii_case("S-1-5-18")
+            && !owner_str.eq_ignore_ascii_case("S-1-5-32-544")
+        {
+            return Err(PlatformError::InsecurePermissions(format!(
+                "{} owned by foreign SID {}",
+                path.display(),
+                owner_str
+            )));
+        }
+        unsafe { validate_dacl_aces(dacl, &my_sid, path) }
+    }
+
+    pub fn write_secret_file_owner_only_win(
+        path: &Path,
+        tmp_path: &Path,
+        bytes: &[u8],
+    ) -> Result<(), PlatformError> {
+        let (_sddl_sd, dacl) = build_owner_only_dacl(false)?;
+
+        let mut abs_sd: SECURITY_DESCRIPTOR = unsafe { std::mem::zeroed() };
+        let abs_sd_ptr: PSECURITY_DESCRIPTOR = (&mut abs_sd as *mut SECURITY_DESCRIPTOR).cast();
+        if unsafe { InitializeSecurityDescriptor(abs_sd_ptr, SECURITY_DESCRIPTOR_REVISION) } == 0 {
+            return Err(PlatformError::Win32(
+                unsafe { GetLastError() },
+                "InitializeSecurityDescriptor failed".into(),
+            ));
+        }
+        if unsafe { SetSecurityDescriptorDacl(abs_sd_ptr, 1, dacl, 0) } == 0 {
+            return Err(PlatformError::Win32(
+                unsafe { GetLastError() },
+                "SetSecurityDescriptorDacl failed".into(),
+            ));
+        }
+        if unsafe { SetSecurityDescriptorControl(abs_sd_ptr, SE_DACL_PROTECTED, SE_DACL_PROTECTED) }
+            == 0
+        {
+            return Err(PlatformError::Win32(
+                unsafe { GetLastError() },
+                "SetSecurityDescriptorControl(SE_DACL_PROTECTED) failed".into(),
             ));
         }
 
-        let check_res = (|| -> Result<(), PlatformError> {
-            let owner_str = sid_to_string(owner_sid)?;
-            if !owner_str.eq_ignore_ascii_case(&my_sid)
-                && !owner_str.eq_ignore_ascii_case("S-1-5-18")
-                && !owner_str.eq_ignore_ascii_case("S-1-5-32-544")
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: abs_sd_ptr,
+            bInheritHandle: 0,
+        };
+
+        let tmp_w = to_wide_nul(tmp_path.as_os_str());
+        let h = unsafe {
+            CreateFileW(
+                tmp_w.as_ptr(),
+                GENERIC_WRITE | WRITE_DAC | FILE_READ_ATTRIBUTES,
+                0,
+                &sa,
+                CREATE_NEW,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_ATTRIBUTE_NORMAL,
+                null_mut(),
+            )
+        };
+        if h == INVALID_HANDLE_VALUE {
+            return Err(PlatformError::Io(std::io::Error::from_raw_os_error(
+                unsafe { GetLastError() } as i32,
+            )));
+        }
+
+        let mut file = unsafe { File::from_raw_handle(h as _) };
+        let write_res = file.write_all(bytes).and_then(|_| file.sync_all());
+        drop(file);
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(tmp_path);
+            return Err(PlatformError::Io(e));
+        }
+
+        // Re-check destination is not a reparse point or directory before atomic replace.
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
             {
-                return Err(PlatformError::InsecurePermissions(format!(
-                    "{} owned by foreign SID {}",
-                    path.display(),
-                    owner_str
-                )));
-            }
-            if dacl.is_null() {
-                return Err(PlatformError::InsecurePermissions(format!(
-                    "{} has NULL DACL (world-accessible)",
+                let _ = std::fs::remove_file(tmp_path);
+                return Err(PlatformError::ReparseBlocked(format!(
+                    "secret file '{}' must not be a symlink or reparse point",
                     path.display()
                 )));
             }
-            let ace_count = unsafe { (*dacl).AceCount };
-            for i in 0..ace_count {
-                let mut ace_ptr: *mut core::ffi::c_void = null_mut();
-                if unsafe { GetAce(dacl, u32::from(i), &mut ace_ptr) } == 0 || ace_ptr.is_null() {
-                    continue;
-                }
-                let ace = unsafe { &*(ace_ptr.cast::<ACCESS_ALLOWED_ACE>()) };
-                if ace.Header.AceType == ACCESS_ALLOWED_ACE_TYPE_U8 {
-                    let trustee_sid = (&ace.SidStart as *const u32) as PSID;
-                    if let Ok(sid_str) = sid_to_string(trustee_sid) {
-                        let trusted = sid_str.eq_ignore_ascii_case(&my_sid)
-                            || sid_str.eq_ignore_ascii_case("S-1-5-18") // LOCAL SYSTEM
-                            || sid_str.eq_ignore_ascii_case("S-1-5-32-544"); // Administrators
-                        if !trusted {
-                            return Err(PlatformError::InsecurePermissions(format!(
-                                "{} grants access to non-owner SID {}",
-                                path.display(),
-                                sid_str
-                            )));
-                        }
-                    }
-                }
+            if meta.is_dir() {
+                let _ = std::fs::remove_file(tmp_path);
+                return Err(PlatformError::Denied(format!(
+                    "secret file target '{}' is a directory",
+                    path.display()
+                )));
             }
-            Ok(())
-        })();
-
-        unsafe {
-            let _ = LocalFree(sd as HLOCAL);
         }
-        check_res
+
+        let dst_w = to_wide_nul(path.as_os_str());
+        let moved = unsafe {
+            MoveFileExW(
+                tmp_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if moved == 0 {
+            let err = unsafe { GetLastError() };
+            let _ = std::fs::remove_file(tmp_path);
+            return Err(PlatformError::Io(std::io::Error::from_raw_os_error(
+                err as i32,
+            )));
+        }
+
+        protect_path_owner_only(path)?;
+        Ok(())
     }
 }
 
@@ -277,10 +506,67 @@ pub fn protect_path_owner_only(path: &Path) -> Result<(), PlatformError> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let meta = std::fs::symlink_metadata(path)?;
-        let mode = if meta.is_dir() { 0o700 } else { 0o600 };
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::RawFd;
+
+        struct OwnedFd(RawFd);
+        impl Drop for OwnedFd {
+            fn drop(&mut self) {
+                if self.0 >= 0 {
+                    unsafe {
+                        let _ = libc::close(self.0);
+                    }
+                }
+            }
+        }
+
+        let cpath = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| PlatformError::Denied("embedded NUL in path".into()))?;
+        let raw_fd = unsafe {
+            libc::open(
+                cpath.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if raw_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            let is_symlink_err = err.raw_os_error() == Some(libc::ELOOP);
+            #[cfg(target_os = "freebsd")]
+            let is_symlink_err = is_symlink_err || err.raw_os_error() == Some(libc::EMLINK);
+            if is_symlink_err {
+                return Err(PlatformError::ReparseBlocked(format!(
+                    "path '{}' must not be a symlink",
+                    path.display()
+                )));
+            }
+            return Err(PlatformError::Io(err));
+        }
+        let fd = OwnedFd(raw_fd);
+
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd.0, &mut st) } != 0 {
+            return Err(PlatformError::Io(std::io::Error::last_os_error()));
+        }
+        let mode: libc::mode_t = match st.st_mode & libc::S_IFMT {
+            libc::S_IFREG => 0o600,
+            libc::S_IFDIR => 0o700,
+            libc::S_IFLNK => {
+                return Err(PlatformError::ReparseBlocked(format!(
+                    "path '{}' must not be a symlink",
+                    path.display()
+                )));
+            }
+            _ => {
+                return Err(PlatformError::Denied(format!(
+                    "refusing to chmod non-regular/non-directory path '{}'",
+                    path.display()
+                )));
+            }
+        };
+        if unsafe { libc::fchmod(fd.0, mode) } != 0 {
+            return Err(PlatformError::Io(std::io::Error::last_os_error()));
+        }
         Ok(())
     }
 }
@@ -324,10 +610,11 @@ pub fn verify_owner_only_file(path: &Path) -> Result<(), PlatformError> {
 
 /// Atomically writes secret bytes to `path` with owner-only permissions from file creation.
 ///
-/// Creates a randomly named sibling temp file using `create_new(true)` (and `0o600` mode on Unix
-/// so bytes are never exposed with default `0644` permissions), flushes with `sync_all()`, applies
-/// strict owner-only ACLs/modes, atomically renames into `path`, and re-applies owner-only
-/// protection on the destination.
+/// Creates a randomly named sibling temp file with owner-only ACL/mode from creation (passing
+/// an explicit protected owner-only `SECURITY_DESCRIPTOR` via `SECURITY_ATTRIBUTES` on Windows,
+/// and `0o600` + `O_NOFOLLOW` on Unix so bytes are never exposed with default permissions),
+/// flushes with `sync_all()`, and atomically replaces `path` (`MoveFileExW` on Windows, `rename`
+/// on Unix).
 pub fn write_secret_file_owner_only(path: &Path, bytes: &[u8]) -> Result<(), PlatformError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -371,62 +658,43 @@ pub fn write_secret_file_owner_only(path: &Path, bytes: &[u8]) -> Result<(), Pla
         .unwrap_or_else(|| Path::new("."));
     let tmp_path = parent_dir.join(format!(".{file_name}.tmp.{}", uuid::Uuid::new_v4()));
 
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
+    #[cfg(windows)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        win_acl::write_secret_file_owner_only_win(path, &tmp_path, bytes)
     }
 
-    let mut file = opts.open(&tmp_path)?;
-    let write_res = file.write_all(bytes).and_then(|_| file.sync_all());
-    drop(file);
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(PlatformError::Io(e));
-    }
-
-    if let Err(e) = protect_path_owner_only(&tmp_path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-
-    let rename_res = match std::fs::rename(&tmp_path, path) {
-        Ok(()) => Ok(()),
-        Err(first_err) => {
-            #[cfg(windows)]
-            {
-                if let Ok(meta) = std::fs::symlink_metadata(path) {
-                    use std::os::windows::fs::MetadataExt;
-                    const FILE_ATTRIBUTE_REPARSE_POINT_U32: u32 = 0x0400;
-                    if !meta.file_type().is_symlink()
-                        && !meta.is_dir()
-                        && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT_U32) == 0
-                    {
-                        let _ = std::fs::remove_file(path);
-                        std::fs::rename(&tmp_path, path)
-                    } else {
-                        Err(first_err)
-                    }
-                } else {
-                    Err(first_err)
-                }
-            }
-            #[cfg(not(windows))]
-            {
-                Err(first_err)
-            }
+    #[cfg(not(windows))]
+    {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
         }
-    };
 
-    if let Err(e) = rename_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(PlatformError::Io(e));
+        let mut file = opts.open(&tmp_path)?;
+        let write_res = file.write_all(bytes).and_then(|_| file.sync_all());
+        drop(file);
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(PlatformError::Io(e));
+        }
+
+        if let Err(e) = protect_path_owner_only(&tmp_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+
+        if let Err(e) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(PlatformError::Io(e));
+        }
+
+        protect_path_owner_only(path)?;
+        Ok(())
     }
-
-    protect_path_owner_only(path)?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -482,5 +750,174 @@ mod tests {
         verify_owner_only_file(&secret_path).expect("verify owner-only");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn protect_path_owner_only_blocks_symlink_and_fifo_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "wardline_acl_unix_reparse_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create test dir");
+
+        let target = dir.join("real.txt");
+        std::fs::write(&target, b"real").expect("write target");
+        let link = dir.join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).expect("create symlink");
+        assert!(matches!(
+            protect_path_owner_only(&link),
+            Err(PlatformError::ReparseBlocked(_))
+        ));
+
+        let fifo = dir.join("pipe.fifo");
+        let cfifo = CString::new(fifo.as_os_str().as_bytes()).expect("cstr");
+        assert_eq!(unsafe { libc::mkfifo(cfifo.as_ptr(), 0o600) }, 0);
+        assert!(matches!(
+            protect_path_owner_only(&fifo),
+            Err(PlatformError::Denied(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win_acl_blocks_junction_reparse_and_validates_dacl_ace_types() {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr::null_mut;
+
+        use windows_sys::Win32::Foundation::{LocalFree, HLOCAL};
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        use windows_sys::Win32::Security::{
+            GetSecurityDescriptorDacl, ACE_HEADER, ACL, PSECURITY_DESCRIPTOR,
+        };
+
+        // 1. Reparse point / NTFS junction blocked in protect_path_owner_only, verify_owner_only_file,
+        //    and write_secret_file_owner_only.
+        let dir =
+            std::env::temp_dir().join(format!("wardline_acl_win_reparse_{}", uuid::Uuid::new_v4()));
+        let target_dir = dir.join("target");
+        let junction = dir.join("junction");
+        std::fs::create_dir_all(&target_dir).expect("create target dir");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &target_dir.to_string_lossy(),
+            ])
+            .status()
+            .expect("mklink /J");
+        assert!(status.success(), "mklink /J failed");
+
+        assert!(matches!(
+            protect_path_owner_only(&junction),
+            Err(PlatformError::ReparseBlocked(_))
+        ));
+        assert!(matches!(
+            verify_owner_only_file(&junction),
+            Err(PlatformError::ReparseBlocked(_))
+        ));
+        assert!(matches!(
+            write_secret_file_owner_only(&junction, b"secret"),
+            Err(PlatformError::ReparseBlocked(_))
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 2. Validate DACL ACE inspection rejects unknown/callback/object/compound/foreign/truncated ACEs
+        //    while allowing pure ACCESS_DENIED_ACE (type 1) alongside trusted owner ACEs.
+        let my_sid = current_user_sid_string().expect("current user sid");
+        let check_sddl = |sddl: &str| -> Result<(), PlatformError> {
+            let sddl_w: Vec<u16> = OsStr::new(sddl)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl_w.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    null_mut(),
+                )
+            };
+            assert!(ok != 0 && !sd.is_null(), "SDDL parse failed for {sddl}");
+            let mut present = 0;
+            let mut dacl: *mut ACL = null_mut();
+            let mut defaulted = 0;
+            assert_ne!(
+                unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) },
+                0
+            );
+            let res = unsafe { win_acl::validate_dacl_aces(dacl, &my_sid, Path::new("synthetic")) };
+            unsafe {
+                let _ = LocalFree(sd as HLOCAL);
+            }
+            res
+        };
+
+        // Pure owner + SYSTEM + explicit DENY Everyone is accepted.
+        let ok_sddl = format!("D:P(D;;GA;;;WD)(A;;GA;;;{my_sid})(A;;GA;;;SY)");
+        check_sddl(&ok_sddl).expect("owner + deny ACE should pass");
+
+        // Foreign Everyone allow ACE rejected.
+        let bad_everyone = format!("D:P(A;;GA;;;{my_sid})(A;;GR;;;WD)");
+        assert!(matches!(
+            check_sddl(&bad_everyone),
+            Err(PlatformError::InsecurePermissions(_))
+        ));
+
+        // Synthetic ACL with disallowed ACE types (compound=4, object=5, callback=9, callback_object=11),
+        // truncated ACCESS_ALLOWED_ACE (type=0, size=4), and corrupt SID (type=0, size=16, invalid SID
+        // revision 0xFF) MUST all fail closed.
+        #[repr(C, align(4))]
+        struct SyntheticAcl {
+            acl: ACL,
+            ace_hdr: ACE_HEADER,
+            payload: [u8; 16],
+        }
+        for (ace_type, ace_size, payload) in [
+            (4u8, 12u16, [0u8; 16]),
+            (5, 12, [0u8; 16]),
+            (9, 12, [0u8; 16]),
+            (11, 12, [0u8; 16]),
+            (0, 4, [0u8; 16]),
+            (0, 16, [0, 0, 0, 0, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        ] {
+            let syn = SyntheticAcl {
+                acl: ACL {
+                    AclRevision: 4,
+                    Sbz1: 0,
+                    AclSize: (std::mem::size_of::<ACL>() + usize::from(ace_size)) as u16,
+                    AceCount: 1,
+                    Sbz2: 0,
+                },
+                ace_hdr: ACE_HEADER {
+                    AceType: ace_type,
+                    AceFlags: 0,
+                    AceSize: ace_size,
+                },
+                payload,
+            };
+            let res = unsafe {
+                win_acl::validate_dacl_aces(
+                    &syn.acl as *const ACL,
+                    &my_sid,
+                    Path::new("synthetic_ace"),
+                )
+            };
+            assert!(
+                matches!(res, Err(PlatformError::InsecurePermissions(_))),
+                "expected InsecurePermissions for ace_type={ace_type} ace_size={ace_size}, got {res:?}"
+            );
+        }
     }
 }

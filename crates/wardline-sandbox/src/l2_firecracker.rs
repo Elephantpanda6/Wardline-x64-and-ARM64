@@ -6,35 +6,12 @@ use serde_json::{json, Value};
 use wardline_core::IsolationLevel;
 
 use crate::driver::{IsolationBackend, SandboxInitError};
+pub use crate::golden_image::validate_manifest_rel_filename;
 use crate::golden_image::{sha256_file_hex, verify_golden_image_dir};
 use crate::{HostCapabilitiesRaw, SpawnConfig, SpawnOutput};
 
 const FIRECRACKER_PATHS: &[&str] = &["/usr/bin/firecracker", "/usr/local/bin/firecracker"];
 pub const DEFAULT_VSOCK_AGENT_PORT: u32 = 5000;
-
-/// Validates that a manifest asset filename is a safe single relative component (no empty name,
-/// no `/`, `\`, `..`, or NUL byte) and that the resolved path under `dir` exists and is not a symlink.
-pub fn validate_manifest_rel_filename(dir: &Path, name: &str) -> Result<PathBuf, SandboxInitError> {
-    if name.is_empty() || name.contains(['/', '\\', '\0']) || name == "." || name.contains("..") {
-        return Err(SandboxInitError::ImageVerificationFailed(format!(
-            "invalid manifest relative filename '{name}'"
-        )));
-    }
-    let path = dir.join(name);
-    let meta = fs::symlink_metadata(&path).map_err(|e| {
-        SandboxInitError::ImageVerificationFailed(format!(
-            "failed inspecting manifest asset '{}': {e}",
-            path.display()
-        ))
-    })?;
-    if meta.file_type().is_symlink() {
-        return Err(SandboxInitError::ImageVerificationFailed(format!(
-            "symlink rejected in manifest asset '{}'",
-            path.display()
-        )));
-    }
-    Ok(path)
-}
 
 fn is_executable_file(p: &Path) -> bool {
     let Ok(meta) = fs::metadata(p) else {
@@ -118,8 +95,7 @@ fn is_forbidden_guest_env_key(k: &str) -> bool {
         || up.starts_with("NODE_OPTIONS")
 }
 
-#[cfg(any(unix, test))]
-fn extract_guest_args(cfg: &SpawnConfig) -> Vec<String> {
+pub(crate) fn extract_guest_args(cfg: &SpawnConfig) -> Vec<String> {
     if let Some(ref v) = cfg.argv {
         v.get(1..).unwrap_or(&[]).to_vec()
     } else if cfg.cmdline.contains('\0') {
@@ -270,17 +246,31 @@ impl std::fmt::Display for VsockExecError {
 impl std::error::Error for VsockExecError {}
 
 #[cfg(unix)]
-pub fn vsock_exec_over_uds_typed(
+fn vsock_exec_over_uds_with_handshake_deadline(
     vsock_uds_path: &Path,
     port: u32,
     cfg: &SpawnConfig,
+    handshake_deadline: Option<std::time::Instant>,
 ) -> Result<SpawnOutput, VsockExecError> {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::net::UnixStream;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use base64::engine::general_purpose::STANDARD as B64;
     use base64::Engine;
+
+    let handshake_timeout = match handshake_deadline {
+        Some(dl) => {
+            let rem = dl.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(VsockExecError::ConnectFailed(
+                    "Firecracker vsock handshake deadline expired".into(),
+                ));
+            }
+            rem
+        }
+        None => Duration::from_secs(5),
+    };
 
     let mut stream = UnixStream::connect(vsock_uds_path).map_err(|e| {
         VsockExecError::ConnectFailed(format!(
@@ -288,9 +278,8 @@ pub fn vsock_exec_over_uds_typed(
             vsock_uds_path.display()
         ))
     })?;
-    let io_timeout = Duration::from_millis(u64::from(cfg.timeout_ms.max(1000)) + 2_000);
-    let _ = stream.set_read_timeout(Some(io_timeout));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(handshake_timeout));
+    let _ = stream.set_write_timeout(Some(handshake_timeout.min(Duration::from_secs(5))));
 
     // Firecracker host-initiated vsock handshake: "CONNECT <port>\n" -> "OK <local_port>\n"
     writeln!(stream, "CONNECT {port}")
@@ -315,6 +304,16 @@ pub fn vsock_exec_over_uds_typed(
         )));
     }
 
+    let effective_timeout_ms: u32 = if cfg.timeout_ms == 0 {
+        30_000
+    } else {
+        cfg.timeout_ms
+    };
+    let exec_io_timeout =
+        Duration::from_millis(u64::from(effective_timeout_ms).saturating_add(2_000));
+    let _ = stream.set_read_timeout(Some(exec_io_timeout));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
     let args = extract_guest_args(cfg);
     let env = filter_guest_env(&cfg.env_pairs);
     let req_json = json!({
@@ -323,7 +322,7 @@ pub fn vsock_exec_over_uds_typed(
         "args": args,
         "working_dir": ".",
         "env": env,
-        "timeout_ms": cfg.timeout_ms,
+        "timeout_ms": effective_timeout_ms,
     });
     let req_bytes = serde_json::to_vec(&req_json).map_err(|e| {
         VsockExecError::ProtocolOrExecError(format!("guest exec JSON encode failed: {e}"))
@@ -386,7 +385,7 @@ pub fn vsock_exec_over_uds_typed(
                         "missing or non-string guest stdout_b64".into(),
                     )
                 })?;
-            let stdout = B64.decode(stdout_b64).map_err(|e| {
+            let mut stdout = B64.decode(stdout_b64).map_err(|e| {
                 VsockExecError::ProtocolOrExecError(format!(
                     "invalid base64 in guest stdout_b64: {e}"
                 ))
@@ -399,7 +398,7 @@ pub fn vsock_exec_over_uds_typed(
                         "missing or non-string guest stderr_b64".into(),
                     )
                 })?;
-            let stderr = B64.decode(stderr_b64).map_err(|e| {
+            let mut stderr = B64.decode(stderr_b64).map_err(|e| {
                 VsockExecError::ProtocolOrExecError(format!(
                     "invalid base64 in guest stderr_b64: {e}"
                 ))
@@ -408,14 +407,24 @@ pub fn vsock_exec_over_uds_typed(
                 .get("truncated")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let stdout_truncated = resp
+            let mut stdout_truncated = resp
                 .get("stdout_truncated")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(legacy_truncated);
-            let stderr_truncated = resp
+            let mut stderr_truncated = resp
                 .get("stderr_truncated")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(legacy_truncated);
+            if cfg.max_output_bytes > 0 {
+                if stdout.len() > cfg.max_output_bytes {
+                    stdout.truncate(cfg.max_output_bytes);
+                    stdout_truncated = true;
+                }
+                if stderr.len() > cfg.max_output_bytes {
+                    stderr.truncate(cfg.max_output_bytes);
+                    stderr_truncated = true;
+                }
+            }
             Ok(SpawnOutput {
                 status: if timed_out {
                     crate::EngineStatus::TimeoutKilled
@@ -455,6 +464,15 @@ pub fn vsock_exec_over_uds_typed(
 }
 
 #[cfg(unix)]
+pub fn vsock_exec_over_uds_typed(
+    vsock_uds_path: &Path,
+    port: u32,
+    cfg: &SpawnConfig,
+) -> Result<SpawnOutput, VsockExecError> {
+    vsock_exec_over_uds_with_handshake_deadline(vsock_uds_path, port, cfg, None)
+}
+
+#[cfg(unix)]
 pub fn vsock_exec_over_uds(
     vsock_uds_path: &Path,
     port: u32,
@@ -473,7 +491,8 @@ fn vsock_exec_with_connect_retry(
     use std::time::{Duration, Instant};
 
     loop {
-        match vsock_exec_over_uds_typed(vsock_uds_path, port, cfg) {
+        match vsock_exec_over_uds_with_handshake_deadline(vsock_uds_path, port, cfg, Some(deadline))
+        {
             Ok(out) => return Ok(out),
             Err(VsockExecError::ConnectFailed(_)) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(50));
@@ -557,17 +576,25 @@ impl FirecrackerBootPlan {
     }
 }
 
+fn verify_asset_hash(
+    asset_path: &Path,
+    expected_sha256_hex: &str,
+    label: &str,
+) -> Result<(), SandboxInitError> {
+    let actual = sha256_file_hex(asset_path)?;
+    if !actual.eq_ignore_ascii_case(expected_sha256_hex.trim()) {
+        return Err(SandboxInitError::ImageVerificationFailed(format!(
+            "Firecracker {label} digest mismatch: expected {expected_sha256_hex}, got {actual}"
+        )));
+    }
+    Ok(())
+}
+
 pub fn verify_snapshot_hash(
     snapshot_path: &Path,
     expected_sha256_hex: &str,
 ) -> Result<(), SandboxInitError> {
-    let actual = sha256_file_hex(snapshot_path)?;
-    if !actual.eq_ignore_ascii_case(expected_sha256_hex.trim()) {
-        return Err(SandboxInitError::ImageVerificationFailed(format!(
-            "Firecracker snapshot digest mismatch: expected {expected_sha256_hex}, got {actual}"
-        )));
-    }
-    Ok(())
+    verify_asset_hash(snapshot_path, expected_sha256_hex, "snapshot")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -638,12 +665,28 @@ impl WarmPool {
         &mut self,
         snapshot_path: &Path,
         expected_sha256: &str,
+        resume_fn: F,
+    ) -> Result<WarmVmSlot, SandboxInitError>
+    where
+        F: FnMut(&mut WarmVmSlot) -> Result<(), String>,
+    {
+        self.claim_or_cleanup_verified(snapshot_path, expected_sha256, None, resume_fn)
+    }
+
+    pub fn claim_or_cleanup_verified<F>(
+        &mut self,
+        snapshot_path: &Path,
+        expected_snapshot_sha256: &str,
+        mem_file: Option<(&Path, &str)>,
         mut resume_fn: F,
     ) -> Result<WarmVmSlot, SandboxInitError>
     where
         F: FnMut(&mut WarmVmSlot) -> Result<(), String>,
     {
-        verify_snapshot_hash(snapshot_path, expected_sha256)?;
+        verify_snapshot_hash(snapshot_path, expected_snapshot_sha256)?;
+        if let Some((mem_path, expected_mem_sha256)) = mem_file {
+            verify_asset_hash(mem_path, expected_mem_sha256, "mem_file")?;
+        }
         let Some(mut slot) = self.slots.pop() else {
             return Err(SandboxInitError::IsolationUnavailable {
                 required: IsolationLevel::L2,
@@ -678,18 +721,35 @@ impl WarmPool {
         slot.dirty = true;
         #[cfg(unix)]
         if let Some(pid) = slot.pid.take() {
-            if pid > 0 {
-                let kill_bin = if Path::new("/bin/kill").is_file() {
-                    "/bin/kill"
-                } else {
-                    "kill"
-                };
-                let _ = std::process::Command::new(kill_bin)
-                    .args(["-9", &pid.to_string()])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
+            const SIGKILL: i32 = 9;
+            const WNOHANG: i32 = 1;
+            extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+                fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+            }
+            if let Some(pid_i32) = i32::try_from(pid).ok().filter(|&p| p > 0) {
+                unsafe {
+                    let _ = kill(pid_i32, SIGKILL);
+                }
+                let mut status: i32 = 0;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+                loop {
+                    let rc = unsafe { waitpid(pid_i32, &mut status, WNOHANG) };
+                    if rc > 0 {
+                        break;
+                    }
+                    if rc < 0 {
+                        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                        {
+                            continue;
+                        }
+                        break;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
             }
         }
         #[cfg(not(unix))]
@@ -700,19 +760,60 @@ impl WarmPool {
     }
 }
 
+impl Drop for WarmPool {
+    fn drop(&mut self) {
+        for slot in &mut self.slots {
+            Self::teardown_slot(slot);
+        }
+        self.slots.clear();
+    }
+}
+
 #[cfg(unix)]
 struct FirecrackerVmGuard {
-    child: std::process::Child,
+    child: Option<std::process::Child>,
     work_dir: PathBuf,
 }
 
 #[cfg(unix)]
 impl Drop for FirecrackerVmGuard {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         let _ = fs::remove_dir_all(&self.work_dir);
     }
+}
+
+#[cfg(unix)]
+fn create_firecracker_work_dir(
+    base_dir: &Path,
+    vm_id: &str,
+) -> Result<FirecrackerVmGuard, SandboxInitError> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let tmp_base = fs::canonicalize(base_dir).unwrap_or_else(|_| base_dir.to_path_buf());
+    let work_dir = tmp_base.join(vm_id);
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700);
+    builder.create(&work_dir).map_err(|e| {
+        SandboxInitError::InvalidConfig(format!(
+            "failed creating Firecracker work_dir '{}': {e}",
+            work_dir.display()
+        ))
+    })?;
+    let guard = FirecrackerVmGuard {
+        child: None,
+        work_dir,
+    };
+    wardline_platform::acl::protect_path_owner_only(&guard.work_dir).map_err(|e| {
+        SandboxInitError::InvalidConfig(format!(
+            "failed protecting Firecracker work_dir '{}': {e}",
+            guard.work_dir.display()
+        ))
+    })?;
+    Ok(guard)
 }
 
 #[derive(Debug, Default)]
@@ -781,12 +882,9 @@ impl IsolationBackend for FirecrackerBackend {
             use std::time::{Duration, Instant};
 
             let vm_id = format!("wl-fc-{}", uuid::Uuid::new_v4().simple());
-            let work_dir = std::env::temp_dir().join(&vm_id);
-            fs::create_dir_all(&work_dir)
-                .map_err(|e| SandboxInitError::InvalidConfig(e.to_string()))?;
-            let _ = wardline_platform::acl::protect_path_owner_only(&work_dir);
-            let api_sock = work_dir.join("api.sock");
-            let vsock_uds = work_dir.join("vsock.sock");
+            let mut guard = create_firecracker_work_dir(&std::env::temp_dir(), &vm_id)?;
+            let api_sock = guard.work_dir.join("api.sock");
+            let vsock_uds = guard.work_dir.join("vsock.sock");
 
             let child = Command::new(&fc_bin)
                 .args(["--api-sock", &api_sock.display().to_string()])
@@ -798,7 +896,7 @@ impl IsolationBackend for FirecrackerBackend {
                     required: cfg.isolation,
                     reason: format!("failed spawning firecracker: {e}"),
                 })?;
-            let mut guard = FirecrackerVmGuard { child, work_dir };
+            guard.child = Some(child);
 
             let deadline = Instant::now() + Duration::from_secs(3);
             loop {
@@ -813,21 +911,23 @@ impl IsolationBackend for FirecrackerBackend {
                         break;
                     }
                 }
-                match guard.child.try_wait() {
-                    Ok(Some(status)) => {
-                        return Err(SandboxInitError::IsolationUnavailable {
-                            required: cfg.isolation,
-                            reason: format!(
-                                "firecracker exited prematurely before creating API socket ({status})"
-                            ),
-                        });
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        return Err(SandboxInitError::IsolationUnavailable {
-                            required: cfg.isolation,
-                            reason: format!("failed polling firecracker process: {e}"),
-                        });
+                if let Some(ref mut ch) = guard.child {
+                    match ch.try_wait() {
+                        Ok(Some(status)) => {
+                            return Err(SandboxInitError::IsolationUnavailable {
+                                required: cfg.isolation,
+                                reason: format!(
+                                    "firecracker exited prematurely before creating API socket ({status})"
+                                ),
+                            });
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            return Err(SandboxInitError::IsolationUnavailable {
+                                required: cfg.isolation,
+                                reason: format!("failed polling firecracker process: {e}"),
+                            });
+                        }
                     }
                 }
                 if Instant::now() >= deadline {
@@ -1682,32 +1782,219 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn warm_pool_teardown_slot_kills_live_pid_and_removes_socket_dir() {
+    fn warm_pool_teardown_slot_kills_and_reaps_live_pid_and_removes_socket_dir() {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
         let dir = std::env::temp_dir().join(format!(
             "wardline_fc_kill_{}_{}",
             std::process::id(),
             uuid::Uuid::new_v4().simple()
         ));
         fs::create_dir_all(&dir).unwrap();
-        let mut child = std::process::Command::new("sleep")
+        let child = std::process::Command::new("sleep")
             .arg("30")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
             .expect("spawn sleep child");
+        let pid = child.id();
         let mut slot = WarmVmSlot {
             vm_id: "vm-kill-test".into(),
             socket_dir: dir.clone(),
-            pid: Some(child.id()),
+            pid: Some(pid),
             torn_down: false,
             dirty: false,
         };
         WarmPool::teardown_slot(&mut slot);
-        let st = child.wait().expect("reap killed child");
-        assert!(!st.success(), "expected sleep child to be killed");
+        // Process must be both killed AND reaped (not left as a zombie): kill(pid, 0) fails with ESRCH.
+        let alive_rc = unsafe { kill(pid as i32, 0) };
+        assert_eq!(alive_rc, -1, "expected child PID {pid} to be reaped");
         assert!(slot.torn_down);
         assert!(slot.pid.is_none());
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn warm_pool_drop_tears_down_remaining_slots_and_verifies_mem_file_hash() {
+        let dir = std::env::temp_dir().join(format!(
+            "wardline_fc_drop_mem_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let sock_a = dir.join("slot_a");
+        let sock_b = dir.join("slot_b");
+        fs::create_dir_all(&sock_a).unwrap();
+        fs::create_dir_all(&sock_b).unwrap();
+
+        let snap = dir.join("vm.snap");
+        let mem = dir.join("vm.mem");
+        fs::write(&snap, b"snap-bytes").unwrap();
+        fs::write(&mem, b"mem-bytes").unwrap();
+        let snap_hash = sha256_file_hex(&snap).unwrap();
+        let mem_hash = sha256_file_hex(&mem).unwrap();
+
+        {
+            let mut pool = WarmPool::new(false);
+            pool.push_ready(WarmVmSlot {
+                vm_id: "vm-a".into(),
+                socket_dir: sock_a.clone(),
+                pid: None,
+                torn_down: false,
+                dirty: false,
+            });
+            pool.push_ready(WarmVmSlot {
+                vm_id: "vm-b".into(),
+                socket_dir: sock_b.clone(),
+                pid: None,
+                torn_down: false,
+                dirty: false,
+            });
+
+            // Bad mem_file digest fails closed before popping any slot.
+            let bad_mem =
+                pool.claim_or_cleanup_verified(&snap, &snap_hash, Some((&mem, "0000bad")), |_| {
+                    Ok(())
+                });
+            assert!(matches!(
+                bad_mem,
+                Err(SandboxInitError::ImageVerificationFailed(_))
+            ));
+            assert_eq!(pool.len(), 2);
+
+            // Valid snapshot + mem_file digest claims slot_b.
+            let claimed = pool
+                .claim_or_cleanup_verified(&snap, &snap_hash, Some((&mem, &mem_hash)), |_| Ok(()))
+                .expect("valid snapshot+mem should claim slot");
+            assert_eq!(claimed.vm_id, "vm-b");
+            assert_eq!(pool.len(), 1);
+            // pool drops here with slot_a still inside -> Drop MUST remove sock_a!
+        }
+
+        assert!(
+            !sock_a.exists(),
+            "WarmPool Drop must tear down remaining slot socket_dir"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn firecracker_work_dir_guard_sets_0700_and_cleans_up_on_drop() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "wardline_fc_wd_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let created_path;
+        {
+            let guard =
+                create_firecracker_work_dir(&base, "wl-fc-test-guard").expect("create work_dir");
+            created_path = guard.work_dir.clone();
+            assert!(created_path.is_dir());
+            let mode = fs::metadata(&created_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "work_dir must be owner-only 0o700");
+        }
+        assert!(
+            !created_path.exists(),
+            "work_dir must be removed when guard drops even if spawn never ran"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vsock_exec_maps_zero_timeout_truncates_output_and_enforces_handshake_deadline() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::os::unix::net::UnixListener;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        use base64::engine::general_purpose::STANDARD as B64;
+        use base64::Engine;
+
+        let tag_full = uuid::Uuid::new_v4().simple().to_string();
+        let tag = &tag_full[..8];
+        let sock_path = std::env::temp_dir().join(format!("wl_fc_cap_{tag}.sock"));
+        let _ = fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).expect("bind mock vsock UDS");
+
+        let srv = thread::spawn(move || {
+            // Case 1: timeout_ms == 0 mapped to 30_000, large stdout/stderr truncated to max_output_bytes.
+            {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                s.write_all(b"OK 1073742000\n").unwrap();
+                s.flush().unwrap();
+
+                let mut hdr = [0u8; 4];
+                r.read_exact(&mut hdr).unwrap();
+                let mut buf = vec![0u8; u32::from_le_bytes(hdr) as usize];
+                r.read_exact(&mut buf).unwrap();
+                let req: Value = serde_json::from_slice(&buf).unwrap();
+                assert_eq!(req["timeout_ms"], 30_000);
+
+                let resp = serde_json::to_vec(&json!({
+                    "status": "exec_result",
+                    "exit_code": 0,
+                    "timed_out": false,
+                    "stdout_truncated": false,
+                    "stderr_truncated": false,
+                    "stdout_b64": B64.encode(b"0123456789ABCDEF"),
+                    "stderr_b64": B64.encode(b"ZYXWVUTSRQPONMLK"),
+                }))
+                .unwrap();
+                s.write_all(&(resp.len() as u32).to_le_bytes()).unwrap();
+                s.write_all(&resp).unwrap();
+                s.flush().unwrap();
+            }
+
+            // Case 2: stalled handshake (never sends OK) must time out at remaining handshake deadline, NOT 32s!
+            {
+                let (_s, _) = listener.accept().unwrap();
+                thread::sleep(Duration::from_millis(400));
+            }
+        });
+
+        let cfg = SpawnConfig {
+            executable: "/bin/echo".into(),
+            timeout_ms: 0,
+            max_output_bytes: 6,
+            ..Default::default()
+        };
+        let out = vsock_exec_over_uds_typed(&sock_path, 5000, &cfg).expect("vsock exec ok");
+        assert_eq!(out.stdout, b"012345");
+        assert_eq!(out.stderr, b"ZYXWVU");
+        assert!(out.stdout_truncated);
+        assert!(out.stderr_truncated);
+
+        let t0 = Instant::now();
+        let err = vsock_exec_with_connect_retry(
+            &sock_path,
+            5000,
+            &cfg,
+            Instant::now() + Duration::from_millis(150),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, VsockExecError::ConnectFailed(_)),
+            "err={err:?}"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "stalled handshake must respect remaining handshake deadline"
+        );
+
+        srv.join().expect("mock vsock server joined");
+        let _ = fs::remove_file(&sock_path);
     }
 }

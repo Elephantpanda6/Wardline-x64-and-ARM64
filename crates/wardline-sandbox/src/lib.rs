@@ -458,6 +458,13 @@ pub fn classify_pe_bytes(bytes: &[u8]) -> u32 {
 }
 
 pub fn create_hardened_pipe(pipe_name: &str) -> Result<usize, SandboxError> {
+    if pipe_name.is_empty() || pipe_name.contains('\0') {
+        return Err(SandboxError::Engine {
+            status: EngineStatus::InvalidArg,
+            win32_error: 0,
+            detail: "pipe_name must be non-empty and must not contain interior NUL bytes".into(),
+        });
+    }
     let mut handle: usize = 0;
     let mut win32_err: u32 = 0;
     let status = unsafe {
@@ -480,6 +487,13 @@ pub fn create_hardened_pipe(pipe_name: &str) -> Result<usize, SandboxError> {
 }
 
 pub fn set_owner_only_dacl(path: &str, is_dir: bool) -> Result<(), SandboxError> {
+    if path.is_empty() || path.contains('\0') {
+        return Err(SandboxError::Engine {
+            status: EngineStatus::InvalidArg,
+            win32_error: 0,
+            detail: "DACL path must be non-empty and must not contain interior NUL bytes".into(),
+        });
+    }
     let mut win32_err: u32 = 0;
     let status = unsafe {
         wl_set_owner_only_dacl_utf8(path.as_ptr(), path.len(), u8::from(is_dir), &mut win32_err)
@@ -576,7 +590,66 @@ impl SpawnRequestBuffers {
     }
 }
 
-pub(crate) fn build_spawn_request_buffers(cfg: &SpawnConfig) -> SpawnRequestBuffers {
+pub(crate) fn build_spawn_request_buffers(
+    cfg: &SpawnConfig,
+) -> Result<SpawnRequestBuffers, (EngineStatus, String)> {
+    if cfg.executable.contains('\0') {
+        return Err((
+            EngineStatus::InvalidArg,
+            "executable must not contain interior NUL bytes".into(),
+        ));
+    }
+    if cfg.working_dir.contains('\0') {
+        return Err((
+            EngineStatus::InvalidArg,
+            "working_dir must not contain interior NUL bytes".into(),
+        ));
+    }
+    if cfg.container_name.contains('\0') {
+        return Err((
+            EngineStatus::InvalidArg,
+            "container_name must not contain interior NUL bytes".into(),
+        ));
+    }
+    if cfg
+        .cgroup_procs_path
+        .as_deref()
+        .is_some_and(|cg| cg.contains('\0'))
+    {
+        return Err((
+            EngineStatus::InvalidArg,
+            "cgroup_procs_path must not contain interior NUL bytes".into(),
+        ));
+    }
+    if cfg!(not(unix)) && cfg.cmdline.contains('\0') {
+        return Err((
+            EngineStatus::InvalidArg,
+            "cmdline must not contain interior NUL bytes on Windows".into(),
+        ));
+    }
+    if cfg
+        .argv
+        .as_deref()
+        .is_some_and(|argv| argv.iter().any(|a| a.contains('\0')))
+    {
+        return Err((
+            EngineStatus::InvalidArg,
+            "argv elements must not contain interior NUL bytes".into(),
+        ));
+    }
+    if cfg.rw_paths.iter().any(|p| p.contains(['\0', '\n', '\r'])) {
+        return Err((
+            EngineStatus::InvalidArg,
+            "rw_paths entries must not contain NUL or newline characters".into(),
+        ));
+    }
+    if cfg.ro_paths.iter().any(|p| p.contains(['\0', '\n', '\r'])) {
+        return Err((
+            EngineStatus::InvalidArg,
+            "ro_paths entries must not contain NUL or newline characters".into(),
+        ));
+    }
+
     let mut env_block = Vec::new();
     for (k, v) in &cfg.env_pairs {
         if k.is_empty() || k.contains(['\0', '=', '\r', '\n']) || v.contains(['\0', '\r', '\n']) {
@@ -605,17 +678,39 @@ pub(crate) fn build_spawn_request_buffers(cfg: &SpawnConfig) -> SpawnRequestBuff
         (None, 0)
     };
 
-    SpawnRequestBuffers {
+    Ok(SpawnRequestBuffers {
         env_block,
         rw_joined: cfg.rw_paths.join("\n"),
         ro_joined: cfg.ro_paths.join("\n"),
         cmdline_owned,
         argv_count,
-    }
+    })
 }
 
 pub fn spawn_isolated(cfg: &SpawnConfig) -> SpawnOutput {
-    let bufs = build_spawn_request_buffers(cfg);
+    let bufs = match build_spawn_request_buffers(cfg) {
+        Ok(b) => b,
+        Err((status, detail)) => {
+            return SpawnOutput {
+                status,
+                win32_error: 0,
+                exit_code: 1,
+                timed_out: false,
+                oom_killed: false,
+                emulation_detected: false,
+                acg_applied: false,
+                pid: 0,
+                peak_memory_bytes: 0,
+                cpu_time_us: 0,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                detail,
+                stdout_truncated: false,
+                stderr_truncated: false,
+                effective_degraded: false,
+            };
+        }
+    };
     let req = bufs.as_ffi_request(cfg);
 
     let cap = cfg.max_output_bytes.max(4096);
@@ -673,5 +768,101 @@ mod abi_v4_tests {
         assert_eq!(std::mem::size_of::<WlSpawnResult>(), 72);
         assert_eq!(std::mem::size_of::<WlStreamHandle>(), 64);
         assert_eq!(std::mem::size_of::<WlStreamExit>(), 40);
+    }
+
+    #[test]
+    fn build_spawn_request_buffers_rejects_nul_and_newline_injections() {
+        let base = SpawnConfig {
+            executable: "/bin/echo".into(),
+            working_dir: "/tmp".into(),
+            ..Default::default()
+        };
+        assert!(build_spawn_request_buffers(&base).is_ok());
+
+        // executable NUL
+        let mut c = base.clone();
+        c.executable = "/bin/echo\0evil".into();
+        assert_eq!(
+            build_spawn_request_buffers(&c).err().map(|(s, _)| s),
+            Some(EngineStatus::InvalidArg)
+        );
+        assert_eq!(spawn_isolated(&c).status, EngineStatus::InvalidArg);
+
+        // working_dir NUL
+        let mut c = base.clone();
+        c.working_dir = "/tmp\0evil".into();
+        assert_eq!(
+            build_spawn_request_buffers(&c).err().map(|(s, _)| s),
+            Some(EngineStatus::InvalidArg)
+        );
+
+        // container_name NUL
+        let mut c = base.clone();
+        c.container_name = "wl\0evil".into();
+        assert_eq!(
+            build_spawn_request_buffers(&c).err().map(|(s, _)| s),
+            Some(EngineStatus::InvalidArg)
+        );
+
+        // cgroup_procs_path NUL
+        let mut c = base.clone();
+        c.cgroup_procs_path = Some("/sys/fs/cgroup\0/procs".into());
+        assert_eq!(
+            build_spawn_request_buffers(&c).err().map(|(s, _)| s),
+            Some(EngineStatus::InvalidArg)
+        );
+
+        // argv element NUL
+        let mut c = base.clone();
+        c.argv = Some(vec!["/bin/echo".into(), "bad\0arg".into()]);
+        assert_eq!(
+            build_spawn_request_buffers(&c).err().map(|(s, _)| s),
+            Some(EngineStatus::InvalidArg)
+        );
+
+        // rw_paths and ro_paths with NUL, LF, CR
+        for bad_path in ["/work\0x", "/work\n/etc", "/work\r/etc"] {
+            let mut rw = base.clone();
+            rw.rw_paths = vec![bad_path.into()];
+            assert_eq!(
+                build_spawn_request_buffers(&rw).err().map(|(s, _)| s),
+                Some(EngineStatus::InvalidArg)
+            );
+            assert_eq!(spawn_isolated(&rw).status, EngineStatus::InvalidArg);
+
+            let mut ro = base.clone();
+            ro.ro_paths = vec![bad_path.into()];
+            assert_eq!(
+                build_spawn_request_buffers(&ro).err().map(|(s, _)| s),
+                Some(EngineStatus::InvalidArg)
+            );
+        }
+
+        // cmdline NUL rejected on Windows, allowed as argv delimiter on Unix
+        let mut cmd_nul = base.clone();
+        cmd_nul.cmdline = "/bin/echo\0hello".into();
+        #[cfg(not(unix))]
+        assert_eq!(
+            build_spawn_request_buffers(&cmd_nul).err().map(|(s, _)| s),
+            Some(EngineStatus::InvalidArg)
+        );
+        #[cfg(unix)]
+        assert!(build_spawn_request_buffers(&cmd_nul).is_ok());
+
+        // create_hardened_pipe & set_owner_only_dacl reject interior NUL before FFI
+        assert!(matches!(
+            create_hardened_pipe("wardline\0pipe"),
+            Err(SandboxError::Engine {
+                status: EngineStatus::InvalidArg,
+                ..
+            })
+        ));
+        assert!(matches!(
+            set_owner_only_dacl("C:\\tmp\0evil", false),
+            Err(SandboxError::Engine {
+                status: EngineStatus::InvalidArg,
+                ..
+            })
+        ));
     }
 }

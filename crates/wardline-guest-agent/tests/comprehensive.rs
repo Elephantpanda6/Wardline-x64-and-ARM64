@@ -795,3 +795,190 @@ fn protocol_read_frame_rejects_partial_length_header_as_eof() {
     let mut cur = Cursor::new(&[0x01u8, 0x02][..]);
     assert_eq!(read_guest_frame(&mut cur).expect("short header eof"), None);
 }
+
+#[test]
+fn validator_and_handler_reject_dot_only_paths_and_reserved_dos_names() {
+    let dir = TempDirGuard::new("dot-and-dos");
+    let mut handler = GuestAgentHandler::new(&dir.path);
+
+    // Dot-only paths must be rejected so PutFile/GetFile can never resolve workspace_root itself
+    // or escape into workspace_root.parent().
+    for dot_path in [".", "./", "./.", "././."] {
+        assert!(
+            matches!(
+                resolve_confined_workspace_path(&dir.path, dot_path),
+                Err(ValidationError::PathViolation(_))
+            ),
+            "expected PathViolation for '{dot_path}'"
+        );
+        let (put_r, _) = handler.handle(GuestRequest::PutFile {
+            rel_path: dot_path.into(),
+            content_b64: B64.encode(b"nope"),
+            executable: false,
+        });
+        assert!(matches!(
+            put_r,
+            GuestResponse::Error { ref code, .. } if code == "path_violation"
+        ));
+        let (get_r, _) = handler.handle(GuestRequest::GetFile {
+            rel_path: dot_path.into(),
+            max_bytes: None,
+        });
+        assert!(matches!(
+            get_r,
+            GuestResponse::Error { ref code, .. } if code == "path_violation"
+        ));
+    }
+
+    // Reserved Windows DOS device names (including with extensions or trailing spaces/dots).
+    for reserved in [
+        "CON",
+        "con.txt",
+        "PRN",
+        "AUX.log",
+        "nul",
+        "sub/NUL.rs",
+        "sub/COM1",
+        "sub/com9.bin",
+        "LPT1",
+        "sub/lpt9.txt",
+        "CON .txt",
+        "nul.",
+    ] {
+        assert!(
+            matches!(
+                resolve_confined_workspace_path(&dir.path, reserved),
+                Err(ValidationError::PathViolation(_))
+            ),
+            "expected PathViolation for reserved DOS name '{reserved}'"
+        );
+    }
+}
+
+#[test]
+fn validator_enforces_rel_path_and_env_length_caps_and_error_frame_truncation() {
+    let dir = TempDirGuard::new("caps");
+
+    let huge_rel = "a".repeat(wardline_guest_agent::protocol::MAX_REL_PATH_BYTES + 1);
+    assert!(matches!(
+        resolve_confined_workspace_path(&dir.path, &huge_rel),
+        Err(ValidationError::PathViolation(_))
+    ));
+    assert!(matches!(
+        validate_exec_request("cargo", &[], Some(&huge_rel), &[]),
+        Err(ValidationError::InvalidExec(_))
+    ));
+
+    let huge_key = "K".repeat(MAX_ARG_LEN_BYTES + 1);
+    assert!(matches!(
+        validate_exec_request("cargo", &[], None, &[(huge_key, "secret:g".into())]),
+        Err(ValidationError::InvalidExec(_))
+    ));
+
+    let huge_val = "V".repeat(MAX_ARG_LEN_BYTES + 1);
+    assert!(matches!(
+        validate_exec_request("cargo", &[], None, &[("LANG".into(), huge_val)]),
+        Err(ValidationError::InvalidExec(_))
+    ));
+
+    // Encoding a GuestResponse::Error with an oversized message must truncate to <= 4096 bytes
+    // and never fail with frame overflow.
+    let huge_err = GuestResponse::Error {
+        code: "io_error".into(),
+        message: "Z".repeat(MAX_GUEST_FRAME_BYTES + 1024),
+    };
+    let wire = encode_guest_frame(&huge_err).expect("oversized Error must truncate cleanly");
+    let decoded = decode_response_frames(&wire);
+    assert_eq!(decoded.len(), 1);
+    match &decoded[0] {
+        GuestResponse::Error { message, .. } => {
+            assert!(message.len() <= wardline_guest_agent::protocol::MAX_ERROR_MESSAGE_BYTES);
+        }
+        other => panic!("expected Error, got {other:?}"),
+    }
+}
+
+#[test]
+fn handler_get_file_and_put_file_reject_directories_reparse_and_unix_fifos() {
+    let dir = TempDirGuard::new("non-reg");
+    let sub = dir.path.join("subdir");
+    fs::create_dir_all(&sub).expect("create subdir");
+    let mut handler = GuestAgentHandler::new(&dir.path);
+
+    let (get_dir, _) = handler.handle(GuestRequest::GetFile {
+        rel_path: "subdir".into(),
+        max_bytes: None,
+    });
+    assert!(matches!(
+        get_dir,
+        GuestResponse::Error { ref code, .. } if code == "path_violation"
+    ));
+
+    let (put_dir, _) = handler.handle(GuestRequest::PutFile {
+        rel_path: "subdir".into(),
+        content_b64: B64.encode(b"overwrite-dir"),
+        executable: false,
+    });
+    assert!(matches!(
+        put_dir,
+        GuestResponse::Error { ref code, .. } if code == "path_violation"
+    ));
+
+    #[cfg(windows)]
+    {
+        let outside = TempDirGuard::new("win-junction-outside");
+        fs::write(outside.path.join("secret.txt"), b"outside").expect("write outside");
+        let junction = dir.path.join("junc");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &outside.path.to_string_lossy(),
+            ])
+            .status()
+            .expect("mklink /J");
+        assert!(status.success(), "mklink /J failed");
+
+        assert!(matches!(
+            resolve_confined_workspace_path(&dir.path, "junc/secret.txt"),
+            Err(ValidationError::PathViolation(_))
+        ));
+        let (get_junc, _) = handler.handle(GuestRequest::GetFile {
+            rel_path: "junc/secret.txt".into(),
+            max_bytes: None,
+        });
+        assert!(matches!(
+            get_junc,
+            GuestResponse::Error { ref code, .. } if code == "path_violation"
+        ));
+        let (put_junc, _) = handler.handle(GuestRequest::PutFile {
+            rel_path: "junc/pwn.txt".into(),
+            content_b64: B64.encode(b"bad"),
+            executable: false,
+        });
+        assert!(matches!(
+            put_junc,
+            GuestResponse::Error { ref code, .. } if code == "path_violation"
+        ));
+        assert!(!outside.path.join("pwn.txt").exists());
+    }
+
+    #[cfg(unix)]
+    {
+        let fifo = dir.path.join("test.fifo");
+        if let Ok(st) = std::process::Command::new("mkfifo").arg(&fifo).status() {
+            if st.success() {
+                let (get_fifo, _) = handler.handle(GuestRequest::GetFile {
+                    rel_path: "test.fifo".into(),
+                    max_bytes: Some(64),
+                });
+                assert!(matches!(
+                    get_fifo,
+                    GuestResponse::Error { ref code, .. } if code == "path_violation"
+                ));
+            }
+        }
+    }
+}

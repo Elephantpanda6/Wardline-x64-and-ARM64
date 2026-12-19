@@ -1,6 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -63,9 +63,57 @@ impl Drop for ShadowWorkspace {
     }
 }
 
+fn is_skipped_root_segment(seg: &str) -> bool {
+    SKIPPED_ROOT_NAMES
+        .iter()
+        .any(|skipped| seg.eq_ignore_ascii_case(skipped))
+}
+
 fn should_skip_root_name(name: &std::ffi::OsStr) -> bool {
-    name.to_str()
-        .is_some_and(|s| SKIPPED_ROOT_NAMES.contains(&s))
+    name.to_str().is_some_and(is_skipped_root_segment)
+}
+
+fn check_not_skipped_root_rel(rel: &str) -> Result<(), PlatformError> {
+    if let Some(first) = rel.split('/').find(|s| !s.is_empty()) {
+        if is_skipped_root_segment(first) {
+            return Err(PlatformError::Denied(format!(
+                "protected root path '{first}' cannot be modified via shadow workspace: '{rel}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn create_owner_only_temp_dir(path: &Path) -> Result<(), PlatformError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(path)?;
+        if let Err(e) = crate::acl::protect_path_owner_only(path) {
+            let _ = fs::remove_dir_all(path);
+            return Err(e);
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        fs::create_dir(path)?;
+        if let Err(e) = crate::acl::protect_path_owner_only(path) {
+            let _ = fs::remove_dir_all(path);
+            return Err(e);
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        fs::create_dir(path)?;
+        Ok(())
+    }
 }
 
 fn join_rel(root: &Path, rel: &str) -> PathBuf {
@@ -76,10 +124,127 @@ fn join_rel(root: &Path, rel: &str) -> PathBuf {
     out
 }
 
+#[cfg(windows)]
+fn open_verified_regular_read(path: &Path) -> Result<fs::File, PlatformError> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows_sys::Win32::Foundation::{
+        GetLastError, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, OPEN_EXISTING,
+    };
+
+    let wpath: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let h = unsafe {
+        CreateFileW(
+            wpath.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return Err(PlatformError::Io(std::io::Error::from_raw_os_error(
+            unsafe { GetLastError() } as i32,
+        )));
+    }
+    let file = unsafe { fs::File::from_raw_handle(h as _) };
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) } == 0 {
+        return Err(PlatformError::Io(std::io::Error::from_raw_os_error(
+            unsafe { GetLastError() } as i32,
+        )));
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(PlatformError::ReparseBlocked(format!(
+            "NTFS reparse point blocked while hashing '{}'",
+            path.display()
+        )));
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+        return Err(PlatformError::Denied(format!(
+            "cannot hash directory '{}'",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn open_verified_regular_read(path: &Path) -> Result<fs::File, PlatformError> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    let cpath = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| PlatformError::Denied("embedded NUL in path".into()))?;
+    let fd = unsafe {
+        libc::open(
+            cpath.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        let is_symlink_err = err.raw_os_error() == Some(libc::ELOOP);
+        #[cfg(target_os = "freebsd")]
+        let is_symlink_err = is_symlink_err || err.raw_os_error() == Some(libc::EMLINK);
+        if is_symlink_err {
+            return Err(PlatformError::ReparseBlocked(format!(
+                "symlink blocked while hashing '{}'",
+                path.display()
+            )));
+        }
+        return Err(PlatformError::Io(err));
+    }
+    let file = unsafe { fs::File::from_raw_fd(fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(file.as_raw_fd(), &mut st) } != 0 {
+        return Err(PlatformError::Io(std::io::Error::last_os_error()));
+    }
+    let ftype = st.st_mode & libc::S_IFMT;
+    if ftype == libc::S_IFLNK {
+        return Err(PlatformError::ReparseBlocked(format!(
+            "symlink blocked while hashing '{}'",
+            path.display()
+        )));
+    }
+    if ftype != libc::S_IFREG {
+        return Err(PlatformError::Denied(format!(
+            "cannot hash non-regular file '{}'",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
+
 fn hash_file_blake3(path: &Path) -> Result<([u8; 32], u64), PlatformError> {
-    let bytes = fs::read(path)?;
-    let len = bytes.len() as u64;
-    Ok((*blake3::hash(&bytes).as_bytes(), len))
+    let mut file = open_verified_regular_read(path)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                total = total.saturating_add(n as u64);
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(PlatformError::Io(e)),
+        }
+    }
+    Ok((*hasher.finalize().as_bytes(), total))
 }
 
 #[cfg(windows)]
@@ -265,9 +430,10 @@ fn clone_file_cow_impl(src: &Path, dst: &Path) -> Result<CowStrategy, PlatformEr
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, GetDiskFreeSpaceW, GetFileInformationByHandle, GetVolumePathNameW,
-        SetEndOfFile, SetFilePointerEx, BY_HANDLE_FILE_INFORMATION, CREATE_ALWAYS,
+        SetEndOfFile, SetFilePointerEx, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
         FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BEGIN,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, OPEN_ALWAYS,
+        OPEN_EXISTING,
     };
     use windows_sys::Win32::System::IO::DeviceIoControl;
 
@@ -337,6 +503,12 @@ fn clone_file_cow_impl(src: &Path, dst: &Path) -> Result<CowStrategy, PlatformEr
             src.display()
         )));
     }
+    if (src_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+        return Err(PlatformError::Denied(format!(
+            "source '{}' is a directory",
+            src.display()
+        )));
+    }
     let src_len = ((src_info.nFileSizeHigh as u64) << 32) | (src_info.nFileSizeLow as u64);
 
     let wdst = to_wide_z(dst);
@@ -346,7 +518,7 @@ fn clone_file_cow_impl(src: &Path, dst: &Path) -> Result<CowStrategy, PlatformEr
             GENERIC_READ | GENERIC_WRITE,
             FILE_SHARE_READ,
             std::ptr::null(),
-            CREATE_ALWAYS,
+            OPEN_ALWAYS,
             FILE_FLAG_OPEN_REPARSE_POINT | FILE_ATTRIBUTE_NORMAL,
             std::ptr::null_mut(),
         )
@@ -371,8 +543,15 @@ fn clone_file_cow_impl(src: &Path, dst: &Path) -> Result<CowStrategy, PlatformEr
             dst.display()
         )));
     }
+    if (dst_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+        return Err(PlatformError::Denied(format!(
+            "destination '{}' is a directory",
+            dst.display()
+        )));
+    }
 
     if src_len == 0 {
+        dst_file.set_len(0)?;
         return Ok(CowStrategy::SafeCopyFallback);
     }
 
@@ -451,12 +630,11 @@ fn clone_file_cow_impl(src: &Path, dst: &Path) -> Result<CowStrategy, PlatformEr
                 }
                 return Ok(CowStrategy::RefsBlockClone);
             }
-
-            dst_file.set_len(0)?;
-            dst_file.seek(SeekFrom::Start(0))?;
         }
     }
 
+    dst_file.set_len(0)?;
+    dst_file.seek(SeekFrom::Start(0))?;
     src_file.seek(SeekFrom::Start(0))?;
     std::io::copy(&mut src_file, &mut dst_file)?;
     dst_file.flush()?;
@@ -555,6 +733,12 @@ fn unix_open_no_follow_pair(
         dst,
     )?;
     let dst_file = unsafe { std::fs::File::from_raw_fd(dst_fd) };
+    if !dst_file.metadata()?.is_file() {
+        return Err(PlatformError::Denied(format!(
+            "clone_file_cow destination '{}' is not a regular file",
+            dst.display()
+        )));
+    }
     Ok((src_file, dst_file, src_len))
 }
 
@@ -564,6 +748,8 @@ fn clone_file_cow_impl(src: &Path, dst: &Path) -> Result<CowStrategy, PlatformEr
     use std::io::Write;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
+
+    const CLONE_NOFOLLOW: u32 = 0x0001;
 
     extern "C" {
         fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32)
@@ -580,7 +766,7 @@ fn clone_file_cow_impl(src: &Path, dst: &Path) -> Result<CowStrategy, PlatformEr
             let tmp_dst = parent.join(format!(".wardline_clone_{}", Uuid::new_v4()));
             let tmp_c = CString::new(tmp_dst.as_os_str().as_bytes())
                 .map_err(|_| PlatformError::Denied("embedded NUL in temp dst path".into()))?;
-            let rc = unsafe { clonefile(src_c.as_ptr(), tmp_c.as_ptr(), 0) };
+            let rc = unsafe { clonefile(src_c.as_ptr(), tmp_c.as_ptr(), CLONE_NOFOLLOW) };
             if rc == 0 {
                 if let Err(e) = fs::rename(&tmp_dst, dst) {
                     let _ = fs::remove_file(&tmp_dst);
@@ -593,7 +779,7 @@ fn clone_file_cow_impl(src: &Path, dst: &Path) -> Result<CowStrategy, PlatformEr
     } else {
         let dst_c = CString::new(dst.as_os_str().as_bytes())
             .map_err(|_| PlatformError::Denied("embedded NUL in dst path".into()))?;
-        let rc = unsafe { clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0) };
+        let rc = unsafe { clonefile(src_c.as_ptr(), dst_c.as_ptr(), CLONE_NOFOLLOW) };
         if rc == 0 {
             return Ok(CowStrategy::ApfsClonefile);
         }
@@ -603,7 +789,7 @@ fn clone_file_cow_impl(src: &Path, dst: &Path) -> Result<CowStrategy, PlatformEr
     let (mut src_file, mut dst_file, _) = unix_open_no_follow_pair(src, dst, mode)?;
     std::io::copy(&mut src_file, &mut dst_file)?;
     dst_file.flush()?;
-    let _ = fs::set_permissions(dst, src_meta.permissions());
+    let _ = dst_file.set_permissions(src_meta.permissions());
     Ok(CowStrategy::SafeCopyFallback)
 }
 
@@ -623,7 +809,7 @@ fn clone_file_cow_impl(src: &Path, dst: &Path) -> Result<CowStrategy, PlatformEr
 
     let rc = unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE as _, src_file.as_raw_fd()) };
     if rc == 0 {
-        let _ = fs::set_permissions(dst, src_meta.permissions());
+        let _ = dst_file.set_permissions(src_meta.permissions());
         return Ok(CowStrategy::LinuxFiclone);
     }
 
@@ -644,7 +830,7 @@ fn clone_file_cow_impl(src: &Path, dst: &Path) -> Result<CowStrategy, PlatformEr
 
     std::io::copy(&mut src_file, &mut dst_file)?;
     dst_file.flush()?;
-    let _ = fs::set_permissions(dst, src_meta.permissions());
+    let _ = dst_file.set_permissions(src_meta.permissions());
     Ok(CowStrategy::SafeCopyFallback)
 }
 
@@ -660,7 +846,7 @@ fn clone_file_cow_impl(src: &Path, dst: &Path) -> Result<CowStrategy, PlatformEr
     let (mut src_file, mut dst_file, src_len) = unix_open_no_follow_pair(src, dst, mode)?;
 
     if src_len == 0 {
-        let _ = fs::set_permissions(dst, src_meta.permissions());
+        let _ = dst_file.set_permissions(src_meta.permissions());
         return Ok(CowStrategy::SafeCopyFallback);
     }
 
@@ -693,7 +879,7 @@ fn clone_file_cow_impl(src: &Path, dst: &Path) -> Result<CowStrategy, PlatformEr
     }
 
     if !use_fallback && remaining == 0 {
-        let _ = fs::set_permissions(dst, src_meta.permissions());
+        let _ = dst_file.set_permissions(src_meta.permissions());
         return Ok(CowStrategy::BsdCopyFileRange);
     }
 
@@ -702,7 +888,7 @@ fn clone_file_cow_impl(src: &Path, dst: &Path) -> Result<CowStrategy, PlatformEr
     src_file.seek(SeekFrom::Start(0))?;
     std::io::copy(&mut src_file, &mut dst_file)?;
     dst_file.flush()?;
-    let _ = fs::set_permissions(dst, src_meta.permissions());
+    let _ = dst_file.set_permissions(src_meta.permissions());
     Ok(CowStrategy::SafeCopyFallback)
 }
 
@@ -720,7 +906,7 @@ fn clone_file_cow_impl(src: &Path, dst: &Path) -> Result<CowStrategy, PlatformEr
     let (mut src_file, mut dst_file, _) = unix_open_no_follow_pair(src, dst, mode)?;
     std::io::copy(&mut src_file, &mut dst_file)?;
     dst_file.flush()?;
-    let _ = fs::set_permissions(dst, src_meta.permissions());
+    let _ = dst_file.set_permissions(src_meta.permissions());
     Ok(CowStrategy::SafeCopyFallback)
 }
 
@@ -767,11 +953,11 @@ fn copy_tree_baseline(
                 observed_strategy,
             )?;
         } else if meta.is_file() {
-            let (hash, len) = hash_file_blake3(&s_path)?;
             let strat = clone_file_cow(&s_path, &d_path)?;
             if strat != CowStrategy::SafeCopyFallback {
                 *observed_strategy = strat;
             }
+            let (hash, len) = hash_file_blake3(&d_path)?;
             baseline.insert(rel, (hash, len));
         }
     }
@@ -802,6 +988,7 @@ fn scan_shadow_tree(
         } else {
             format!("{rel_prefix}/{name_str}")
         };
+        check_not_skipped_root_rel(&rel)?;
         if meta.is_dir() {
             scan_shadow_tree(&path, &rel, out)?;
         } else if meta.is_file() {
@@ -891,7 +1078,7 @@ impl ShadowWorkspace {
             std::process::id(),
             Uuid::new_v4()
         ));
-        fs::create_dir_all(&shadow_dir)?;
+        create_owner_only_temp_dir(&shadow_dir)?;
         let mut baseline = BTreeMap::new();
         let mut strategy = CowStrategy::SafeCopyFallback;
         if let Err(e) = copy_tree_baseline(
@@ -989,20 +1176,45 @@ impl ShadowWorkspace {
             std::process::id(),
             Uuid::new_v4()
         ));
-        fs::create_dir_all(&backup_dir)?;
+        create_owner_only_temp_dir(&backup_dir)?;
 
-        // Phase 1: Validate every target and build rollback journal backups before modifying base_dir.
+        let case_insensitive_fs = cfg!(any(windows, target_os = "macos"));
+        let written_lower: HashSet<String> = if case_insensitive_fs {
+            diff.added
+                .iter()
+                .chain(diff.modified.iter())
+                .map(|e| e.rel_path.to_ascii_lowercase())
+                .collect()
+        } else {
+            HashSet::new()
+        };
+
+        // Phase 1: Validate every target (including SKIPPED_ROOT_NAMES) and build rollback journal
+        // backups before modifying base_dir.
         let mut backed_up: Vec<(String, PathBuf)> = Vec::new();
+        let mut backed_up_keys: HashSet<String> = HashSet::new();
         for entry in diff
             .modified
             .iter()
             .chain(diff.deleted.iter())
             .chain(diff.added.iter())
         {
+            if let Err(e) = check_not_skipped_root_rel(&entry.rel_path) {
+                let _ = fs::remove_dir_all(&backup_dir);
+                return Err(e);
+            }
             let dst = join_rel(&self.base_dir, &entry.rel_path);
             if let Err(e) = verify_rel_path_no_reparse(&self.base_dir, &entry.rel_path) {
                 let _ = fs::remove_dir_all(&backup_dir);
                 return Err(e);
+            }
+            let dedupe_key = if case_insensitive_fs {
+                entry.rel_path.to_ascii_lowercase()
+            } else {
+                entry.rel_path.clone()
+            };
+            if backed_up_keys.contains(&dedupe_key) {
+                continue;
             }
             match fs::symlink_metadata(&dst) {
                 Ok(_) => {
@@ -1020,18 +1232,13 @@ impl ShadowWorkspace {
                             dst.display()
                         )));
                     }
-                    let bak_path = join_rel(&backup_dir, &entry.rel_path);
-                    if let Some(parent) = bak_path.parent() {
-                        if let Err(e) = fs::create_dir_all(parent) {
-                            let _ = fs::remove_dir_all(&backup_dir);
-                            return Err(PlatformError::Io(e));
-                        }
-                    }
+                    let bak_path = backup_dir.join(format!("bak_{}", backed_up.len()));
                     if let Err(e) = clone_file_cow(&dst, &bak_path) {
                         let _ = fs::remove_dir_all(&backup_dir);
                         return Err(e);
                     }
                     backed_up.push((entry.rel_path.clone(), bak_path));
+                    backed_up_keys.insert(dedupe_key);
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
                 Err(e) => {
@@ -1049,6 +1256,26 @@ impl ShadowWorkspace {
         let apply_result: Result<(usize, usize), PlatformError> = (|| {
             let mut files_written = 0usize;
             let mut files_deleted = 0usize;
+            let mut pre_deleted_indices: HashSet<usize> = HashSet::new();
+
+            // On case-insensitive filesystems (Windows & macOS), delete old entries that
+            // case-collide with added/modified entries BEFORE writing the new entries so
+            // case-only renames preserve the exact new casing and are not subsequently deleted.
+            if case_insensitive_fs {
+                for (idx, entry) in diff.deleted.iter().enumerate() {
+                    if !written_lower.contains(&entry.rel_path.to_ascii_lowercase()) {
+                        continue;
+                    }
+                    let dst = join_rel(&self.base_dir, &entry.rel_path);
+                    verify_rel_path_no_reparse(&self.base_dir, &entry.rel_path)?;
+                    if fs::symlink_metadata(&dst).is_ok() {
+                        let _ = assert_path_not_reparse(&dst)?;
+                        fs::remove_file(&dst)?;
+                        files_deleted += 1;
+                    }
+                    pre_deleted_indices.insert(idx);
+                }
+            }
 
             for entry in diff.added.iter().chain(diff.modified.iter()) {
                 let src = join_rel(&self.shadow_dir, &entry.rel_path);
@@ -1061,18 +1288,21 @@ impl ShadowWorkspace {
                 let existed = fs::symlink_metadata(&dst).is_ok();
                 if existed {
                     let _ = assert_path_not_reparse(&dst)?;
+                } else {
+                    // Record before clone_file_cow so a partial creation is always rolled back.
+                    created_files.push(dst.clone());
                 }
                 let strat = clone_file_cow(&src, &dst)?;
                 if strat != CowStrategy::SafeCopyFallback {
                     commit_strategy = strat;
                 }
-                if !existed {
-                    created_files.push(dst);
-                }
                 files_written += 1;
             }
 
-            for entry in &diff.deleted {
+            for (idx, entry) in diff.deleted.iter().enumerate() {
+                if pre_deleted_indices.contains(&idx) {
+                    continue;
+                }
                 let dst = join_rel(&self.base_dir, &entry.rel_path);
                 verify_rel_path_no_reparse(&self.base_dir, &entry.rel_path)?;
                 if fs::symlink_metadata(&dst).is_ok() {
@@ -1096,7 +1326,9 @@ impl ShadowWorkspace {
                     if let Some(parent) = dst.parent() {
                         let _ = fs::create_dir_all(parent);
                     }
-                    let _ = fs::copy(bak_path, &dst);
+                    if verify_rel_path_no_reparse(&self.base_dir, rel_path).is_ok() {
+                        let _ = clone_file_cow(bak_path, &dst);
+                    }
                 }
                 for d in created_dirs.iter().rev() {
                     let _ = fs::remove_dir(d);
@@ -1396,6 +1628,139 @@ mod tests {
             CowStrategy::BsdCopyFileRange | CowStrategy::SafeCopyFallback
         ));
 
+        // Overwriting an existing larger file with an empty file truncates cleanly to 0 bytes.
+        clone_file_cow(&empty_src, &dst).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"");
+
+        // Streaming BLAKE3 hash matches in-memory hash across multiple 64 KiB chunks.
+        let (h, len) = hash_file_blake3(&src).unwrap();
+        assert_eq!(len, payload.len() as u64);
+        assert_eq!(h, *blake3::hash(&payload).as_bytes());
+
+        // Symlink / reparse destination is blocked without corrupting target.
+        #[cfg(unix)]
+        {
+            let victim = dir.join("victim.txt");
+            fs::write(&victim, b"untouched").unwrap();
+            let link = dir.join("dst_link");
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            assert!(matches!(
+                clone_file_cow(&src, &link),
+                Err(PlatformError::ReparseBlocked(_))
+            ));
+            assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+        }
+        #[cfg(windows)]
+        {
+            let target_dir = dir.join("j_target");
+            fs::create_dir_all(&target_dir).unwrap();
+            let junction = dir.join("dst_junction");
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &junction.to_string_lossy(),
+                    &target_dir.to_string_lossy(),
+                ])
+                .status()
+                .expect("mklink /J");
+            assert!(status.success(), "mklink /J failed");
+            assert!(matches!(
+                clone_file_cow(&src, &junction),
+                Err(PlatformError::ReparseBlocked(_))
+            ));
+        }
+
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shadow_commit_preserves_case_only_rename() {
+        let base = fresh_test_dir("case_rename");
+        fs::write(base.join("readme.txt"), b"original-lower").unwrap();
+
+        let ws = ShadowWorkspace::create(&base).unwrap();
+        fs::rename(
+            ws.shadow_dir().join("readme.txt"),
+            ws.shadow_dir().join("README.txt"),
+        )
+        .unwrap();
+        fs::write(ws.shadow_dir().join("README.txt"), b"renamed-upper").unwrap();
+
+        let report = ws.commit().unwrap();
+        assert_eq!(report.files_written, 1);
+        assert_eq!(report.files_deleted, 1);
+
+        let names: Vec<String> = fs::read_dir(&base)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["README.txt".to_string()]);
+        assert_eq!(fs::read(base.join("README.txt")).unwrap(), b"renamed-upper");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn shadow_rejects_skipped_root_names_case_insensitively() {
+        let base = fresh_test_dir("skip_roots");
+        fs::create_dir_all(base.join(".GIT")).unwrap();
+        fs::write(base.join(".GIT").join("config"), b"host-git").unwrap();
+        fs::write(base.join("ok.txt"), b"ok").unwrap();
+
+        // Case-insensitive baseline skip: .GIT must not be copied into shadow_dir.
+        let ws = ShadowWorkspace::create(&base).unwrap();
+        assert!(!ws.shadow_dir().join(".GIT").exists());
+        assert!(!ws.shadow_dir().join(".git").exists());
+
+        // Writing into any protected root (regardless of case) in shadow_dir MUST fail diff() & commit().
+        for protected in [".Git", ".Wardline", "TARGET", "Node_Modules"] {
+            let p_dir = ws.shadow_dir().join(protected);
+            fs::create_dir_all(&p_dir).unwrap();
+            fs::write(p_dir.join("evil.txt"), b"pwn").unwrap();
+            assert!(
+                matches!(ws.diff(), Err(PlatformError::Denied(_))),
+                "expected Denied for protected root '{protected}'"
+            );
+            let _ = fs::remove_dir_all(&p_dir);
+        }
+
+        // Plant .Git again and verify commit() also returns Denied and leaves base untouched.
+        fs::create_dir_all(ws.shadow_dir().join(".Git")).unwrap();
+        fs::write(ws.shadow_dir().join(".Git").join("hook"), b"bad").unwrap();
+        assert!(matches!(ws.commit(), Err(PlatformError::Denied(_))));
+        assert_eq!(
+            fs::read(base.join(".GIT").join("config")).unwrap(),
+            b"host-git"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn shadow_temp_dir_is_created_owner_only() {
+        let base = fresh_test_dir("owner_only_tmp");
+        fs::write(base.join("a.txt"), b"data").unwrap();
+        let ws = ShadowWorkspace::create(&base).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::symlink_metadata(ws.shadow_dir())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+        #[cfg(windows)]
+        {
+            crate::acl::verify_owner_only_file(ws.shadow_dir())
+                .expect("shadow_dir must have owner-only Windows DACL");
+        }
+
+        ws.rollback().unwrap();
+        let _ = fs::remove_dir_all(&base);
     }
 }

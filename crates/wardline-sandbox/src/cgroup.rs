@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use uuid::Uuid;
@@ -9,6 +10,7 @@ pub struct CgroupLimits {
     pub pids_max: u32,
     pub cpu_rate_percent: u32,
     pub io_bps_max: Option<u64>,
+    pub io_device: Option<(u32, u32)>,
 }
 
 impl Default for CgroupLimits {
@@ -18,6 +20,7 @@ impl Default for CgroupLimits {
             pids_max: 16,
             cpu_rate_percent: 50,
             io_bps_max: None,
+            io_device: None,
         }
     }
 }
@@ -29,7 +32,34 @@ impl CgroupLimits {
             pids_max: cfg.max_processes,
             cpu_rate_percent: cfg.cpu_rate_percent,
             io_bps_max: None,
+            io_device: None,
         }
+    }
+}
+
+fn enable_subtree_controllers(parent: &Path) {
+    let sc_path = parent.join("cgroup.subtree_control");
+    let Ok(mut f) = fs::OpenOptions::new().write(true).open(&sc_path) else {
+        return;
+    };
+    if f.write_all(b"+memory +pids +cpu\n").is_ok() {
+        return;
+    }
+    for token in ["+memory\n", "+pids\n", "+cpu\n"] {
+        if let Ok(mut ctrl) = fs::OpenOptions::new().write(true).open(&sc_path) {
+            let _ = ctrl.write_all(token.as_bytes());
+        }
+    }
+}
+
+fn is_ebusy(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        err.kind() == std::io::ErrorKind::ResourceBusy || err.raw_os_error() == Some(16)
+    }
+    #[cfg(not(unix))]
+    {
+        err.kind() == std::io::ErrorKind::ResourceBusy
     }
 }
 
@@ -94,12 +124,14 @@ pub struct CgroupScope {
 
 impl CgroupScope {
     pub fn create_under(parent: &Path, limits: CgroupLimits) -> std::io::Result<Self> {
+        fs::create_dir_all(parent)?;
+        enable_subtree_controllers(parent);
         let leaf_dir = parent.join(format!(
             "wardline-{}-{}",
             std::process::id(),
             Uuid::new_v4()
         ));
-        fs::create_dir_all(&leaf_dir)?;
+        fs::create_dir(&leaf_dir)?;
         let scope = Self {
             leaf_dir,
             created: true,
@@ -141,10 +173,10 @@ impl CgroupScope {
                 format!("{quota_us} {period_us}\n"),
             )?;
         }
-        if let Some(bps) = limits.io_bps_max {
+        if let (Some(bps), Some((major, minor))) = (limits.io_bps_max, limits.io_device) {
             let _ = fs::write(
                 self.leaf_dir.join("io.max"),
-                format!("default rbps={bps} wbps={bps}\n"),
+                format!("{major}:{minor} rbps={bps} wbps={bps}\n"),
             );
         }
         Ok(())
@@ -163,7 +195,15 @@ impl Drop for CgroupScope {
     fn drop(&mut self) {
         if self.created {
             self.kill_all();
-            let _ = fs::remove_dir(&self.leaf_dir);
+            for attempt in 0..10 {
+                match fs::remove_dir(&self.leaf_dir) {
+                    Ok(()) => break,
+                    Err(e) if is_ebusy(&e) && attempt < 9 => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
         }
     }
 }
@@ -173,10 +213,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cgroup_scope_writes_limits_and_cleans_up_on_drop() {
-        let root = std::env::temp_dir().join(format!("wardline_cg_sim_{}", std::process::id()));
+    fn cgroup_scope_writes_limits_enables_subtree_control_and_cleans_up_on_drop() {
+        let root = std::env::temp_dir().join(format!(
+            "wardline_cg_sim_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
+        // Simulate a kernel-provided cgroup.subtree_control file on the parent slice.
+        fs::write(root.join("cgroup.subtree_control"), "").unwrap();
 
         let leaf_path;
         {
@@ -187,9 +233,16 @@ mod tests {
                     pids_max: 8,
                     cpu_rate_percent: 25,
                     io_bps_max: Some(10_000_000),
+                    io_device: Some((8, 0)),
                 },
             )
             .unwrap();
+            assert_eq!(
+                fs::read_to_string(root.join("cgroup.subtree_control"))
+                    .unwrap()
+                    .trim(),
+                "+memory +pids +cpu"
+            );
             leaf_path = scope.leaf_dir().to_path_buf();
             assert_eq!(
                 fs::read_to_string(leaf_path.join("memory.max"))
@@ -209,6 +262,10 @@ mod tests {
                     .trim(),
                 "25000 100000"
             );
+            assert_eq!(
+                fs::read_to_string(leaf_path.join("io.max")).unwrap().trim(),
+                "8:0 rbps=10000000 wbps=10000000"
+            );
             let _ = fs::remove_file(leaf_path.join("memory.max"));
             let _ = fs::remove_file(leaf_path.join("memory.swap.max"));
             let _ = fs::remove_file(leaf_path.join("memory.oom.group"));
@@ -222,6 +279,22 @@ mod tests {
         let _ = fs::remove_file(leaf_path.join("cgroup.kill"));
         let _ = fs::remove_dir(&leaf_path);
         assert!(!leaf_path.exists());
+
+        // io_bps_max without an explicit (major, minor) device MUST NOT write invalid "default ...".
+        let no_dev_scope = CgroupScope::create_under(
+            &root,
+            CgroupLimits {
+                memory_max_bytes: 0,
+                pids_max: 0,
+                cpu_rate_percent: 0,
+                io_bps_max: Some(10_000_000),
+                io_device: None,
+            },
+        )
+        .unwrap();
+        assert!(!no_dev_scope.leaf_dir().join("io.max").exists());
+        drop(no_dev_scope);
+
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -246,5 +319,6 @@ mod tests {
         assert_eq!(lim.memory_max_bytes, 256 * 1024 * 1024);
         assert_eq!(lim.pids_max, 12);
         assert_eq!(lim.cpu_rate_percent, 40);
+        assert_eq!(lim.io_device, None);
     }
 }

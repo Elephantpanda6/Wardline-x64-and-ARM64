@@ -1,9 +1,10 @@
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use thiserror::Error;
 use wardline_policy::argv_shield::{inspect_argv, unwrap_command};
 
-use crate::protocol::{MAX_ARG_LEN_BYTES, MAX_EXEC_ARGS};
+use crate::protocol::{MAX_ARG_LEN_BYTES, MAX_EXEC_ARGS, MAX_REL_PATH_BYTES};
 
 /// Fixed guest PATH injected unconditionally on Unix (caller can never override PATH or HOME).
 pub const GUEST_FIXED_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -19,6 +20,11 @@ const SAFE_ENV_KEYS: &[&str] = &[
     "CI",
 ];
 
+const RESERVED_DOS_NAMES: &[&str] = &[
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ValidationError {
     #[error("invalid exec argument: {0}")]
@@ -27,6 +33,39 @@ pub enum ValidationError {
     LiteralSecretInEnv(String),
     #[error("workspace confinement violation: {0}")]
     PathViolation(String),
+}
+
+pub(crate) fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn is_reserved_dos_name(seg: &str) -> bool {
+    for part in seg.split('\\') {
+        let trimmed = part.trim_end_matches([' ', '.']);
+        let stem = trimmed
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches([' ', '.']);
+        if !stem.is_empty()
+            && RESERVED_DOS_NAMES
+                .iter()
+                .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_forbidden_env_key(k: &str) -> bool {
@@ -93,8 +132,19 @@ pub fn validate_exec_request(
                 "working_dir contains NUL byte".into(),
             ));
         }
+        if wd.len() > MAX_REL_PATH_BYTES {
+            return Err(ValidationError::InvalidExec(format!(
+                "working_dir length {} exceeds limit {MAX_REL_PATH_BYTES}",
+                wd.len()
+            )));
+        }
     }
     for (k, v) in env {
+        if k.len() > MAX_ARG_LEN_BYTES || v.len() > MAX_ARG_LEN_BYTES {
+            return Err(ValidationError::InvalidExec(format!(
+                "env entry exceeds maximum allowed length of {MAX_ARG_LEN_BYTES} bytes"
+            )));
+        }
         if k.is_empty() || k.contains(['\0', '=', '\r', '\n']) || v.contains(['\0', '\r', '\n']) {
             return Err(ValidationError::InvalidExec(format!(
                 "invalid env entry '{k}'"
@@ -127,6 +177,12 @@ pub fn resolve_confined_workspace_path(
             "relative path must be non-empty and NUL-free".into(),
         ));
     }
+    if rel_path.len() > MAX_REL_PATH_BYTES {
+        return Err(ValidationError::PathViolation(format!(
+            "relative path length {} exceeds limit {MAX_REL_PATH_BYTES}",
+            rel_path.len()
+        )));
+    }
     if rel_path.starts_with('/') || rel_path.starts_with('\\') {
         return Err(ValidationError::PathViolation(
             "absolute path rejected inside guest workspace".into(),
@@ -138,19 +194,51 @@ pub fn resolve_confined_workspace_path(
         ));
     }
 
+    if let Ok(root_meta) = std::fs::symlink_metadata(workspace_root) {
+        if is_symlink_or_reparse(&root_meta) {
+            return Err(ValidationError::PathViolation(format!(
+                "workspace root '{}' must not be a symlink or reparse point",
+                workspace_root.display()
+            )));
+        }
+    }
+
     let p = Path::new(rel_path);
     let mut cur = workspace_root.to_path_buf();
+    let mut normal_count = 0usize;
+    let mut ancestor_missing = false;
     for comp in p.components() {
         match comp {
             Component::CurDir => continue,
             Component::Normal(seg) => {
-                cur.push(seg);
-                if let Ok(meta) = std::fs::symlink_metadata(&cur) {
-                    if meta.file_type().is_symlink() {
+                if let Some(seg_str) = seg.to_str() {
+                    if is_reserved_dos_name(seg_str) {
                         return Err(ValidationError::PathViolation(format!(
-                            "symlink traversal blocked at '{}'",
-                            cur.display()
+                            "reserved Windows DOS device name rejected in '{rel_path}'"
                         )));
+                    }
+                }
+                normal_count += 1;
+                cur.push(seg);
+                if !ancestor_missing {
+                    match std::fs::symlink_metadata(&cur) {
+                        Ok(meta) => {
+                            if is_symlink_or_reparse(&meta) {
+                                return Err(ValidationError::PathViolation(format!(
+                                    "symlink/reparse traversal blocked at '{}'",
+                                    cur.display()
+                                )));
+                            }
+                        }
+                        Err(e) if e.kind() == ErrorKind::NotFound => {
+                            ancestor_missing = true;
+                        }
+                        Err(e) => {
+                            return Err(ValidationError::PathViolation(format!(
+                                "failed to inspect path '{}': {e}",
+                                cur.display()
+                            )));
+                        }
                     }
                 }
             }
@@ -161,5 +249,12 @@ pub fn resolve_confined_workspace_path(
             }
         }
     }
+
+    if normal_count == 0 {
+        return Err(ValidationError::PathViolation(format!(
+            "workspace path '{rel_path}' must contain at least one path segment"
+        )));
+    }
+
     Ok(cur)
 }

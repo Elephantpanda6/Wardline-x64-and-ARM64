@@ -455,7 +455,10 @@ pub fn executeIsolatedChild(
     ext_lim.BasicLimitInformation.LimitFlags =
         w.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE |
         w.JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
-    if (req.max_processes > 0) {
+    if (req.single_process_mode != 0) {
+        ext_lim.BasicLimitInformation.LimitFlags |= w.JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        ext_lim.BasicLimitInformation.ActiveProcessLimit = 1;
+    } else if (req.max_processes > 0) {
         ext_lim.BasicLimitInformation.LimitFlags |= w.JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
         ext_lim.BasicLimitInformation.ActiveProcessLimit = req.max_processes;
     }
@@ -554,7 +557,12 @@ pub fn executeIsolatedChild(
     }
 
     const want_lpac = use_appcontainer and (req.enable_lpac != 0);
-    const attr_count: w.DWORD = if (want_lpac) 4 else if (use_appcontainer) 3 else 2;
+    const want_single_proc = req.single_process_mode != 0;
+    var attr_count: w.DWORD = 2;
+    if (use_appcontainer) attr_count += 1;
+    if (want_lpac) attr_count += 1;
+    if (want_single_proc) attr_count += 1;
+
     var attr_size: w.SIZE_T = 0;
     _ = w.InitializeProcThreadAttributeList(null, attr_count, 0, &attr_size);
     const attr_mem = alloc.alloc(u8, attr_size) catch return failResult(io, res, .spawn, 0, "attr list alloc failed");
@@ -565,6 +573,10 @@ pub fn executeIsolatedChild(
     defer w.DeleteProcThreadAttributeList(attr_mem.ptr);
 
     var handle_list = [2]w.HANDLE{ stdout_wr, stderr_wr };
+    var mitigation_buf = mitigations;
+    var lpac_val: w.DWORD = w.PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
+    var child_proc_policy: w.DWORD = w.PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
+
     if (w.UpdateProcThreadAttribute(
         attr_mem.ptr,
         0,
@@ -577,7 +589,6 @@ pub fn executeIsolatedChild(
         return failResult(io, res, .spawn, w.GetLastError(), "UpdateProcThreadAttribute(HANDLE_LIST) failed");
     }
 
-    var mitigation_buf = mitigations;
     const mitigation_bytes = mitigation_qwords * @sizeOf(u64);
     if (w.UpdateProcThreadAttribute(
         attr_mem.ptr,
@@ -589,12 +600,11 @@ pub fn executeIsolatedChild(
         null,
     ) == w.FALSE) {
         // Retry once with single-QWORD baseline mitigations if OS rejects extended QWORD flags (e.g. CET unsupported).
-        var base_only = mitigations[0];
         if (w.UpdateProcThreadAttribute(
             attr_mem.ptr,
             0,
             w.PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
-            &base_only,
+            &mitigation_buf[0],
             @sizeOf(u64),
             null,
             null,
@@ -616,8 +626,7 @@ pub fn executeIsolatedChild(
             return failResult(io, res, .appcontainer, w.GetLastError(), "UpdateProcThreadAttribute(SECURITY_CAPABILITIES) failed");
         }
         if (want_lpac) {
-            var lpac_val: w.DWORD = w.PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
-            _ = w.UpdateProcThreadAttribute(
+            if (w.UpdateProcThreadAttribute(
                 attr_mem.ptr,
                 0,
                 w.PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
@@ -625,7 +634,23 @@ pub fn executeIsolatedChild(
                 @sizeOf(w.DWORD),
                 null,
                 null,
-            );
+            ) == w.FALSE) {
+                return failResult(io, res, .appcontainer, w.GetLastError(), "UpdateProcThreadAttribute(ALL_APPLICATION_PACKAGES_POLICY) failed");
+            }
+        }
+    }
+
+    if (want_single_proc) {
+        if (w.UpdateProcThreadAttribute(
+            attr_mem.ptr,
+            0,
+            w.PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
+            &child_proc_policy,
+            @sizeOf(w.DWORD),
+            null,
+            null,
+        ) == w.FALSE) {
+            return failResult(io, res, .spawn, w.GetLastError(), "UpdateProcThreadAttribute(CHILD_PROCESS_POLICY) failed");
         }
     }
 
@@ -744,6 +769,10 @@ pub fn executeIsolatedChild(
         }
     }
 
+    if (res.timed_out != 0 or res.oom_killed != 0) {
+        _ = w.WaitForSingleObject(child_proc, 2000);
+    }
+
     if (out_thr) |t| t.join();
     if (err_thr) |t| t.join();
     res.stdout_len = stdout_ctx.written;
@@ -794,6 +823,58 @@ fn failStream(
     return out_handle.status_code;
 }
 
+const StreamCleanupCtx = struct {
+    job: ?w.HANDLE = null,
+    app_sid: w.PSID = null,
+    ac_name_w: ?[:0]u16 = null,
+    exe_utf8: ?[]u8 = null,
+    ro_utf8: ?[]u8 = null,
+    rw_utf8: ?[]u8 = null,
+
+    fn cleanupAndDestroy(self: *StreamCleanupCtx, terminate_job: bool) void {
+        if (self.job) |job| {
+            if (terminate_job) {
+                _ = w.TerminateJobObject(job, 1);
+            }
+            _ = w.CloseHandle(job);
+            self.job = null;
+        }
+        if (self.app_sid != null) {
+            if (self.rw_utf8) |rw| {
+                if (rw.len > 0) modifyContainerAces(rw, self.app_sid, 0, true);
+            }
+            if (self.ro_utf8) |ro| {
+                if (ro.len > 0) modifyContainerAces(ro, self.app_sid, 0, true);
+            }
+            if (self.exe_utf8) |exe| {
+                if (exe.len > 0) modifyContainerAces(exe, self.app_sid, 0, true);
+            }
+            _ = w.FreeSid(self.app_sid);
+            self.app_sid = null;
+            if (self.ac_name_w) |n| {
+                _ = w.DeleteAppContainerProfile(n.ptr);
+            }
+        }
+        if (self.ac_name_w) |n| {
+            alloc.free(n);
+            self.ac_name_w = null;
+        }
+        if (self.exe_utf8) |s| {
+            alloc.free(s);
+            self.exe_utf8 = null;
+        }
+        if (self.ro_utf8) |s| {
+            alloc.free(s);
+            self.ro_utf8 = null;
+        }
+        if (self.rw_utf8) |s| {
+            alloc.free(s);
+            self.rw_utf8 = null;
+        }
+        alloc.destroy(self);
+    }
+};
+
 pub fn spawnStreamingChild(
     req: *const common.WlSpawnRequest,
     out_handle: *common.WlStreamHandle,
@@ -832,17 +913,25 @@ pub fn spawnStreamingChild(
     const env_w = buildSanitizedEnvBlockW(env_slice, use_appcontainer) catch return failStream(out_handle, detail_ptr, detail_cap, out_detail_len, .invalid_arg, 0, "invalid env UTF-8");
     defer alloc.free(env_w);
 
-    const job = w.CreateJobObjectW(null, null) orelse return failStream(out_handle, detail_ptr, detail_cap, out_detail_len, .job_creation, w.GetLastError(), "CreateJobObjectW failed");
-    var job_owned = true;
-    defer if (job_owned) {
-        _ = w.CloseHandle(job);
+    const cleanup_ctx = alloc.create(StreamCleanupCtx) catch
+        return failStream(out_handle, detail_ptr, detail_cap, out_detail_len, .spawn, 0, "stream cleanup ctx alloc failed");
+    cleanup_ctx.* = .{};
+    var cleanup_owned = true;
+    defer if (cleanup_owned) {
+        cleanup_ctx.cleanupAndDestroy(false);
     };
+
+    const job = w.CreateJobObjectW(null, null) orelse return failStream(out_handle, detail_ptr, detail_cap, out_detail_len, .job_creation, w.GetLastError(), "CreateJobObjectW failed");
+    cleanup_ctx.job = job;
 
     var ext_lim = std.mem.zeroes(w.JOBOBJECT_EXTENDED_LIMIT_INFORMATION);
     ext_lim.BasicLimitInformation.LimitFlags =
         w.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE |
         w.JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
-    if (req.max_processes > 0) {
+    if (req.single_process_mode != 0) {
+        ext_lim.BasicLimitInformation.LimitFlags |= w.JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        ext_lim.BasicLimitInformation.ActiveProcessLimit = 1;
+    } else if (req.max_processes > 0) {
         ext_lim.BasicLimitInformation.LimitFlags |= w.JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
         ext_lim.BasicLimitInformation.ActiveProcessLimit = req.max_processes;
     }
@@ -913,20 +1002,28 @@ pub fn spawnStreamingChild(
     _ = w.SetHandleInformation(stdout_rd, w.HANDLE_FLAG_INHERIT, 0);
     _ = w.SetHandleInformation(stderr_rd, w.HANDLE_FLAG_INHERIT, 0);
 
-    var app_sid: w.PSID = null;
-    defer if (app_sid != null) {
-        _ = w.FreeSid(app_sid);
-    };
     var sec_caps = std.mem.zeroes(w.SECURITY_CAPABILITIES);
     if (use_appcontainer) {
         const wname = utf8ToWideZ(ac_name_slice) catch return failStream(out_handle, detail_ptr, detail_cap, out_detail_len, .invalid_arg, 0, "invalid container name UTF-8");
-        defer alloc.free(wname);
+        cleanup_ctx.ac_name_w = wname;
+        if (exe_slice.len > 0) {
+            cleanup_ctx.exe_utf8 = alloc.dupe(u8, exe_slice) catch return failStream(out_handle, detail_ptr, detail_cap, out_detail_len, .spawn, 0, "stream exe path alloc failed");
+        }
+        if (ro_slice.len > 0) {
+            cleanup_ctx.ro_utf8 = alloc.dupe(u8, ro_slice) catch return failStream(out_handle, detail_ptr, detail_cap, out_detail_len, .spawn, 0, "stream ro paths alloc failed");
+        }
+        if (rw_slice.len > 0) {
+            cleanup_ctx.rw_utf8 = alloc.dupe(u8, rw_slice) catch return failStream(out_handle, detail_ptr, detail_cap, out_detail_len, .spawn, 0, "stream rw paths alloc failed");
+        }
+
+        var app_sid: w.PSID = null;
         const hr = w.CreateAppContainerProfile(wname.ptr, wname.ptr, wname.ptr, null, 0, &app_sid);
         if (hr < 0) {
             if (w.DeriveAppContainerSidFromAppContainerName(wname.ptr, &app_sid) < 0 or app_sid == null) {
                 return failStream(out_handle, detail_ptr, detail_cap, out_detail_len, .appcontainer, @bitCast(hr), "CreateAppContainerProfile failed");
             }
         }
+        cleanup_ctx.app_sid = app_sid;
         sec_caps.AppContainerSid = app_sid;
         if (exe_slice.len > 0) modifyContainerAces(exe_slice, app_sid, w.GENERIC_READ | w.GENERIC_EXECUTE, false);
         if (ro_slice.len > 0) modifyContainerAces(ro_slice, app_sid, w.GENERIC_READ | w.GENERIC_EXECUTE, false);
@@ -934,7 +1031,12 @@ pub fn spawnStreamingChild(
     }
 
     const want_lpac = use_appcontainer and (req.enable_lpac != 0);
-    const attr_count: w.DWORD = if (want_lpac) 4 else if (use_appcontainer) 3 else 2;
+    const want_single_proc = req.single_process_mode != 0;
+    var attr_count: w.DWORD = 2;
+    if (use_appcontainer) attr_count += 1;
+    if (want_lpac) attr_count += 1;
+    if (want_single_proc) attr_count += 1;
+
     var attr_size: w.SIZE_T = 0;
     _ = w.InitializeProcThreadAttributeList(null, attr_count, 0, &attr_size);
     const attr_mem = alloc.alloc(u8, attr_size) catch return failStream(out_handle, detail_ptr, detail_cap, out_detail_len, .spawn, 0, "attr list alloc failed");
@@ -945,14 +1047,16 @@ pub fn spawnStreamingChild(
     defer w.DeleteProcThreadAttributeList(attr_mem.ptr);
 
     var handle_list = [3]w.HANDLE{ stdin_rd, stdout_wr, stderr_wr };
+    var mitigation_buf = mitigations;
+    var lpac_val: w.DWORD = w.PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
+    var child_proc_policy: w.DWORD = w.PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
+
     if (w.UpdateProcThreadAttribute(attr_mem.ptr, 0, w.PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handle_list, @sizeOf([3]w.HANDLE), null, null) == w.FALSE) {
         return failStream(out_handle, detail_ptr, detail_cap, out_detail_len, .spawn, w.GetLastError(), "UpdateProcThreadAttribute(HANDLE_LIST) failed");
     }
 
-    var mitigation_buf = mitigations;
     if (w.UpdateProcThreadAttribute(attr_mem.ptr, 0, w.PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, &mitigation_buf, mitigation_qwords * @sizeOf(u64), null, null) == w.FALSE) {
-        var base_only = mitigations[0];
-        if (w.UpdateProcThreadAttribute(attr_mem.ptr, 0, w.PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, &base_only, @sizeOf(u64), null, null) == w.FALSE) {
+        if (w.UpdateProcThreadAttribute(attr_mem.ptr, 0, w.PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, &mitigation_buf[0], @sizeOf(u64), null, null) == w.FALSE) {
             return failStream(out_handle, detail_ptr, detail_cap, out_detail_len, .spawn, w.GetLastError(), "UpdateProcThreadAttribute(MITIGATION_POLICY) failed");
         }
     }
@@ -962,10 +1066,16 @@ pub fn spawnStreamingChild(
             return failStream(out_handle, detail_ptr, detail_cap, out_detail_len, .appcontainer, w.GetLastError(), "UpdateProcThreadAttribute(SECURITY_CAPABILITIES) failed");
         }
         if (want_lpac) {
-            var lpac_val: w.DWORD = w.PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
-            if (w.UpdateProcThreadAttribute(attr_mem.ptr, 0, w.PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY, &lpac_val, @sizeOf(w.DWORD), null, null) != w.FALSE) {
-                out_handle.flags |= common.WL_STREAM_FLAG_LPAC;
+            if (w.UpdateProcThreadAttribute(attr_mem.ptr, 0, w.PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY, &lpac_val, @sizeOf(w.DWORD), null, null) == w.FALSE) {
+                return failStream(out_handle, detail_ptr, detail_cap, out_detail_len, .appcontainer, w.GetLastError(), "UpdateProcThreadAttribute(ALL_APPLICATION_PACKAGES_POLICY) failed");
             }
+            out_handle.flags |= common.WL_STREAM_FLAG_LPAC;
+        }
+    }
+
+    if (want_single_proc) {
+        if (w.UpdateProcThreadAttribute(attr_mem.ptr, 0, w.PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, &child_proc_policy, @sizeOf(w.DWORD), null, null) == w.FALSE) {
+            return failStream(out_handle, detail_ptr, detail_cap, out_detail_len, .spawn, w.GetLastError(), "UpdateProcThreadAttribute(CHILD_PROCESS_POLICY) failed");
         }
     }
 
@@ -1006,6 +1116,7 @@ pub fn spawnStreamingChild(
     if (w.AssignProcessToJobObject(job, child_proc) == w.FALSE) {
         const err = w.GetLastError();
         _ = w.TerminateProcess(child_proc, 1);
+        _ = w.WaitForSingleObject(child_proc, 1000);
         _ = w.CloseHandle(child_proc);
         return failStream(out_handle, detail_ptr, detail_cap, out_detail_len, .job_creation, err, "AssignProcessToJobObject failed");
     }
@@ -1020,18 +1131,18 @@ pub fn spawnStreamingChild(
     _ = w.ResumeThread(child_thread);
 
     // Transfer handle ownership cleanly:
-    // stdin_wr/stdout_rd/stderr_rd -> Rust std::fs::File; child_proc/job -> terminateStreamingChild.
+    // stdin_wr/stdout_rd/stderr_rd -> Rust std::fs::File; child_proc/cleanup_ctx -> terminateStreamingChild.
     stdin_wr_open = false;
     stdout_rd_open = false;
     stderr_rd_open = false;
-    job_owned = false;
+    cleanup_owned = false;
 
     out_handle.pid = pi.dwProcessId;
     out_handle.stdin_handle = @intFromPtr(stdin_wr);
     out_handle.stdout_handle = @intFromPtr(stdout_rd);
     out_handle.stderr_handle = @intFromPtr(stderr_rd);
     out_handle.process_handle = @intFromPtr(child_proc);
-    out_handle.aux_handle = @intFromPtr(job);
+    out_handle.aux_handle = @intFromPtr(cleanup_ctx);
     out_handle.status_code = @intFromEnum(common.WlStatusCode.ok);
     common.writeDetailBuf(detail_ptr, detail_cap, out_detail_len, "streaming child spawned inside Windows isolation boundary");
     return out_handle.status_code;
@@ -1063,15 +1174,17 @@ pub fn pollOrWaitStreamingChild(
             out_exit.exit_code = code;
         }
         if (handle.aux_handle != 0) {
-            const job: w.HANDLE = @ptrFromInt(handle.aux_handle);
-            var acct = std.mem.zeroes(w.JOBOBJECT_BASIC_ACCOUNTING_INFORMATION);
-            if (w.QueryInformationJobObject(job, w.JobObjectBasicAccountingInformation, &acct, @sizeOf(w.JOBOBJECT_BASIC_ACCOUNTING_INFORMATION), null) != w.FALSE) {
-                const hundred_ns: u64 = @intCast(@max(0, acct.TotalUserTime + acct.TotalKernelTime));
-                out_exit.cpu_time_us = hundred_ns / 10;
-            }
-            var final_lim = std.mem.zeroes(w.JOBOBJECT_EXTENDED_LIMIT_INFORMATION);
-            if (w.QueryInformationJobObject(job, w.JobObjectExtendedLimitInformation, &final_lim, @sizeOf(w.JOBOBJECT_EXTENDED_LIMIT_INFORMATION), null) != w.FALSE) {
-                out_exit.peak_memory_bytes = final_lim.PeakJobMemoryUsed;
+            const ctx: *const StreamCleanupCtx = @ptrFromInt(handle.aux_handle);
+            if (ctx.job) |job| {
+                var acct = std.mem.zeroes(w.JOBOBJECT_BASIC_ACCOUNTING_INFORMATION);
+                if (w.QueryInformationJobObject(job, w.JobObjectBasicAccountingInformation, &acct, @sizeOf(w.JOBOBJECT_BASIC_ACCOUNTING_INFORMATION), null) != w.FALSE) {
+                    const hundred_ns: u64 = @intCast(@max(0, acct.TotalUserTime + acct.TotalKernelTime));
+                    out_exit.cpu_time_us = hundred_ns / 10;
+                }
+                var final_lim = std.mem.zeroes(w.JOBOBJECT_EXTENDED_LIMIT_INFORMATION);
+                if (w.QueryInformationJobObject(job, w.JobObjectExtendedLimitInformation, &final_lim, @sizeOf(w.JOBOBJECT_EXTENDED_LIMIT_INFORMATION), null) != w.FALSE) {
+                    out_exit.peak_memory_bytes = final_lim.PeakJobMemoryUsed;
+                }
             }
         }
         out_exit.status_code = @intFromEnum(common.WlStatusCode.ok);
@@ -1083,11 +1196,13 @@ pub fn pollOrWaitStreamingChild(
 }
 
 pub fn terminateStreamingChild(handle: *common.WlStreamHandle) u32 {
-    if (handle.aux_handle != 0) {
-        const job: w.HANDLE = @ptrFromInt(handle.aux_handle);
-        _ = w.TerminateJobObject(job, 1);
-        _ = w.CloseHandle(job);
-        handle.aux_handle = 0;
+    const ctx_opt: ?*StreamCleanupCtx = if (handle.aux_handle != 0) @ptrFromInt(handle.aux_handle) else null;
+    handle.aux_handle = 0;
+
+    if (ctx_opt) |ctx| {
+        if (ctx.job) |job| {
+            _ = w.TerminateJobObject(job, 1);
+        }
     }
     if (handle.process_handle != 0) {
         const proc: w.HANDLE = @ptrFromInt(handle.process_handle);
@@ -1095,6 +1210,9 @@ pub fn terminateStreamingChild(handle: *common.WlStreamHandle) u32 {
         _ = w.WaitForSingleObject(proc, 1000);
         _ = w.CloseHandle(proc);
         handle.process_handle = 0;
+    }
+    if (ctx_opt) |ctx| {
+        ctx.cleanupAndDestroy(false);
     }
     handle.pid = 0;
     return @intFromEnum(common.WlStatusCode.ok);

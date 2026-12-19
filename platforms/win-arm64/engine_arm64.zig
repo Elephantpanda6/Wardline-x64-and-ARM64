@@ -12,11 +12,12 @@ fn checkArm64PacSupported() bool {
     if (w.GetProcessMitigationPolicy(w.GetCurrentProcess(), w.ProcessUserPointerAuthPolicy, &pac_policy, @sizeOf(u32)) != w.FALSE) {
         if ((pac_policy & 0x1) != 0) return true;
     }
-    return w.IsProcessorFeaturePresent(w.PF_ARM_V83_LRCPC_INSTRUCTIONS_AVAILABLE) != w.FALSE;
+    return false;
 }
 
 fn checkArm64BtiSupported() bool {
-    return w.IsProcessorFeaturePresent(w.PF_ARM_V83_JSCVT_INSTRUCTIONS_AVAILABLE) != w.FALSE;
+    // Windows does not expose a user-mode BTI feature query; return false until supported.
+    return false;
 }
 
 pub fn evaluateArm64SpawnPolicy(
@@ -136,6 +137,46 @@ export fn wl_probe_capabilities(out_caps: ?*common.WlHostCapabilities) callconv(
     return @intFromEnum(common.WlStatusCode.ok);
 }
 
+const MitigationPolicy = struct {
+    words: [2]u64,
+    qwords: usize,
+};
+
+fn buildArm64Mitigations(req: *const common.WlSpawnRequest, apply_acg: bool, emulation: bool) MitigationPolicy {
+    var word0: u64 =
+        w.MITIGATION_DEP_ENABLE |
+        w.MITIGATION_FORCE_RELOCATE_IMAGES_ALWAYS_ON |
+        w.MITIGATION_HEAP_TERMINATE_ALWAYS_ON |
+        w.MITIGATION_BOTTOM_UP_ASLR_ALWAYS_ON |
+        w.MITIGATION_HIGH_ENTROPY_ASLR_ALWAYS_ON |
+        w.MITIGATION_EXTENSION_POINT_DISABLE_ALWAYS_ON |
+        w.MITIGATION_FONT_DISABLE_ALWAYS_ON;
+
+    if (apply_acg) {
+        word0 |= w.MITIGATION_PROHIBIT_DYNAMIC_CODE_ALWAYS_ON;
+    }
+    if (req.isolation_level == @intFromEnum(common.WlIsolationLevel.l1_5_hardened)) {
+        if (req.disable_win32k != 0) {
+            word0 |= w.MITIGATION_WIN32K_SYSTEM_CALL_DISABLE_ALWAYS_ON;
+        }
+        if (req.block_non_ms_binaries != 0 and !emulation) {
+            word0 |= w.MITIGATION_BLOCK_NON_MICROSOFT_BINARIES_ALWAYS_ON;
+        }
+    }
+
+    var word1: u64 = 0;
+    var qwords: usize = 1;
+    if (!emulation and checkArm64PacSupported()) {
+        word1 |= w.MITIGATION2_USER_POINTER_AUTH_ALWAYS_ON;
+        qwords = 2;
+    }
+
+    return .{
+        .words = .{ word0, word1 },
+        .qwords = qwords,
+    };
+}
+
 export fn wl_spawn_isolated(
     req_opt: ?*const common.WlSpawnRequest,
     io_opt: ?*common.WlIoBuffers,
@@ -166,40 +207,14 @@ export fn wl_spawn_isolated(
         return res.status_code;
     }
 
-    var word0: u64 =
-        w.MITIGATION_DEP_ENABLE |
-        w.MITIGATION_FORCE_RELOCATE_IMAGES_ALWAYS_ON |
-        w.MITIGATION_HEAP_TERMINATE_ALWAYS_ON |
-        w.MITIGATION_BOTTOM_UP_ASLR_ALWAYS_ON |
-        w.MITIGATION_HIGH_ENTROPY_ASLR_ALWAYS_ON |
-        w.MITIGATION_EXTENSION_POINT_DISABLE_ALWAYS_ON |
-        w.MITIGATION_FONT_DISABLE_ALWAYS_ON;
-
-    if (eval.apply_acg) {
-        word0 |= w.MITIGATION_PROHIBIT_DYNAMIC_CODE_ALWAYS_ON;
-    }
-    if (req.isolation_level == @intFromEnum(common.WlIsolationLevel.l1_5_hardened)) {
-        if (req.disable_win32k != 0) {
-            word0 |= w.MITIGATION_WIN32K_SYSTEM_CALL_DISABLE_ALWAYS_ON;
-        }
-        if (req.block_non_ms_binaries != 0 and !eval.emulation) {
-            word0 |= w.MITIGATION_BLOCK_NON_MICROSOFT_BINARIES_ALWAYS_ON;
-        }
-    }
-
-    var word1: u64 = 0;
-    var qwords: usize = 1;
-    if (!eval.emulation and checkArm64PacSupported()) {
-        word1 |= w.MITIGATION2_USER_POINTER_AUTH_ALWAYS_ON;
-        qwords = 2;
-    }
+    const mit = buildArm64Mitigations(req, eval.apply_acg, eval.emulation);
 
     return sandbox.executeIsolatedChild(
         req,
         io,
         res,
-        .{ word0, word1 },
-        qwords,
+        mit.words,
+        mit.qwords,
         eval.emulation,
         eval.apply_acg,
     );
@@ -234,22 +249,7 @@ export fn wl_spawn_streaming(
         return out_handle.status_code;
     }
 
-    var word0: u64 =
-        w.MITIGATION_DEP_ENABLE |
-        w.MITIGATION_FORCE_RELOCATE_IMAGES_ALWAYS_ON |
-        w.MITIGATION_HEAP_TERMINATE_ALWAYS_ON |
-        w.MITIGATION_BOTTOM_UP_ASLR_ALWAYS_ON |
-        w.MITIGATION_HIGH_ENTROPY_ASLR_ALWAYS_ON |
-        w.MITIGATION_EXTENSION_POINT_DISABLE_ALWAYS_ON |
-        w.MITIGATION_FONT_DISABLE_ALWAYS_ON;
-
-    if (eval.apply_acg) word0 |= w.MITIGATION_PROHIBIT_DYNAMIC_CODE_ALWAYS_ON;
-    var word1: u64 = 0;
-    var qwords: usize = 1;
-    if (!eval.emulation and checkArm64PacSupported()) {
-        word1 |= w.MITIGATION2_USER_POINTER_AUTH_ALWAYS_ON;
-        qwords = 2;
-    }
+    const mit = buildArm64Mitigations(req, eval.apply_acg, eval.emulation);
 
     return sandbox.spawnStreamingChild(
         req,
@@ -257,8 +257,8 @@ export fn wl_spawn_streaming(
         detail_ptr,
         detail_cap,
         out_detail_len,
-        .{ word0, word1 },
-        qwords,
+        mit.words,
+        mit.qwords,
         eval.emulation,
         eval.apply_acg,
     );
@@ -329,4 +329,24 @@ test "win-arm64 enforces Prism default-deny and conditional ACG suppression" {
     try std.testing.expectEqual(common.abi_version, caps.abi_version);
     try std.testing.expectEqual(@intFromEnum(common.WlArch.arm64), caps.arch);
     try std.testing.expect((caps.tier_support_mask & common.WL_TIER_BIT_L0) != 0);
+    try std.testing.expect((caps.arm64_ext_flags & common.WL_ARM64_FEAT_BTI) == 0);
+}
+
+test "win-arm64 PAC bitmask, BTI probing, and L1.5 mitigation parity" {
+    try std.testing.expectEqual(@as(u64, 1) << 44, w.MITIGATION2_USER_POINTER_AUTH_ALWAYS_ON);
+    try std.testing.expect(!checkArm64BtiSupported());
+
+    var req = std.mem.zeroes(common.WlSpawnRequest);
+    req.isolation_level = @intFromEnum(common.WlIsolationLevel.l1_5_hardened);
+    req.disable_win32k = 1;
+    req.block_non_ms_binaries = 1;
+    const mit_native = buildArm64Mitigations(&req, true, false);
+    try std.testing.expect((mit_native.words[0] & w.MITIGATION_PROHIBIT_DYNAMIC_CODE_ALWAYS_ON) != 0);
+    try std.testing.expect((mit_native.words[0] & w.MITIGATION_WIN32K_SYSTEM_CALL_DISABLE_ALWAYS_ON) != 0);
+    try std.testing.expect((mit_native.words[0] & w.MITIGATION_BLOCK_NON_MICROSOFT_BINARIES_ALWAYS_ON) != 0);
+
+    const mit_emu = buildArm64Mitigations(&req, false, true);
+    try std.testing.expect((mit_emu.words[0] & w.MITIGATION_PROHIBIT_DYNAMIC_CODE_ALWAYS_ON) == 0);
+    try std.testing.expect((mit_emu.words[0] & w.MITIGATION_BLOCK_NON_MICROSOFT_BINARIES_ALWAYS_ON) == 0);
+    try std.testing.expectEqual(@as(usize, 1), mit_emu.qwords);
 }

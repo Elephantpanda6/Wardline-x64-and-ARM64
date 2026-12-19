@@ -7,9 +7,12 @@ use std::path::{Path, PathBuf};
 use ed25519_dalek::SigningKey;
 use uuid::Uuid;
 use wardline_core::IsolationLevel;
-use wardline_sandbox::driver::{select_backend_for_tier, IsolationBackend, SandboxInitError};
+use wardline_sandbox::driver::{
+    select_backend_for_tier, select_backend_for_tier_with_l2, IsolationBackend, L2RuntimeConfig,
+    SandboxInitError,
+};
 use wardline_sandbox::golden_image::{
-    sha256_file_hex, sign_golden_image_dir, verify_golden_image_dir,
+    sha256_file_hex, sign_golden_image_dir, validate_manifest_rel_filename, verify_golden_image_dir,
 };
 use wardline_sandbox::l15_gvisor::{
     build_oci_config_json, build_oci_config_json_checked, ensure_no_symlinks_under,
@@ -17,7 +20,10 @@ use wardline_sandbox::l15_gvisor::{
     prepare_rootfs_mountpoints, probe_runsc_version, resolve_gvisor_platforms_from,
     validate_and_normalize_gvisor_bind_path, GvisorBackend,
 };
-use wardline_sandbox::l2_bhyve::{BhyveBackend, BhyveBootPlan};
+use wardline_sandbox::l2_bhyve::{
+    parse_bhyve_runner_error_json, run_bhyve_helper_capped, saturating_bhyve_mem_mib, BhyveBackend,
+    BhyveBootPlan,
+};
 use wardline_sandbox::l2_firecracker::{
     compute_vm_cid, format_http_uds_request, parse_http_uds_response, verify_snapshot_hash,
     FirecrackerBackend, FirecrackerBootPlan, WarmPool, WarmVmSlot, DEFAULT_VSOCK_AGENT_PORT,
@@ -27,8 +33,8 @@ use wardline_sandbox::l2_hcs::{
     HcsBackend, HCS_RUNNER_FILENAME,
 };
 use wardline_sandbox::l2_vz::{
-    build_vz_vm_spec, find_vz_runner_with, parse_vz_runner_error_json, run_vz_helper_capped,
-    VzBackend, VZ_RUNNER_FILENAME,
+    build_vz_vm_spec, build_vz_vm_spec_with_port, find_vz_runner_with, parse_vz_runner_error_json,
+    run_vz_helper_capped, VzBackend, VZ_RUNNER_FILENAME,
 };
 use wardline_sandbox::{
     HostCapabilitiesRaw, SpawnConfig, TIER_BIT_L0, TIER_BIT_L1, TIER_BIT_L1_5, TIER_BIT_L2,
@@ -301,7 +307,7 @@ fn gvisor_oci_spec_argv_and_cmdline_and_env_rendering() {
 
 #[test]
 fn gvisor_honors_fail_closed_on_non_linux_or_missing_tier_or_l2_request() {
-    let backend = GvisorBackend::default();
+    let backend = GvisorBackend;
     assert_eq!(backend.tier(), IsolationLevel::L1_5);
 
     let win_caps = synthetic_caps(1, TIER_BIT_L0 | TIER_BIT_L1 | TIER_BIT_L1_5, 0);
@@ -338,7 +344,7 @@ fn gvisor_honors_fail_closed_on_non_linux_or_missing_tier_or_l2_request() {
 fn gvisor_execute_and_probe_fail_closed_when_runsc_missing() {
     if find_runsc_binary().is_none() {
         assert!(probe_runsc_version().is_none());
-        let backend = GvisorBackend::default();
+        let backend = GvisorBackend;
         let cfg = SpawnConfig {
             executable: "/bin/true".into(),
             isolation: IsolationLevel::L1_5,
@@ -1015,7 +1021,7 @@ fn gvisor_live_exec_enforces_isolation_when_runsc_present() {
     } else {
         "/usr/bin/echo"
     };
-    let backend = GvisorBackend::default();
+    let backend = GvisorBackend;
     let echo_cfg = SpawnConfig {
         executable: echo_bin.into(),
         argv: Some(vec![echo_bin.into(), "WARDLINE_GVISOR_LIVE_OK".into()]),
@@ -1174,6 +1180,7 @@ fn hcs_and_vz_runner_auto_discovery_respects_precedence_and_fails_closed() {
         image_dir: Some(img_dir),
         image_pubkey: Some(pk),
         runner_path: Some(missing),
+        vsock_port: None,
     };
     let cfg = SpawnConfig {
         executable: "/bin/true".into(),
@@ -1252,6 +1259,7 @@ fn hcs_and_vz_helper_execution_propagates_truncation_and_fails_closed_on_missing
             image_dir: Some(img_dir),
             image_pubkey: Some(pk),
             runner_path: Some(helper.clone()),
+            vsock_port: None,
         };
         let vz_out = vz_backend
             .execute(&base_cfg)
@@ -1357,7 +1365,8 @@ fn gvisor_oci_spec_checked_rejects_critical_rw_roots_and_preserves_ro_over_rw_or
     ));
 
     // (b) Shallower RW parent MUST mount strictly BEFORE deeper RO child (RO-over-RW invariant),
-    // exact collisions resolve to RW, and trailing slashes / whitespace are normalized cleanly.
+    // exact collisions resolve to RO (RO-over-RW precedence), and trailing slashes / whitespace
+    // are normalized cleanly.
     let cfg = SpawnConfig {
         executable: "/bin/true".into(),
         working_dir: " /workspace/ ".into(),
@@ -1399,7 +1408,7 @@ fn gvisor_oci_spec_checked_rejects_critical_rw_roots_and_preserves_ro_over_rw_or
     assert!(ro_child_opts.contains(&"ro"));
     assert_eq!(mounts[ro_child_idx]["source"], "/workspace/readonly");
 
-    // Exact collision deduplicated to single RW mount.
+    // Exact collision deduplicated to single RO mount (RO ALWAYS wins over RW).
     let shared_mounts: Vec<_> = mounts
         .iter()
         .filter(|m| m["destination"] == "/workspace/shared")
@@ -1411,26 +1420,43 @@ fn gvisor_oci_spec_checked_rejects_critical_rw_roots_and_preserves_ro_over_rw_or
         .iter()
         .filter_map(serde_json::Value::as_str)
         .collect();
-    assert!(shared_opts.contains(&"rw"));
+    assert!(
+        shared_opts.contains(&"ro") && !shared_opts.contains(&"rw"),
+        "expected RO to win over RW for /workspace/shared, got {shared_opts:?}"
+    );
 
-    // Explicit "/tmp/" normalized to "/tmp" and deduplicated against default tmpfs (on hosts
-    // where /tmp itself is a real directory, not a macOS symlink to /private/tmp).
-    if ensure_no_symlinks_under(Path::new("/tmp")).is_ok() {
-        let tmp_cfg = SpawnConfig {
+    // Host /tmp RW bind mount MUST be rejected fail-closed (protects host temp & bundle dirs).
+    let tmp_rw_cfg = SpawnConfig {
+        executable: "/bin/true".into(),
+        rw_paths: vec!["/tmp/".into()],
+        ..Default::default()
+    };
+    assert!(matches!(
+        build_oci_config_json_checked(&tmp_rw_cfg, rootfs),
+        Err(SandboxInitError::InvalidConfig(_))
+    ));
+
+    // Host /proc, /dev, /sys (and subpaths) MUST be rejected in RO mounts as well as RW mounts.
+    for blocked_ro in [
+        "/proc",
+        "/proc/self",
+        "/dev",
+        "/dev/null",
+        "/sys",
+        "/sys/fs",
+    ] {
+        let ro_cfg = SpawnConfig {
             executable: "/bin/true".into(),
-            rw_paths: vec!["/tmp/".into()],
+            ro_paths: vec![blocked_ro.into()],
             ..Default::default()
         };
-        let tmp_spec =
-            build_oci_config_json_checked(&tmp_cfg, rootfs).expect("valid /tmp bind spec");
-        let tmp_mounts: Vec<_> = tmp_spec["mounts"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|m| m["destination"] == "/tmp")
-            .collect();
-        assert_eq!(tmp_mounts.len(), 1);
-        assert_eq!(tmp_mounts[0]["type"], "bind");
+        assert!(
+            matches!(
+                build_oci_config_json_checked(&ro_cfg, rootfs),
+                Err(SandboxInitError::InvalidConfig(_))
+            ),
+            "expected RO mount {blocked_ro:?} to fail closed"
+        );
     }
 
     // prepare_rootfs_mountpoints rejects "/" and non-absolute destinations fail-closed.
@@ -1608,5 +1634,260 @@ fn vz_and_hcs_helpers_fail_closed_on_json_error_and_forward_args_timeout() {
             .expect("HCS helper should forward --args-json and --timeout-ms");
         assert_eq!(hcs_ok.exit_code, 0);
         assert_eq!(hcs_ok.stdout, b"ARGS_OK");
+    }
+}
+
+#[test]
+fn l2_helpers_fail_closed_on_truncated_json_error_forward_cmdline_args_and_propagate_vz_port() {
+    let tmp = TempDirGuard::new("l2_s1b_reg");
+
+    // VZ custom vsock_port + macOS L2 selector propagation
+    let cfg_default = SpawnConfig::default();
+    let custom_spec = build_vz_vm_spec_with_port(&cfg_default, tmp.path(), Some(6543));
+    assert_eq!(custom_spec["socket_devices"][0]["port"], 6543);
+
+    let mac_caps = synthetic_caps(3, TIER_BIT_L0 | TIER_BIT_L1 | TIER_BIT_L2, 1);
+    let l2_cfg = L2RuntimeConfig {
+        image_dir: Some(tmp.path().join("nonexistent_vz")),
+        image_pubkey: Some([0x22u8; 32]),
+        vsock_port: Some(6543),
+    };
+    let selected_vz =
+        select_backend_for_tier_with_l2(IsolationLevel::L2, &mac_caps, Some(&l2_cfg)).unwrap();
+    assert_eq!(selected_vz.tier(), IsolationLevel::L2);
+
+    // bhyve saturating mem_size_mib + runner JSON error parser + console_sock cleanup on error
+    assert_eq!(saturating_bhyve_mem_mib(u64::MAX), u32::MAX);
+    assert_eq!(saturating_bhyve_mem_mib(0), 128);
+    assert!(parse_bhyve_runner_error_json(
+        br#"{"status":"error","code":"bhyve_start_failed","message":"vmm busy"}"#
+    )
+    .is_some());
+
+    let sock_path = tmp.path().join("bhyve_cleanup.sock");
+    fs::write(&sock_path, b"sock").unwrap();
+    let plan = BhyveBootPlan {
+        vm_name: "wl-bhyve-clean".into(),
+        vcpu_count: 1,
+        mem_size_mib: 256,
+        rootfs_path: tmp.path().join("rootfs.img"),
+        console_sock: sock_path.clone(),
+    };
+    assert!(matches!(
+        run_bhyve_helper_capped(
+            &tmp.path().join("missing-bhyve-runner"),
+            &plan,
+            &SpawnConfig {
+                executable: "/bin/true".into(),
+                isolation: IsolationLevel::L2,
+                ..Default::default()
+            }
+        ),
+        Err(SandboxInitError::IsolationUnavailable {
+            required: IsolationLevel::L2,
+            ..
+        })
+    ));
+    assert!(!sock_path.exists());
+
+    // Golden image drive-prefix & non-regular file rejection
+    assert!(matches!(
+        validate_manifest_rel_filename(tmp.path(), "C:evil.img"),
+        Err(SandboxInitError::ImageVerificationFailed(_))
+    ));
+    let dir_as_file = tmp.path().join("dir_not_file");
+    fs::create_dir_all(&dir_as_file).unwrap();
+    assert!(matches!(
+        validate_manifest_rel_filename(tmp.path(), "dir_not_file"),
+        Err(SandboxInitError::ImageVerificationFailed(_))
+    ));
+
+    // WarmPool Drop + mem_file digest verification
+    let wp_sock = tmp.path().join("wp_drop_slot");
+    fs::create_dir_all(&wp_sock).unwrap();
+    let snap = tmp.path().join("wp.snap");
+    let mem = tmp.path().join("wp.mem");
+    fs::write(&snap, b"snap").unwrap();
+    fs::write(&mem, b"mem").unwrap();
+    let snap_sha = sha256_file_hex(&snap).unwrap();
+    let mem_sha = sha256_file_hex(&mem).unwrap();
+    {
+        let mut pool = WarmPool::new(false);
+        pool.push_ready(WarmVmSlot {
+            vm_id: "vm-drop-1".into(),
+            socket_dir: wp_sock.clone(),
+            pid: None,
+            torn_down: false,
+            dirty: false,
+        });
+        assert!(matches!(
+            pool.claim_or_cleanup_verified(&snap, &snap_sha, Some((&mem, "badhash")), |_| Ok(())),
+            Err(SandboxInitError::ImageVerificationFailed(_))
+        ));
+        assert_eq!(pool.len(), 1);
+        // Verify valid mem_sha succeeds on a separate slot, leaving wp_sock for Drop.
+        let wp_sock2 = tmp.path().join("wp_claim_slot");
+        fs::create_dir_all(&wp_sock2).unwrap();
+        pool.push_ready(WarmVmSlot {
+            vm_id: "vm-claim-2".into(),
+            socket_dir: wp_sock2,
+            pid: None,
+            torn_down: false,
+            dirty: false,
+        });
+        let claimed = pool
+            .claim_or_cleanup_verified(&snap, &snap_sha, Some((&mem, &mem_sha)), |_| Ok(()))
+            .expect("valid snapshot+mem claims slot");
+        assert_eq!(claimed.vm_id, "vm-claim-2");
+    }
+    assert!(
+        !wp_sock.exists(),
+        "WarmPool Drop must clean up remaining slot"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1. Small max_output_bytes (32) STILL parses a 120-byte runner JSON error (drained up to 16 KiB).
+        let small_cap_err_helper = tmp.path().join("mock-small-cap-err.sh");
+        let small_cap_script = concat!(
+            "#!/bin/sh\n",
+            "printf '%s\\n' '{\"status\":\"error\",\"code\":\"hcs_init_failed\",\"message\":\"detailed hypervisor initialization error exceeding 32 bytes\"}' 1>&2\n",
+            "exit 1\n"
+        );
+        fs::write(&small_cap_err_helper, small_cap_script).unwrap();
+        let mut p1 = fs::metadata(&small_cap_err_helper).unwrap().permissions();
+        p1.set_mode(0o755);
+        fs::set_permissions(&small_cap_err_helper, p1).unwrap();
+
+        let tiny_cfg = SpawnConfig {
+            executable: "/bin/echo".into(),
+            isolation: IsolationLevel::L2,
+            max_output_bytes: 32,
+            timeout_ms: 3_000,
+            ..Default::default()
+        };
+        let hcs_cfg = build_hcs_uvm_config(&tiny_cfg, tmp.path());
+        let vz_spec = build_vz_vm_spec(&tiny_cfg, tmp.path());
+        assert!(matches!(
+            run_hcs_helper_capped(&small_cap_err_helper, &hcs_cfg, &tiny_cfg),
+            Err(SandboxInitError::IsolationUnavailable { ref reason, .. })
+                if reason.contains("hcs_init_failed")
+        ));
+        assert!(matches!(
+            run_vz_helper_capped(&small_cap_err_helper, &vz_spec, &tiny_cfg),
+            Err(SandboxInitError::IsolationUnavailable { ref reason, .. })
+                if reason.contains("hcs_init_failed")
+        ));
+        assert!(matches!(
+            run_bhyve_helper_capped(&small_cap_err_helper, &plan, &tiny_cfg),
+            Err(SandboxInitError::IsolationUnavailable { ref reason, .. })
+                if reason.contains("hcs_init_failed")
+        ));
+
+        // 2. Oversized (>16 KiB) JSON error starting with {"status":"error" fails closed even when truncated!
+        let huge_err_helper = tmp.path().join("mock-huge-err.sh");
+        let huge_script = concat!(
+            "#!/bin/sh\n",
+            "printf '{\"status\":\"error\",\"code\":\"huge\",\"message\":\"' 1>&2\n",
+            "i=0; while [ $i -lt 300 ]; do printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' 1>&2; i=$((i+1)); done\n",
+            "printf '\"}\\n' 1>&2\n",
+            "exit 1\n"
+        );
+        fs::write(&huge_err_helper, huge_script).unwrap();
+        let mut p2 = fs::metadata(&huge_err_helper).unwrap().permissions();
+        p2.set_mode(0o755);
+        fs::set_permissions(&huge_err_helper, p2).unwrap();
+
+        assert!(matches!(
+            run_hcs_helper_capped(&huge_err_helper, &hcs_cfg, &tiny_cfg),
+            Err(SandboxInitError::IsolationUnavailable { .. })
+        ));
+        assert!(matches!(
+            run_vz_helper_capped(&huge_err_helper, &vz_spec, &tiny_cfg),
+            Err(SandboxInitError::IsolationUnavailable { .. })
+        ));
+        assert!(matches!(
+            run_bhyve_helper_capped(&huge_err_helper, &plan, &tiny_cfg),
+            Err(SandboxInitError::IsolationUnavailable { .. })
+        ));
+
+        // 3. NUL-delimited cmdline args extracted when argv is None + bhyve capped output & sock cleanup.
+        let nul_args_helper = tmp.path().join("mock-nul-args.sh");
+        let nul_script = concat!(
+            "#!/bin/sh\n",
+            "if [ \"$5\" != \"--args-json\" ]; then exit 41; fi\n",
+            "if [ \"$6\" != '[\"-n\",\"from-nul\"]' ]; then echo \"got:$6\" 1>&2; exit 42; fi\n",
+            "printf '0123456789012345678901234567890123456789'\n"
+        );
+        fs::write(&nul_args_helper, nul_script).unwrap();
+        let mut p3 = fs::metadata(&nul_args_helper).unwrap().permissions();
+        p3.set_mode(0o755);
+        fs::set_permissions(&nul_args_helper, p3).unwrap();
+
+        let nul_cfg = SpawnConfig {
+            executable: "/bin/echo".into(),
+            argv: None,
+            cmdline: "/bin/echo\0-n\0from-nul".into(),
+            isolation: IsolationLevel::L2,
+            max_output_bytes: 16,
+            timeout_ms: 3_000,
+            ..Default::default()
+        };
+        let bhyve_sock = tmp.path().join("bhyve_ok.sock");
+        fs::write(&bhyve_sock, b"sock").unwrap();
+        let bhyve_plan = BhyveBootPlan {
+            vm_name: "wl-bhyve-ok".into(),
+            vcpu_count: 1,
+            mem_size_mib: 256,
+            rootfs_path: tmp.path().join("rootfs.img"),
+            console_sock: bhyve_sock.clone(),
+        };
+        let bhyve_out = run_bhyve_helper_capped(&nul_args_helper, &bhyve_plan, &nul_cfg)
+            .expect("bhyve helper forwards cmdline NUL args and caps output");
+        assert_eq!(bhyve_out.exit_code, 0);
+        assert_eq!(bhyve_out.stdout.len(), 16);
+        assert!(bhyve_out.stdout_truncated);
+        assert!(!bhyve_sock.exists());
+
+        let hcs_nul_out = run_hcs_helper_capped(&nul_args_helper, &hcs_cfg, &nul_cfg)
+            .expect("HCS helper forwards cmdline NUL args");
+        assert_eq!(hcs_nul_out.exit_code, 0);
+        let vz_nul_out = run_vz_helper_capped(&nul_args_helper, &vz_spec, &nul_cfg)
+            .expect("VZ helper forwards cmdline NUL args");
+        assert_eq!(vz_nul_out.exit_code, 0);
+
+        // 4. VzBackend::execute passes custom vsock_port and canonicalized image_dir into spec JSON.
+        let vz_img = tmp.path().join("vz_port_img");
+        fs::create_dir_all(&vz_img).unwrap();
+        let pk = create_signed_test_image(&vz_img, [0x93u8; 32], false);
+        let port_check_helper = tmp.path().join("mock-vz-port-check.sh");
+        fs::write(&port_check_helper, "#!/bin/sh\nprintf '%s' \"$2\"\n").unwrap();
+        let mut p4 = fs::metadata(&port_check_helper).unwrap().permissions();
+        p4.set_mode(0o755);
+        fs::set_permissions(&port_check_helper, p4).unwrap();
+
+        let vz_backend = VzBackend {
+            image_dir: Some(vz_img.clone()),
+            image_pubkey: Some(pk),
+            runner_path: Some(port_check_helper),
+            vsock_port: Some(6789),
+        };
+        let out_spec_raw = vz_backend
+            .execute(&SpawnConfig {
+                executable: "/bin/true".into(),
+                isolation: IsolationLevel::L2,
+                ..Default::default()
+            })
+            .expect("VzBackend execute echoes spec");
+        let parsed_spec: serde_json::Value =
+            serde_json::from_slice(&out_spec_raw.stdout).expect("valid echoed vz spec JSON");
+        assert_eq!(parsed_spec["socket_devices"][0]["port"], 6789);
+        let expected_canon = fs::canonicalize(&vz_img).unwrap();
+        assert_eq!(
+            parsed_spec["boot_loader"]["kernel_path"],
+            expected_canon.join("vmlinux").display().to_string()
+        );
     }
 }

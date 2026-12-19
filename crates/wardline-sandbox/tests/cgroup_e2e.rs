@@ -214,6 +214,7 @@ fn cgroup_scope_temp_root_writes_all_limits_and_procs_path() {
         pids_max: 10,
         cpu_rate_percent: 40,
         io_bps_max: Some(5_000_000),
+        io_device: Some((8, 0)),
     };
     let scope = CgroupScope::create_under(tmp.path(), limits).expect("create CgroupScope");
     let leaf = scope.leaf_dir().to_path_buf();
@@ -245,7 +246,7 @@ fn cgroup_scope_temp_root_writes_all_limits_and_procs_path() {
     );
     assert_eq!(
         fs::read_to_string(leaf.join("io.max")).unwrap().trim(),
-        "default rbps=5000000 wbps=5000000"
+        "8:0 rbps=5000000 wbps=5000000"
     );
 }
 
@@ -261,6 +262,7 @@ fn cgroup_scope_cpu_quota_edge_cases_0_1_50_100_and_above_100() {
             pids_max: 0,
             cpu_rate_percent: 0,
             io_bps_max: None,
+            io_device: None,
         },
     )
     .unwrap();
@@ -274,6 +276,7 @@ fn cgroup_scope_cpu_quota_edge_cases_0_1_50_100_and_above_100() {
             pids_max: 0,
             cpu_rate_percent: 1,
             io_bps_max: None,
+            io_device: None,
         },
     )
     .unwrap();
@@ -292,6 +295,7 @@ fn cgroup_scope_cpu_quota_edge_cases_0_1_50_100_and_above_100() {
             pids_max: 0,
             cpu_rate_percent: 100,
             io_bps_max: None,
+            io_device: None,
         },
     )
     .unwrap();
@@ -310,6 +314,7 @@ fn cgroup_scope_cpu_quota_edge_cases_0_1_50_100_and_above_100() {
             pids_max: 0,
             cpu_rate_percent: 250,
             io_bps_max: None,
+            io_device: None,
         },
     )
     .unwrap();
@@ -331,6 +336,7 @@ fn cgroup_scope_zero_memory_and_zero_pids_skip_controller_writes() {
             pids_max: 0,
             cpu_rate_percent: 0,
             io_bps_max: None,
+            io_device: None,
         },
     )
     .unwrap();
@@ -757,4 +763,125 @@ fn spawn_isolated_l0_env_sanitization_and_output_capture() {
     assert_eq!(out.status, EngineStatus::Ok, "out={out:?}");
     assert_eq!(out.exit_code, 0);
     assert!(String::from_utf8_lossy(&out.stdout).contains("ok_v3"));
+}
+
+#[test]
+fn spawn_streaming_repeated_poll_exit_returns_cached_result_and_prevents_double_reap() {
+    let tmp = TempDirGuard::new("stream_cached_exit");
+    let mut cfg = base_l0_config(tmp.path());
+    #[cfg(windows)]
+    {
+        let cmd = win_system32_exe("cmd.exe");
+        cfg.cmdline = format!("\"{cmd}\" /c exit 7");
+        cfg.executable = cmd;
+    }
+    #[cfg(unix)]
+    {
+        let sh = unix_bin(&["/bin/sh", "/usr/bin/sh"]);
+        cfg.cmdline = format!("{sh}\0-c\0exit 7");
+        cfg.argv = Some(vec![sh.clone(), "-c".into(), "exit 7".into()]);
+        cfg.executable = sh;
+    }
+
+    let mut child = spawn_streaming(&cfg).expect("spawn_streaming exit 7");
+    let original_pid = child.pid();
+    assert!(original_pid > 0);
+    let _ = child.take_stdin();
+
+    let first = child.poll_exit(3_000);
+    assert!(
+        first.exited,
+        "first poll_exit should observe exit: {first:?}"
+    );
+    assert_eq!(first.exit_code, 7);
+
+    // Repeated poll_exit calls MUST return identical cached StreamExit without double-wait4.
+    let second = child.poll_exit(0);
+    assert_eq!(second, first);
+    assert_eq!(child.pid(), original_pid);
+
+    // terminate() and Drop after reaping MUST be no-ops returning Ok (zero PID-reuse kill).
+    assert_eq!(child.terminate(), EngineStatus::Ok);
+    assert_eq!(child.poll_exit(0), first);
+}
+
+#[test]
+fn spawn_isolated_and_streaming_reject_nul_and_newline_path_injections() {
+    let tmp = TempDirGuard::new("ffi_inject");
+    let mut cfg = base_l0_config(tmp.path());
+    cfg.executable = "probe\0evil".into();
+    assert_eq!(spawn_isolated(&cfg).status, EngineStatus::InvalidArg);
+    assert!(matches!(
+        spawn_streaming(&cfg),
+        Err(wardline_sandbox::SandboxError::Engine {
+            status: EngineStatus::InvalidArg,
+            ..
+        })
+    ));
+
+    let mut cfg_nl = base_l0_config(tmp.path());
+    cfg_nl.executable = "probe".into();
+    cfg_nl.rw_paths = vec!["/allowed\n/etc".into()];
+    assert_eq!(spawn_isolated(&cfg_nl).status, EngineStatus::InvalidArg);
+    assert!(matches!(
+        spawn_streaming(&cfg_nl),
+        Err(wardline_sandbox::SandboxError::Engine {
+            status: EngineStatus::InvalidArg,
+            ..
+        })
+    ));
+
+    let mut cfg_ro_cr = base_l0_config(tmp.path());
+    cfg_ro_cr.executable = "probe".into();
+    cfg_ro_cr.ro_paths = vec!["/allowed\r/etc".into()];
+    assert_eq!(spawn_isolated(&cfg_ro_cr).status, EngineStatus::InvalidArg);
+    assert!(matches!(
+        spawn_streaming(&cfg_ro_cr),
+        Err(wardline_sandbox::SandboxError::Engine {
+            status: EngineStatus::InvalidArg,
+            ..
+        })
+    ));
+
+    // NativeEngineBackend must refuse Linux L1.5 to prevent silent downgrade to L1.
+    let linux_l15 = synthetic_caps(
+        2,
+        TIER_BIT_L0 | TIER_BIT_L1 | wardline_sandbox::TIER_BIT_L1_5,
+        0,
+    );
+    let native_l15 = NativeEngineBackend::new(IsolationLevel::L1_5);
+    assert!(matches!(
+        native_l15.honors(IsolationLevel::L1_5, &linux_l15),
+        Err(SandboxInitError::IsolationUnavailable {
+            required: IsolationLevel::L1_5,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn cgroup_scope_skips_io_max_without_device_and_enables_parent_subtree_control() {
+    let tmp = TempDirGuard::new("cg_m6");
+    fs::write(tmp.path().join("cgroup.subtree_control"), "").unwrap();
+    let scope = CgroupScope::create_under(
+        tmp.path(),
+        CgroupLimits {
+            memory_max_bytes: 64 * 1024 * 1024,
+            pids_max: 4,
+            cpu_rate_percent: 20,
+            io_bps_max: Some(1_000_000),
+            io_device: None,
+        },
+    )
+    .expect("create CgroupScope");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("cgroup.subtree_control"))
+            .unwrap()
+            .trim(),
+        "+memory +pids +cpu"
+    );
+    assert!(
+        !scope.leaf_dir().join("io.max").exists(),
+        "io.max must not be written with invalid 'default ...' syntax when io_device is None"
+    );
 }

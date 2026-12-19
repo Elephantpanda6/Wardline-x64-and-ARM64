@@ -50,9 +50,6 @@ pub struct NativeEngineBackend {
     pub allow_degraded_linux_l1: bool,
     #[cfg(target_os = "linux")]
     #[serde(skip)]
-    active_cgroup: Arc<Mutex<Option<CgroupScope>>>,
-    #[cfg(target_os = "linux")]
-    #[serde(skip)]
     last_cgroup_telemetry: Arc<Mutex<Option<String>>>,
 }
 
@@ -61,8 +58,6 @@ impl NativeEngineBackend {
         Self {
             target_tier,
             allow_degraded_linux_l1: false,
-            #[cfg(target_os = "linux")]
-            active_cgroup: Arc::new(Mutex::new(None)),
             #[cfg(target_os = "linux")]
             last_cgroup_telemetry: Arc::new(Mutex::new(None)),
         }
@@ -86,42 +81,47 @@ impl NativeEngineBackend {
         &self,
         cfg: &SpawnConfig,
         caps: &HostCapabilitiesRaw,
-    ) -> (String, Option<String>) {
-        if let Ok(mut guard) = self.active_cgroup.lock() {
-            *guard = None;
+    ) -> (String, Option<String>, Option<CgroupScope>) {
+        if let Some(ref existing) = cfg.cgroup_procs_path {
+            let telemetry = format!("cgroup_v2=external(procs={existing})");
+            if let Ok(mut tguard) = self.last_cgroup_telemetry.lock() {
+                *tguard = Some(telemetry.clone());
+            }
+            return (telemetry, None, None);
         }
         let limits = CgroupLimits::from_spawn_config(cfg);
-        let (telemetry, procs_path) = if is_cgroup_v2_available() || caps.cgroup_v2_available != 0 {
-            if let Some(scope) = try_create_in_writable_slice(limits) {
-                let leaf = scope.leaf_dir().display().to_string();
-                let procs = scope.procs_path().to_string_lossy().into_owned();
-                if let Ok(mut guard) = self.active_cgroup.lock() {
-                    *guard = Some(scope);
+        let (telemetry, procs_path, scope) =
+            if is_cgroup_v2_available() || caps.cgroup_v2_available != 0 {
+                if let Some(scope) = try_create_in_writable_slice(limits) {
+                    let leaf = scope.leaf_dir().display().to_string();
+                    let procs = scope.procs_path().to_string_lossy().into_owned();
+                    (
+                        format!(
+                            "cgroup_v2=attached(leaf={leaf},memory_max={},pids_max={},cpu_pct={})",
+                            limits.memory_max_bytes, limits.pids_max, limits.cpu_rate_percent
+                        ),
+                        Some(procs),
+                        Some(scope),
+                    )
+                } else {
+                    (
+                        "cgroup_v2=delegation_unavailable(enforcing=landlock+seccomp+rlimit)"
+                            .to_string(),
+                        None,
+                        None,
+                    )
                 }
-                (
-                    format!(
-                        "cgroup_v2=attached(leaf={leaf},memory_max={},pids_max={},cpu_pct={})",
-                        limits.memory_max_bytes, limits.pids_max, limits.cpu_rate_percent
-                    ),
-                    Some(procs),
-                )
             } else {
                 (
-                    "cgroup_v2=delegation_unavailable(enforcing=landlock+seccomp+rlimit)"
-                        .to_string(),
+                    "cgroup_v2=unavailable(enforcing=landlock+seccomp+rlimit)".to_string(),
+                    None,
                     None,
                 )
-            }
-        } else {
-            (
-                "cgroup_v2=unavailable(enforcing=landlock+seccomp+rlimit)".to_string(),
-                None,
-            )
-        };
+            };
         if let Ok(mut tguard) = self.last_cgroup_telemetry.lock() {
             *tguard = Some(telemetry.clone());
         }
-        (telemetry, procs_path)
+        (telemetry, procs_path, scope)
     }
 }
 
@@ -145,6 +145,14 @@ impl IsolationBackend for NativeEngineBackend {
                     "backend tier {:?} is weaker than required {:?}",
                     self.target_tier, required
                 ),
+            });
+        }
+        if required == IsolationLevel::L1_5 && caps.os_kind == 2 {
+            return Err(SandboxInitError::IsolationUnavailable {
+                required,
+                reason:
+                    "Linux L1.5 requires GvisorBackend (runsc); NativeEngineBackend cannot honor L1.5 on Linux"
+                        .into(),
             });
         }
         if required == IsolationLevel::L2 {
@@ -187,7 +195,7 @@ impl IsolationBackend for NativeEngineBackend {
 
         #[cfg(target_os = "linux")]
         {
-            let (cgroup_telemetry, procs_path) = self.provision_linux_cgroup(cfg, &caps);
+            let (cgroup_telemetry, procs_path, _cg_guard) = self.provision_linux_cgroup(cfg, &caps);
             let mut eff_cfg = cfg.clone();
             if self.allow_degraded_linux_l1 {
                 eff_cfg.require_userns = false;
@@ -209,12 +217,7 @@ impl IsolationBackend for NativeEngineBackend {
         }
     }
 
-    fn teardown(&mut self) {
-        #[cfg(target_os = "linux")]
-        if let Ok(mut guard) = self.active_cgroup.lock() {
-            *guard = None;
-        }
-    }
+    fn teardown(&mut self) {}
 }
 
 #[derive(Debug, Clone, Default)]
@@ -259,7 +262,7 @@ pub fn select_backend_for_tier_configured(
         }
         IsolationLevel::L1_5 => {
             if caps.os_kind == 2 {
-                let b = GvisorBackend::default();
+                let b = GvisorBackend;
                 b.honors(IsolationLevel::L1_5, caps)?;
                 Ok(Box::new(b))
             } else {
@@ -293,6 +296,7 @@ pub fn select_backend_for_tier_configured(
                 if let Some(cfg) = l2 {
                     b.image_dir = cfg.image_dir.clone();
                     b.image_pubkey = cfg.image_pubkey;
+                    b.vsock_port = cfg.vsock_port;
                 }
                 b.honors(IsolationLevel::L2, caps)?;
                 Ok(Box::new(b))
@@ -474,9 +478,36 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn native_engine_backend_rejects_linux_l1_5_to_prevent_silent_downgrade() {
+        let linux_l15 = fake_caps(
+            2,
+            crate::TIER_BIT_L0 | crate::TIER_BIT_L1 | crate::TIER_BIT_L1_5,
+        );
+        let native = NativeEngineBackend::new(IsolationLevel::L1_5);
+        assert!(matches!(
+            native.honors(IsolationLevel::L1_5, &linux_l15),
+            Err(SandboxInitError::IsolationUnavailable {
+                required: IsolationLevel::L1_5,
+                ref reason,
+            }) if reason.contains("GvisorBackend")
+        ));
+
+        // Non-Linux L1.5 (e.g., Windows LPAC) remains honored by NativeEngineBackend.
+        let win_l15 = fake_caps(
+            1,
+            crate::TIER_BIT_L0 | crate::TIER_BIT_L1 | crate::TIER_BIT_L1_5,
+        );
+        assert!(native.honors(IsolationLevel::L1_5, &win_l15).is_ok());
+
+        // Selector dispatches Linux L1.5 to GvisorBackend (not NativeEngineBackend).
+        let selected = select_backend_for_tier(IsolationLevel::L1_5, &linux_l15).unwrap();
+        assert_eq!(selected.tier(), IsolationLevel::L1_5);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
-    fn linux_native_backend_records_cgroup_telemetry_and_teardown_cleans_up() {
+    fn linux_native_backend_provisions_per_call_raii_cgroup_and_skips_when_external_procs_set() {
         let sim_root = std::env::temp_dir().join(format!(
             "wardline_driver_cg_{}_{}",
             std::process::id(),
@@ -492,23 +523,29 @@ mod tests {
         let limits = CgroupLimits::from_spawn_config(&cfg);
         let scope = CgroupScope::create_under(&sim_root, limits).unwrap();
         let leaf = scope.leaf_dir().to_path_buf();
-
-        let mut backend = NativeEngineBackend::new(IsolationLevel::L1);
-        *backend.active_cgroup.lock().unwrap() = Some(scope);
         let _ = std::fs::remove_file(leaf.join("memory.max"));
         let _ = std::fs::remove_file(leaf.join("memory.swap.max"));
         let _ = std::fs::remove_file(leaf.join("memory.oom.group"));
         let _ = std::fs::remove_file(leaf.join("pids.max"));
         let _ = std::fs::remove_file(leaf.join("cpu.max"));
-        backend.teardown();
+        drop(scope);
         let _ = std::fs::remove_file(leaf.join("cgroup.kill"));
         let _ = std::fs::remove_dir(&leaf);
         assert!(!leaf.exists());
 
+        let backend = NativeEngineBackend::new(IsolationLevel::L1);
         let caps = fake_caps(2, crate::TIER_BIT_L0 | crate::TIER_BIT_L1);
-        let (tel, _) = backend.provision_linux_cgroup(&cfg, &caps);
+        let (tel, _, _guard) = backend.provision_linux_cgroup(&cfg, &caps);
         assert!(tel.contains("cgroup_v2="));
         assert!(backend.last_cgroup_telemetry().is_some());
+
+        // When cfg.cgroup_procs_path is already provided, provision_linux_cgroup skips creation.
+        let mut ext_cfg = cfg.clone();
+        ext_cfg.cgroup_procs_path = Some("/sys/fs/cgroup/external/cgroup.procs".into());
+        let (ext_tel, ext_procs, ext_scope) = backend.provision_linux_cgroup(&ext_cfg, &caps);
+        assert!(ext_tel.contains("cgroup_v2=external"));
+        assert!(ext_procs.is_none());
+        assert!(ext_scope.is_none());
 
         let _ = std::fs::remove_dir_all(&sim_root);
     }

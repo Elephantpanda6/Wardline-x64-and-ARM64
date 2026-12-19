@@ -11,7 +11,8 @@ mod impl_ipc {
 
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_MORE_DATA,
-        ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+        WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Storage::FileSystem::{FlushFileBuffers, ReadFile, WriteFile};
     use windows_sys::Win32::System::Pipes::{
@@ -20,11 +21,11 @@ mod impl_ipc {
     use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
     use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
-    struct OwnedWinHandle(HANDLE);
+    pub(super) struct OwnedWinHandle(pub(super) HANDLE);
 
     impl Drop for OwnedWinHandle {
         fn drop(&mut self) {
-            if !self.0.is_null() {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
                 unsafe {
                     let _ = CloseHandle(self.0);
                 }
@@ -191,12 +192,24 @@ mod impl_ipc {
             let mut written: u32 = 0;
             let ok = unsafe { WriteFile(pipe, buf[offset..].as_ptr(), rem, &mut written, &mut ov) };
             if ok != 0 {
+                if written == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "pipe write completed with 0 bytes transferred",
+                    ));
+                }
                 offset += written as usize;
                 continue;
             }
             let err = unsafe { GetLastError() };
             if err == ERROR_IO_PENDING {
                 let sent = wait_overlapped_or_stop(pipe, event, &mut ov, stop)?;
+                if sent == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "overlapped pipe write completed with 0 bytes transferred",
+                    ));
+                }
                 offset += sent as usize;
             } else {
                 return Err(io::Error::from_raw_os_error(err as i32));
@@ -327,13 +340,16 @@ mod impl_ipc {
 #[cfg(unix)]
 mod impl_ipc {
     use std::io::{self, Read, Write};
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
     use std::os::unix::io::AsRawFd;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, MutexGuard};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
+
+    const CLIENT_IO_POLL: Duration = Duration::from_millis(200);
+    const CLIENT_IO_DEADLINE: Duration = Duration::from_secs(30);
 
     static BIND_UMASK_LOCK: Mutex<()> = Mutex::new(());
 
@@ -361,6 +377,163 @@ mod impl_ipc {
                 let _ = libc::umask(self.prev);
             }
         }
+    }
+
+    struct SocketCleanupGuard<'a>(&'a Path);
+
+    impl Drop for SocketCleanupGuard<'_> {
+        fn drop(&mut self) {
+            if let Ok(meta) = self.0.symlink_metadata() {
+                if meta.file_type().is_socket() {
+                    let _ = std::fs::remove_file(self.0);
+                }
+            }
+        }
+    }
+
+    pub(super) fn verify_or_create_private_ipc_dir(
+        parent: &Path,
+        allow_sticky_system_tmp: bool,
+    ) -> io::Result<()> {
+        match std::fs::symlink_metadata(parent) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)?;
+            }
+            Err(e) => return Err(e),
+        }
+
+        let meta = std::fs::symlink_metadata(parent)?;
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("IPC directory '{}' must not be a symlink", parent.display()),
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("IPC parent '{}' is not a directory", parent.display()),
+            ));
+        }
+
+        let mode = meta.permissions().mode();
+        let my_uid = unsafe { libc::geteuid() };
+        let is_sticky_system_tmp = allow_sticky_system_tmp
+            && (mode & 0o1000) != 0
+            && (parent == Path::new("/tmp") || parent == std::env::temp_dir().as_path());
+        if !is_sticky_system_tmp {
+            if meta.uid() != my_uid {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "IPC directory '{}' owned by uid {} (expected {my_uid})",
+                        parent.display(),
+                        meta.uid()
+                    ),
+                ));
+            }
+            if (mode & 0o077) != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "IPC directory '{}' must be owner-only (mode {:o})",
+                        parent.display(),
+                        mode & 0o777
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn read_exact_with_stop(
+        stream: &mut UnixStream,
+        buf: &mut [u8],
+        stop: &AtomicBool,
+        deadline: Duration,
+    ) -> io::Result<()> {
+        let start = Instant::now();
+        let mut offset = 0usize;
+        while offset < buf.len() {
+            if stop.load(Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "server shutdown requested",
+                ));
+            }
+            match stream.read(&mut buf[offset..]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "client closed unix socket",
+                    ));
+                }
+                Ok(n) => offset += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if start.elapsed() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "client read deadline exceeded",
+                        ));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn write_all_with_stop(
+        stream: &mut UnixStream,
+        buf: &[u8],
+        stop: &AtomicBool,
+        deadline: Duration,
+    ) -> io::Result<()> {
+        let start = Instant::now();
+        let mut offset = 0usize;
+        while offset < buf.len() {
+            if stop.load(Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "server shutdown requested",
+                ));
+            }
+            match stream.write(&buf[offset..]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "unix socket write returned 0 bytes",
+                    ));
+                }
+                Ok(n) => offset += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if start.elapsed() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "client write deadline exceeded",
+                        ));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 
     fn verify_peer_uid(stream: &UnixStream) -> io::Result<()> {
@@ -430,26 +603,39 @@ mod impl_ipc {
     {
         let sock_path = Path::new(sock_path_str);
         if let Some(parent) = sock_path.parent() {
-            if !parent.as_os_str().is_empty() && !parent.exists() {
-                std::fs::create_dir_all(parent)?;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            if !parent.as_os_str().is_empty() {
+                verify_or_create_private_ipc_dir(parent, true)?;
             }
         }
 
-        if let Ok(meta) = sock_path.symlink_metadata() {
-            if meta.file_type().is_symlink() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("refusing symlink at unix socket path '{sock_path_str}'"),
-                ));
+        match sock_path.symlink_metadata() {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("refusing symlink at unix socket path '{sock_path_str}'"),
+                    ));
+                }
+                if !meta.file_type().is_socket() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "refusing to overwrite non-socket file at unix socket path '{sock_path_str}'"
+                        ),
+                    ));
+                }
+                if UnixStream::connect(sock_path).is_ok() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        format!(
+                            "socket '{sock_path_str}' is already owned by an active guard daemon"
+                        ),
+                    ));
+                }
+                std::fs::remove_file(sock_path)?;
             }
-            if UnixStream::connect(sock_path).is_ok() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AddrInUse,
-                    format!("socket '{sock_path_str}' is already owned by an active guard daemon"),
-                ));
-            }
-            std::fs::remove_file(sock_path)?;
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
 
         // Hold umask(0o077) across bind() so the socket inode has zero group/other permissions from creation.
@@ -457,6 +643,7 @@ mod impl_ipc {
             let _umask = UmaskGuard::acquire_077();
             UnixListener::bind(sock_path)?
         };
+        let _sock_cleanup = SocketCleanupGuard(sock_path);
         std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
 
@@ -479,20 +666,19 @@ mod impl_ipc {
                     continue;
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => {
-                    let _ = std::fs::remove_file(sock_path);
-                    return Err(e);
-                }
+                Err(e) => return Err(e),
             };
 
             let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(CLIENT_IO_POLL));
+            let _ = stream.set_write_timeout(Some(CLIENT_IO_POLL));
             if verify_peer_uid(&stream).is_err() {
                 continue;
             }
 
-            loop {
+            while !stop.load(Ordering::Acquire) {
                 let mut hdr = [0u8; 4];
-                if stream.read_exact(&mut hdr).is_err() {
+                if read_exact_with_stop(&mut stream, &mut hdr, stop, CLIENT_IO_DEADLINE).is_err() {
                     break;
                 }
 
@@ -502,20 +688,24 @@ mod impl_ipc {
                     on_invalid_len(len).map_err(io::Error::other)?
                 } else {
                     let mut payload = vec![0u8; len];
-                    if stream.read_exact(&mut payload).is_err() {
+                    if read_exact_with_stop(&mut stream, &mut payload, stop, CLIENT_IO_DEADLINE)
+                        .is_err()
+                    {
                         break;
                     }
                     on_payload(&payload).map_err(io::Error::other)?
                 };
 
-                if stream.write_all(&wire).is_err() || stream.flush().is_err() || invalid_len {
+                if write_all_with_stop(&mut stream, &wire, stop, CLIENT_IO_DEADLINE).is_err()
+                    || stream.flush().is_err()
+                    || invalid_len
+                {
                     break;
                 }
             }
             served += 1;
         }
 
-        let _ = std::fs::remove_file(sock_path);
         Ok(())
     }
 
@@ -583,7 +773,6 @@ pub fn default_ipc_endpoint() -> String {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         use std::path::PathBuf;
 
         let path = match std::env::var("XDG_RUNTIME_DIR") {
@@ -596,9 +785,9 @@ pub fn default_ipc_endpoint() -> String {
             }
         };
         if let Some(parent) = path.parent() {
-            if std::fs::create_dir_all(parent).is_ok() {
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-            }
+            // Never chmod a pre-existing potentially squatted/symlinked directory; only create
+            // with 0o700 if missing and verify strict owner-only directory invariants.
+            let _ = impl_ipc::verify_or_create_private_ipc_dir(parent, false);
         }
         path.to_string_lossy().into_owned()
     }
@@ -657,8 +846,9 @@ where
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
-    use std::sync::atomic::AtomicBool;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
     #[test]
@@ -669,7 +859,7 @@ mod tests {
             std::process::id(),
             short_id
         ));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let sock = dir.join("g.sock");
         let sock_str = sock.to_string_lossy().into_owned();
 
@@ -712,7 +902,136 @@ mod tests {
         drop(client);
 
         handle.join().unwrap();
+        assert!(
+            !sock.exists(),
+            "socket file must be cleaned up on server exit"
+        );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uds_server_rejects_squatted_parent_dir_and_non_socket_file() {
+        let short_id = (uuid::Uuid::new_v4().as_u128() & 0xffff_ffff) as u32;
+        let root = std::path::PathBuf::from("/tmp").join(format!(
+            "wl_ipc_sq_{}_{:08x}",
+            std::process::id(),
+            short_id
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+
+        let stop = AtomicBool::new(false);
+
+        // 1. World-readable (0755) parent dir MUST fail closed.
+        let wide_dir = root.join("wide");
+        std::fs::DirBuilder::new()
+            .mode(0o755)
+            .create(&wide_dir)
+            .unwrap();
+        std::fs::set_permissions(&wide_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let wide_err = serve_unix_uds(
+            &wide_dir.join("g.sock").to_string_lossy(),
+            4096,
+            &stop,
+            Some(1),
+            None,
+            |_| Ok(Vec::new()),
+            |_| Ok(Vec::new()),
+        )
+        .expect_err("0755 parent must be rejected");
+        assert_eq!(wide_err.kind(), io::ErrorKind::PermissionDenied);
+
+        // 2. Symlink parent dir MUST fail closed.
+        let priv_dir = root.join("priv");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&priv_dir)
+            .unwrap();
+        let sym_dir = root.join("sym_parent");
+        std::os::unix::fs::symlink(&priv_dir, &sym_dir).unwrap();
+        let sym_err = serve_unix_uds(
+            &sym_dir.join("g.sock").to_string_lossy(),
+            4096,
+            &stop,
+            Some(1),
+            None,
+            |_| Ok(Vec::new()),
+            |_| Ok(Vec::new()),
+        )
+        .expect_err("symlink parent must be rejected");
+        assert_eq!(sym_err.kind(), io::ErrorKind::PermissionDenied);
+
+        // 3. Existing regular file at socket path MUST be rejected without unlinking it!
+        let regular_file = priv_dir.join("precious.txt");
+        std::fs::write(&regular_file, b"do-not-delete").unwrap();
+        let file_err = serve_unix_uds(
+            &regular_file.to_string_lossy(),
+            4096,
+            &stop,
+            Some(1),
+            None,
+            |_| Ok(Vec::new()),
+            |_| Ok(Vec::new()),
+        )
+        .expect_err("non-socket file must be rejected");
+        assert_eq!(file_err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read(&regular_file).unwrap(), b"do-not-delete");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn uds_server_honors_stop_while_client_is_idle_and_drops_socket() {
+        let short_id = (uuid::Uuid::new_v4().as_u128() & 0xffff_ffff) as u32;
+        let dir = std::path::PathBuf::from("/tmp").join(format!(
+            "wl_ipc_stop_{}_{:08x}",
+            std::process::id(),
+            short_id
+        ));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let sock = dir.join("g.sock");
+        let sock_str = sock.to_string_lossy().into_owned();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let srv_path = sock_str.clone();
+        let handle = std::thread::spawn(move || {
+            serve_unix_uds(
+                &srv_path,
+                4096,
+                &stop_srv,
+                None,
+                Some(tx),
+                |_| Ok(Vec::new()),
+                |_| Ok(Vec::new()),
+            )
+            .unwrap();
+        });
+
+        rx.recv().unwrap();
+        // Connect an idle client that never sends any bytes, then signal stop.
+        let _idle_client = UnixStream::connect(&sock).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        stop.store(true, Ordering::Release);
+
+        handle.join().unwrap();
+        assert!(!sock.exists(), "RAII guard must remove socket on stop");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod win_tests {
+    use super::impl_ipc::OwnedWinHandle;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+
+    #[test]
+    fn owned_win_handle_ignores_null_and_invalid_handle_value_on_drop() {
+        drop(OwnedWinHandle(std::ptr::null_mut()));
+        drop(OwnedWinHandle(INVALID_HANDLE_VALUE));
     }
 }
 

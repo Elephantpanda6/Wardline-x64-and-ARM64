@@ -267,15 +267,61 @@ fn setupChildIdMaps(pid: c.pid_t, uid: u32, gid: u32) bool {
 
     const uid_path = formatProcPathZ(&path_buf, "/proc/{d}/uid_map", .{pid}) orelse return false;
     var ubuf: [64]u8 = undefined;
-    const uline = std.fmt.bufPrint(&ubuf, "0 {d} 1\n", .{uid}) catch return false;
+    const uline = std.fmt.bufPrint(&ubuf, "{d} {d} 1\n", .{ uid, uid }) catch return false;
     if (!writeProcFile(uid_path, uline)) return false;
 
     const gid_path = formatProcPathZ(&path_buf, "/proc/{d}/gid_map", .{pid}) orelse return false;
     var gbuf: [64]u8 = undefined;
-    const gline = std.fmt.bufPrint(&gbuf, "0 {d} 1\n", .{gid}) catch return false;
+    const gline = std.fmt.bufPrint(&gbuf, "{d} {d} 1\n", .{ gid, gid }) catch return false;
     if (!writeProcFile(gid_path, gline)) return false;
 
     return true;
+}
+
+const LINUX_CAPABILITY_VERSION_3: u32 = 0x20080522;
+
+const CapUserHeader = extern struct {
+    version: u32,
+    pid: i32,
+};
+
+const CapUserData = extern struct {
+    effective: u32,
+    permitted: u32,
+    inheritable: u32,
+};
+
+fn dropAllCapabilities() px.PreExecResult {
+    const PR_CAPBSET_DROP: i32 = @intFromEnum(linux.PR.CAPBSET_DROP);
+    const PR_CAP_AMBIENT: i32 = 47;
+    const PR_CAP_AMBIENT_CLEAR_ALL: usize = 4;
+    _ = linux.prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
+
+    var cap: usize = 0;
+    while (cap < 64) : (cap += 1) {
+        const rc = linux.prctl(PR_CAPBSET_DROP, cap, 0, 0, 0);
+        const s: isize = @bitCast(rc);
+        if (s < 0 and linux.errno(rc) == .INVAL) break;
+    }
+
+    var hdr = CapUserHeader{
+        .version = LINUX_CAPABILITY_VERSION_3,
+        .pid = 0,
+    };
+    const zero_data = [2]CapUserData{
+        .{ .effective = 0, .permitted = 0, .inheritable = 0 },
+        .{ .effective = 0, .permitted = 0, .inheritable = 0 },
+    };
+    const rc_cap = linux.syscall2(.capset, @intFromPtr(&hdr), @intFromPtr(&zero_data));
+    const s_cap: isize = @bitCast(rc_cap);
+    if (s_cap < 0) {
+        return .{
+            .status = .appcontainer,
+            .errno_val = @intCast(-s_cap),
+            .detail = "capset(0) failed dropping capabilities before execve",
+        };
+    }
+    return .{};
 }
 
 fn probeNamespaceStackReal() bool {
@@ -663,11 +709,24 @@ fn collectSyscalls(comptime SysEnum: type, comptime names: []const []const u8) [
     };
 }
 
+const CLONE_NS_FLAGS: u32 = linux.CLONE.NEWUSER |
+    linux.CLONE.NEWNS |
+    linux.CLONE.NEWNET |
+    linux.CLONE.NEWPID |
+    linux.CLONE.NEWIPC |
+    linux.CLONE.NEWUTS |
+    linux.CLONE.NEWCGROUP;
+
+const SECCOMP_ARG0_LO_OFFSET: u32 = @offsetOf(linux.SECCOMP.data, "arg0") +
+    if (builtin.cpu.arch.endian() == .big) @as(u32, 4) else @as(u32, 0);
+
 fn seccompFilterLenFor(comptime SysEnum: type) usize {
     return comptime blk: {
         const eperm_nrs = collectSyscalls(SysEnum, &CANDIDATE_DENIED_SYSCALL_NAMES);
         const eacces_nrs = collectSyscalls(SysEnum, &CANDIDATE_DENIED_SOCKET_SYSCALL_NAMES);
-        break :blk 5 + eperm_nrs.len + eacces_nrs.len + 4;
+        const clone3_insns: usize = if (@hasField(SysEnum, "clone3")) 1 else 0;
+        const clone_insns: usize = if (@hasField(SysEnum, "clone")) 3 else 0;
+        break :blk 5 + eperm_nrs.len + eacces_nrs.len + clone3_insns + clone_insns + 5;
     };
 }
 
@@ -678,6 +737,7 @@ pub fn buildSeccompFilterFor(comptime SysEnum: type, arch_const: u32) [seccompFi
     const BPF_JMP: u16 = 0x05;
     const BPF_JEQ: u16 = 0x10;
     const BPF_JGE: u16 = 0x30;
+    const BPF_JSET: u16 = 0x40;
     const BPF_K: u16 = 0x00;
     const BPF_RET: u16 = 0x06;
 
@@ -688,16 +748,22 @@ pub fn buildSeccompFilterFor(comptime SysEnum: type, arch_const: u32) [seccompFi
     const ret_allow: u32 = linux.SECCOMP.RET.ALLOW;
     const ret_eacces: u32 = linux.SECCOMP.RET.ERRNO | 13;
     const ret_eperm: u32 = linux.SECCOMP.RET.ERRNO | 1;
+    const ret_enosys: u32 = linux.SECCOMP.RET.ERRNO | 38;
 
     const eperm_nrs = comptime collectSyscalls(SysEnum, &CANDIDATE_DENIED_SYSCALL_NAMES);
     const eacces_nrs = comptime collectSyscalls(SysEnum, &CANDIDATE_DENIED_SOCKET_SYSCALL_NAMES);
+    const has_clone3 = comptime @hasField(SysEnum, "clone3");
+    const has_clone = comptime @hasField(SysEnum, "clone");
     const n = eperm_nrs.len;
     const m = eacces_nrs.len;
-    const ret_base = 5 + n + m;
+    const clone3_start = 5 + n + m;
+    const clone_start = clone3_start + (if (has_clone3) @as(usize, 1) else 0);
+    const ret_base = clone_start + (if (has_clone) @as(usize, 3) else 0);
     const allow_idx = ret_base + 0;
     const eperm_idx = ret_base + 1;
     const eacces_idx = ret_base + 2;
-    const kill_idx = ret_base + 3;
+    const enosys_idx = ret_base + 3;
+    const kill_idx = ret_base + 4;
 
     var f: [seccompFilterLenFor(SysEnum)]SockFilter = undefined;
     f[0] = bpfStmt(BPF_LD | BPF_W | BPF_ABS, off_arch);
@@ -732,9 +798,35 @@ pub fn buildSeccompFilterFor(comptime SysEnum: type, arch_const: u32) [seccompFi
         );
     }
 
+    // Deny clone3 with ENOSYS so glibc/musl threads cleanly fall back to clone(2).
+    if (comptime has_clone3) {
+        const clone3_nr: u32 = @intCast(@intFromEnum(@field(SysEnum, "clone3")));
+        f[clone3_start] = bpfJump(
+            BPF_JMP | BPF_JEQ | BPF_K,
+            clone3_nr,
+            @intCast(enosys_idx - (clone3_start + 1)),
+            0,
+        );
+    }
+
+    // Inspect clone(flags, ...) arg0 (low 32 bits): deny namespace creation flags with EPERM
+    // while allowing ordinary thread/fork clones.
+    if (comptime has_clone) {
+        const clone_nr: u32 = @intCast(@intFromEnum(@field(SysEnum, "clone")));
+        f[clone_start + 0] = bpfJump(BPF_JMP | BPF_JEQ | BPF_K, clone_nr, 0, 2);
+        f[clone_start + 1] = bpfStmt(BPF_LD | BPF_W | BPF_ABS, SECCOMP_ARG0_LO_OFFSET);
+        f[clone_start + 2] = bpfJump(
+            BPF_JMP | BPF_JSET | BPF_K,
+            CLONE_NS_FLAGS,
+            @intCast(eperm_idx - (clone_start + 3)),
+            0,
+        );
+    }
+
     f[allow_idx] = bpfStmt(BPF_RET | BPF_K, ret_allow);
     f[eperm_idx] = bpfStmt(BPF_RET | BPF_K, ret_eperm);
     f[eacces_idx] = bpfStmt(BPF_RET | BPF_K, ret_eacces);
+    f[enosys_idx] = bpfStmt(BPF_RET | BPF_K, ret_enosys);
     f[kill_idx] = bpfStmt(BPF_RET | BPF_K, ret_kill);
     return f;
 }
@@ -746,14 +838,13 @@ pub fn buildSeccompFilter(arch_const: u32) [seccompFilterLenFor(linux.SYS)]SockF
 fn evalBpfFilterForTest(filter: []const SockFilter, arch: u32, nr: u32, arg0: u32) u32 {
     const off_arch: u32 = @offsetOf(linux.SECCOMP.data, "arch");
     const off_nr: u32 = @offsetOf(linux.SECCOMP.data, "nr");
-    const off_arg0: u32 = @offsetOf(linux.SECCOMP.data, "arg0");
     var acc: u32 = 0;
     var pc: usize = 0;
     while (pc < filter.len) {
         const insn = filter[pc];
         switch (insn.code) {
             0x20 => { // BPF_LD | BPF_W | BPF_ABS
-                acc = if (insn.k == off_arch) arch else if (insn.k == off_nr) nr else if (insn.k == off_arg0) arg0 else 0;
+                acc = if (insn.k == off_arch) arch else if (insn.k == off_nr) nr else if (insn.k == SECCOMP_ARG0_LO_OFFSET) arg0 else 0;
                 pc += 1;
             },
             0x15 => { // BPF_JMP | BPF_JEQ | BPF_K
@@ -762,6 +853,10 @@ fn evalBpfFilterForTest(filter: []const SockFilter, arch: u32, nr: u32, arg0: u3
             },
             0x35 => { // BPF_JMP | BPF_JGE | BPF_K
                 const delta: usize = if (acc >= insn.k) insn.jt else insn.jf;
+                pc += 1 + delta;
+            },
+            0x45 => { // BPF_JMP | BPF_JSET | BPF_K
+                const delta: usize = if ((acc & insn.k) != 0) insn.jt else insn.jf;
                 pc += 1 + delta;
             },
             0x06 => return insn.k, // BPF_RET | BPF_K
@@ -840,6 +935,11 @@ fn linuxPreExec(
 
     const ll_res = applyLandlock(ctx);
     if (ll_res.status != .ok) return ll_res;
+
+    if (ctx.parent_uid == 0 or c.geteuid() == 0 or ctx.in_userns) {
+        const cap_res = dropAllCapabilities();
+        if (cap_res.status != .ok) return cap_res;
+    }
 
     const sc_res = applySeccomp();
     if (sc_res.status != .ok) return sc_res;
@@ -978,6 +1078,13 @@ export fn wl_spawn_isolated(
     if (!common.validateSpawnReq(req, io, res)) {
         return res.status_code;
     }
+    if (req.isolation_level == @intFromEnum(common.WlIsolationLevel.l1_5_hardened)) {
+        res.* = std.mem.zeroes(common.WlSpawnResult);
+        res.struct_size = @sizeOf(common.WlSpawnResult);
+        common.writeDetail(io, res, "Linux L1.5 hardened isolation requires gVisor (runsc) backend");
+        res.status_code = @intFromEnum(common.WlStatusCode.isolation_unavailable);
+        return res.status_code;
+    }
 
     const exe_slice = if (req.executable_utf8) |p| p[0..req.executable_len] else "";
     const bin_info = px.inspectExecutableOnDisk(exe_slice);
@@ -1005,6 +1112,13 @@ export fn wl_spawn_streaming(
     const req = req_opt orelse return @intFromEnum(common.WlStatusCode.invalid_arg);
     const out_handle = out_handle_opt orelse return @intFromEnum(common.WlStatusCode.invalid_arg);
     if (!common.validateStreamReq(req, out_handle, detail_ptr, detail_cap, out_detail_len)) {
+        return out_handle.status_code;
+    }
+    if (req.isolation_level == @intFromEnum(common.WlIsolationLevel.l1_5_hardened)) {
+        out_handle.* = std.mem.zeroes(common.WlStreamHandle);
+        out_handle.struct_size = @sizeOf(common.WlStreamHandle);
+        out_handle.status_code = @intFromEnum(common.WlStatusCode.isolation_unavailable);
+        common.writeDetailBuf(detail_ptr, detail_cap, out_detail_len, "Linux L1.5 hardened isolation requires gVisor (runsc) backend");
         return out_handle.status_code;
     }
 
@@ -1094,6 +1208,8 @@ fn sweepSeccompArchTest(comptime SysEnum: type, arch_const: u32, foreign_arch: u
     const mount_nr: u32 = @intCast(@intFromEnum(@field(SysEnum, "mount")));
     const uring_nr: u32 = @intCast(@intFromEnum(@field(SysEnum, "io_uring_setup")));
     const bpf_nr: u32 = @intCast(@intFromEnum(@field(SysEnum, "bpf")));
+    const clone_nr: u32 = @intCast(@intFromEnum(@field(SysEnum, "clone")));
+    const clone3_nr: u32 = @intCast(@intFromEnum(@field(SysEnum, "clone3")));
 
     // Foreign arch and x32 ABI syscalls MUST be killed immediately.
     try std.testing.expectEqual(linux.SECCOMP.RET.KILL_PROCESS, evalBpfFilterForTest(&f, 0xDEAD_BEEF, read_nr, 0));
@@ -1107,6 +1223,26 @@ fn sweepSeccompArchTest(comptime SysEnum: type, arch_const: u32, foreign_arch: u
     try std.testing.expectEqual(linux.SECCOMP.RET.ALLOW, evalBpfFilterForTest(&f, arch_const, write_nr, 0));
     try std.testing.expectEqual(linux.SECCOMP.RET.ALLOW, evalBpfFilterForTest(&f, arch_const, exit_group_nr, 0));
     try std.testing.expectEqual(linux.SECCOMP.RET.ALLOW, evalBpfFilterForTest(&f, arch_const, execve_nr, 0));
+
+    // S1A-H4: clone3 must fail with ENOSYS (so libc falls back to clone), while clone permits
+    // ordinary thread/fork flags and denies all namespace creation flags with EPERM.
+    try std.testing.expectEqual(linux.SECCOMP.RET.ERRNO | 38, evalBpfFilterForTest(&f, arch_const, clone3_nr, 0));
+    try std.testing.expectEqual(linux.SECCOMP.RET.ALLOW, evalBpfFilterForTest(&f, arch_const, clone_nr, 17)); // SIGCHLD
+    const thread_flags: u32 = linux.CLONE.VM | linux.CLONE.FS | linux.CLONE.FILES | linux.CLONE.SIGHAND | linux.CLONE.THREAD;
+    try std.testing.expectEqual(linux.SECCOMP.RET.ALLOW, evalBpfFilterForTest(&f, arch_const, clone_nr, thread_flags));
+    const ns_flags = [_]u32{
+        linux.CLONE.NEWUSER,
+        linux.CLONE.NEWNS,
+        linux.CLONE.NEWNET,
+        linux.CLONE.NEWPID,
+        linux.CLONE.NEWIPC,
+        linux.CLONE.NEWUTS,
+        linux.CLONE.NEWCGROUP,
+    };
+    for (ns_flags) |nf| {
+        try std.testing.expectEqual(linux.SECCOMP.RET.ERRNO | 1, evalBpfFilterForTest(&f, arch_const, clone_nr, nf));
+        try std.testing.expectEqual(linux.SECCOMP.RET.ERRNO | 1, evalBpfFilterForTest(&f, arch_const, clone_nr, thread_flags | nf));
+    }
 
     // All socket syscalls (including AF_UNIX=1) denied unconditionally with EACCES.
     const sock_list = [_]u32{ socket_nr, socketpair_nr, connect_nr, bind_nr, listen_nr, accept_nr, accept4_nr };
@@ -1125,10 +1261,15 @@ fn sweepSeccompArchTest(comptime SysEnum: type, arch_const: u32, foreign_arch: u
     var nr: u32 = 0;
     while (nr < 512) : (nr += 1) {
         var expected: u32 = linux.SECCOMP.RET.ALLOW;
-        for (eperm_nrs) |d| {
-            if (d == nr) {
-                expected = linux.SECCOMP.RET.ERRNO | 1;
-                break;
+        if (nr == clone3_nr) {
+            expected = linux.SECCOMP.RET.ERRNO | 38;
+        }
+        if (expected == linux.SECCOMP.RET.ALLOW) {
+            for (eperm_nrs) |d| {
+                if (d == nr) {
+                    expected = linux.SECCOMP.RET.ERRNO | 1;
+                    break;
+                }
             }
         }
         if (expected == linux.SECCOMP.RET.ALLOW) {
@@ -1151,9 +1292,40 @@ test "seccomp-bpf filter sweeps 0..512 on x86_64 and aarch64 and struct sizes ma
     const f_native = buildSeccompFilter(native_arch);
     try std.testing.expectEqual(linux.SECCOMP.RET.ERRNO | 13, evalBpfFilterForTest(&f_native, native_arch, sysNum(.socket), 1));
     try std.testing.expectEqual(linux.SECCOMP.RET.ALLOW, evalBpfFilterForTest(&f_native, native_arch, sysNum(.read), 0));
+    try std.testing.expectEqual(linux.SECCOMP.RET.ERRNO | 38, evalBpfFilterForTest(&f_native, native_arch, sysNum(.clone3), 0));
+    try std.testing.expectEqual(linux.SECCOMP.RET.ERRNO | 1, evalBpfFilterForTest(&f_native, native_arch, sysNum(.clone), linux.CLONE.NEWUSER));
 
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(RulesetAttr));
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(RulesetAttrV4));
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(RulesetAttrV6));
     try std.testing.expectEqual(@as(usize, 88), @sizeOf(CloneArgs));
+    try std.testing.expectEqual(@as(usize, 8), @sizeOf(CapUserHeader));
+    try std.testing.expectEqual(@as(usize, 12), @sizeOf(CapUserData));
+}
+
+test "Linux engine fails closed on direct L1.5 hardened requests (S1A-H4)" {
+    var req = std.mem.zeroes(common.WlSpawnRequest);
+    req.struct_size = @sizeOf(common.WlSpawnRequest);
+    req.abi_version = common.abi_version;
+    req.isolation_level = @intFromEnum(common.WlIsolationLevel.l1_5_hardened);
+
+    var detail_buf: [128]u8 = @splat(0);
+    var io = common.WlIoBuffers{
+        .stdout_ptr = null,
+        .stdout_cap = 0,
+        .stderr_ptr = null,
+        .stderr_cap = 0,
+        .detail_ptr = &detail_buf,
+        .detail_cap = detail_buf.len,
+    };
+    var res = std.mem.zeroes(common.WlSpawnResult);
+    const st_iso = wl_spawn_isolated(&req, &io, &res);
+    try std.testing.expectEqual(@intFromEnum(common.WlStatusCode.isolation_unavailable), st_iso);
+    try std.testing.expectEqual(@intFromEnum(common.WlStatusCode.isolation_unavailable), res.status_code);
+
+    var stream_h = std.mem.zeroes(common.WlStreamHandle);
+    var detail_len: usize = 0;
+    const st_stream = wl_spawn_streaming(&req, &stream_h, &detail_buf, detail_buf.len, &detail_len);
+    try std.testing.expectEqual(@intFromEnum(common.WlStatusCode.isolation_unavailable), st_stream);
+    try std.testing.expectEqual(@intFromEnum(common.WlStatusCode.isolation_unavailable), stream_h.status_code);
 }

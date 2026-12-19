@@ -78,29 +78,13 @@ export fn wl_probe_capabilities(out_caps: ?*common.WlHostCapabilities) callconv(
     return @intFromEnum(common.WlStatusCode.ok);
 }
 
-export fn wl_spawn_isolated(
-    req_opt: ?*const common.WlSpawnRequest,
-    io_opt: ?*common.WlIoBuffers,
-    res_opt: ?*common.WlSpawnResult,
-) callconv(.c) u32 {
-    const req = req_opt orelse return @intFromEnum(common.WlStatusCode.invalid_arg);
-    const io = io_opt orelse return @intFromEnum(common.WlStatusCode.invalid_arg);
-    const res = res_opt orelse return @intFromEnum(common.WlStatusCode.invalid_arg);
+const MitigationPolicy = struct {
+    words: [2]u64,
+    qwords: usize,
+    acg_on: bool,
+};
 
-    if (!common.validateSpawnReq(req, io, res)) {
-        return res.status_code;
-    }
-
-    const exe_slice = if (req.executable_utf8) |p| p[0..req.executable_len] else "";
-    const pe_class = sandbox.inspectExecutablePeOnDisk(exe_slice);
-    if (pe_class != .amd64) {
-        res.* = std.mem.zeroes(common.WlSpawnResult);
-        res.struct_size = @sizeOf(common.WlSpawnResult);
-        common.writeDetail(io, res, "win-x64 engine only permits native AMD64 (0x8664) PE images");
-        res.status_code = @intFromEnum(common.WlStatusCode.pe_disallowed_arch);
-        return res.status_code;
-    }
-
+fn buildX64Mitigations(req: *const common.WlSpawnRequest) MitigationPolicy {
     var word0: u64 =
         w.MITIGATION_DEP_ENABLE |
         w.MITIGATION_SEHOP_ENABLE |
@@ -131,14 +115,46 @@ export fn wl_spawn_isolated(
         qwords = 2;
     }
 
+    return .{
+        .words = .{ word0, word1 },
+        .qwords = qwords,
+        .acg_on = acg_on,
+    };
+}
+
+export fn wl_spawn_isolated(
+    req_opt: ?*const common.WlSpawnRequest,
+    io_opt: ?*common.WlIoBuffers,
+    res_opt: ?*common.WlSpawnResult,
+) callconv(.c) u32 {
+    const req = req_opt orelse return @intFromEnum(common.WlStatusCode.invalid_arg);
+    const io = io_opt orelse return @intFromEnum(common.WlStatusCode.invalid_arg);
+    const res = res_opt orelse return @intFromEnum(common.WlStatusCode.invalid_arg);
+
+    if (!common.validateSpawnReq(req, io, res)) {
+        return res.status_code;
+    }
+
+    const exe_slice = if (req.executable_utf8) |p| p[0..req.executable_len] else "";
+    const pe_class = sandbox.inspectExecutablePeOnDisk(exe_slice);
+    if (pe_class != .amd64) {
+        res.* = std.mem.zeroes(common.WlSpawnResult);
+        res.struct_size = @sizeOf(common.WlSpawnResult);
+        common.writeDetail(io, res, "win-x64 engine only permits native AMD64 (0x8664) PE images");
+        res.status_code = @intFromEnum(common.WlStatusCode.pe_disallowed_arch);
+        return res.status_code;
+    }
+
+    const mit = buildX64Mitigations(req);
+
     return sandbox.executeIsolatedChild(
         req,
         io,
         res,
-        .{ word0, word1 },
-        qwords,
+        mit.words,
+        mit.qwords,
         false,
-        acg_on,
+        mit.acg_on,
     );
 }
 
@@ -165,24 +181,7 @@ export fn wl_spawn_streaming(
         return out_handle.status_code;
     }
 
-    var word0: u64 =
-        w.MITIGATION_DEP_ENABLE |
-        w.MITIGATION_SEHOP_ENABLE |
-        w.MITIGATION_FORCE_RELOCATE_IMAGES_ALWAYS_ON |
-        w.MITIGATION_HEAP_TERMINATE_ALWAYS_ON |
-        w.MITIGATION_BOTTOM_UP_ASLR_ALWAYS_ON |
-        w.MITIGATION_HIGH_ENTROPY_ASLR_ALWAYS_ON |
-        w.MITIGATION_EXTENSION_POINT_DISABLE_ALWAYS_ON |
-        w.MITIGATION_FONT_DISABLE_ALWAYS_ON;
-
-    const acg_on = req.enable_acg != 0;
-    if (acg_on) word0 |= w.MITIGATION_PROHIBIT_DYNAMIC_CODE_ALWAYS_ON;
-    var word1: u64 = 0;
-    var qwords: usize = 1;
-    if (req.enable_cet != 0 and checkCetShadowStackSupported() != 0) {
-        word1 |= w.MITIGATION2_CET_USER_SHADOW_STACKS_ALWAYS_ON;
-        qwords = 2;
-    }
+    const mit = buildX64Mitigations(req);
 
     return sandbox.spawnStreamingChild(
         req,
@@ -190,10 +189,10 @@ export fn wl_spawn_streaming(
         detail_ptr,
         detail_cap,
         out_detail_len,
-        .{ word0, word1 },
-        qwords,
+        mit.words,
+        mit.qwords,
         false,
-        acg_on,
+        mit.acg_on,
     );
 }
 
@@ -250,4 +249,19 @@ test "win-x64 probe reports x64 host capabilities cleanly" {
     try std.testing.expect(caps.os_build_number > 0);
     try std.testing.expectEqual(@as(u32, 4096), caps.page_size);
     try std.testing.expect((caps.tier_support_mask & common.WL_TIER_BIT_L0) != 0);
+}
+
+test "win-x64 mitigation policy helper and ARM64 PAC bitmask match WinBase.h" {
+    try std.testing.expectEqual(@as(u64, 1) << 44, w.MITIGATION2_USER_POINTER_AUTH_ALWAYS_ON);
+
+    var req = std.mem.zeroes(common.WlSpawnRequest);
+    req.isolation_level = @intFromEnum(common.WlIsolationLevel.l1_5_hardened);
+    req.enable_acg = 1;
+    req.disable_win32k = 1;
+    req.block_non_ms_binaries = 1;
+    const mit = buildX64Mitigations(&req);
+    try std.testing.expect(mit.acg_on);
+    try std.testing.expect((mit.words[0] & w.MITIGATION_PROHIBIT_DYNAMIC_CODE_ALWAYS_ON) != 0);
+    try std.testing.expect((mit.words[0] & w.MITIGATION_WIN32K_SYSTEM_CALL_DISABLE_ALWAYS_ON) != 0);
+    try std.testing.expect((mit.words[0] & w.MITIGATION_BLOCK_NON_MICROSOFT_BINARIES_ALWAYS_ON) != 0);
 }

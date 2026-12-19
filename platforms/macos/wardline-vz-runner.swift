@@ -74,15 +74,51 @@ struct VzVmSpec: Decodable {
     }
 }
 
+#if canImport(Darwin)
+@discardableResult
+func writeAllFd(_ fd: Int32, data: Data) -> Bool {
+    return data.withUnsafeBytes { rawBuf -> Bool in
+        guard let base = rawBuf.baseAddress else { return true }
+        var written = 0
+        while written < rawBuf.count {
+            let n = Darwin.write(fd, base.advanced(by: written), rawBuf.count - written)
+            if n < 0 {
+                if errno == EINTR { continue }
+                return false
+            }
+            if n == 0 { return false }
+            written += n
+        }
+        return true
+    }
+}
+#endif
+
+func writeStdoutData(_ data: Data) {
+    #if canImport(Darwin)
+    _ = writeAllFd(STDOUT_FILENO, data: data)
+    #else
+    try? FileHandle.standardOutput.write(contentsOf: data)
+    #endif
+}
+
+func writeStderrData(_ data: Data) {
+    #if canImport(Darwin)
+    _ = writeAllFd(STDERR_FILENO, data: data)
+    #else
+    try? FileHandle.standardError.write(contentsOf: data)
+    #endif
+}
+
 func writeStdout(_ text: String) {
     if let data = text.data(using: .utf8) {
-        FileHandle.standardOutput.write(data)
+        writeStdoutData(data)
     }
 }
 
 func writeStderr(_ text: String) {
     if let data = text.data(using: .utf8) {
-        FileHandle.standardError.write(data)
+        writeStderrData(data)
     }
 }
 
@@ -154,6 +190,18 @@ func validateZeroNetworkInJsonObject(_ obj: Any) -> String? {
     return nil
 }
 
+func normalizeMacosRootSymlinkPrefix(_ path: String) -> String {
+    for prefix in ["/var", "/tmp", "/etc"] {
+        if path == prefix {
+            return "/private" + prefix
+        }
+        if path.hasPrefix(prefix + "/") {
+            return "/private" + path
+        }
+    }
+    return path
+}
+
 func validateRegularNonSymlinkFile(_ path: String, label: String) -> (path: String?, error: String?) {
     let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
     if trimmed.isEmpty {
@@ -162,8 +210,11 @@ func validateRegularNonSymlinkFile(_ path: String, label: String) -> (path: Stri
     if trimmed.contains("\0") {
         return (nil, "NUL byte rejected in \(label) path")
     }
+    // Permit macOS's built-in root OS symlinks (/var -> private/var, /tmp -> private/tmp,
+    // /etc -> private/etc) while still rejecting symlinks on all user path components.
+    let resolvedPath = normalizeMacosRootSymlinkPrefix(trimmed)
     let fm = FileManager.default
-    let components = (trimmed as NSString).pathComponents
+    let components = (resolvedPath as NSString).pathComponents
     var current = ""
     for comp in components {
         if comp == "/" {
@@ -192,21 +243,21 @@ func validateRegularNonSymlinkFile(_ path: String, label: String) -> (path: Stri
     }
 
     do {
-        let attrs = try fm.attributesOfItem(atPath: trimmed)
+        let attrs = try fm.attributesOfItem(atPath: resolvedPath)
         let ftype = attrs[.type] as? FileAttributeType
         if ftype == .typeSymbolicLink {
-            return (nil, "symlink rejected for \(label) at '\(trimmed)'")
+            return (nil, "symlink rejected for \(label) at '\(resolvedPath)'")
         }
         if ftype != .typeRegular {
-            return (nil, "\(label) at '\(trimmed)' is not a regular file")
+            return (nil, "\(label) at '\(resolvedPath)' is not a regular file")
         }
         let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
         if size == 0 {
-            return (nil, "\(label) at '\(trimmed)' is empty")
+            return (nil, "\(label) at '\(resolvedPath)' is empty")
         }
-        return (trimmed, nil)
+        return (resolvedPath, nil)
     } catch {
-        return (nil, "cannot inspect \(label) at '\(trimmed)': \(error.localizedDescription)")
+        return (nil, "cannot inspect \(label) at '\(resolvedPath)': \(error.localizedDescription)")
     }
 }
 
@@ -251,23 +302,6 @@ func configureVsockFd(_ fd: Int32, timeoutMs: UInt64) -> Bool {
     return rcvRc == 0 && sndRc == 0
 }
 
-func writeAllFd(_ fd: Int32, data: Data) -> Bool {
-    return data.withUnsafeBytes { rawBuf -> Bool in
-        guard let base = rawBuf.baseAddress else { return true }
-        var written = 0
-        while written < rawBuf.count {
-            let n = Darwin.write(fd, base.advanced(by: written), rawBuf.count - written)
-            if n < 0 {
-                if errno == EINTR { continue }
-                return false
-            }
-            if n == 0 { return false }
-            written += n
-        }
-        return true
-    }
-}
-
 func readExactFd(_ fd: Int32, count: Int) -> Data? {
     var out = Data(count: count)
     let ok = out.withUnsafeMutableBytes { rawBuf -> Bool in
@@ -285,6 +319,67 @@ func readExactFd(_ fd: Int32, count: Int) -> Data? {
         return true
     }
     return ok ? out : nil
+}
+#endif
+
+#if canImport(Virtualization)
+@available(macOS 12.0, *)
+final class VsockConnectState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var inFlight = false
+    private var finished = false
+    private var connection: VZVirtioSocketConnection? = nil
+    private var lastError: String = "no vsock listener reached"
+
+    func tryBeginAttempt() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if finished || inFlight || connection != nil {
+            return false
+        }
+        inFlight = true
+        return true
+    }
+
+    func complete(result: Result<VZVirtioSocketConnection, Error>) {
+        var lateDuplicate: VZVirtioSocketConnection? = nil
+        lock.lock()
+        inFlight = false
+        switch result {
+        case .success(let conn):
+            if finished || connection != nil {
+                lateDuplicate = conn
+            } else {
+                connection = conn
+            }
+        case .failure(let err):
+            lastError = err.localizedDescription
+        }
+        lock.unlock()
+        if let dup = lateDuplicate {
+            dup.close()
+        }
+    }
+
+    func completeWithError(_ message: String) {
+        lock.lock()
+        inFlight = false
+        lastError = message
+        lock.unlock()
+    }
+
+    func currentConnection() -> VZVirtioSocketConnection? {
+        lock.lock()
+        defer { lock.unlock() }
+        return connection
+    }
+
+    func takeConnectionOrMarkFinished() -> (VZVirtioSocketConnection?, String) {
+        lock.lock()
+        defer { lock.unlock() }
+        finished = true
+        return (connection, lastError)
+    }
 }
 #endif
 
@@ -459,40 +554,52 @@ func runVzSpec(specJson: String, execCmd: String, execArgs: [String], timeoutMs:
         }
 
         let vsockPort = spec.socketDevices?.first?.port ?? 5000
-        let connBox = SendableBox<VZVirtioSocketConnection?>(nil)
-        let lastConnErrBox = SendableBox<String>("no vsock listener reached")
+        let connectState = VsockConnectState()
+        let connectNotify = DispatchSemaphore(value: 0)
         let deadline = Date().addingTimeInterval(5.0)
 
         while Date() < deadline {
-            let connSem = DispatchSemaphore(value: 0)
-            vmQueue.async {
-                guard let sockDev = vm.socketDevices.first as? VZVirtioSocketDevice else {
-                    lastConnErrBox.value = "missing VZVirtioSocketDevice on running VM"
-                    connSem.signal()
-                    return
-                }
-                sockDev.connect(toPort: vsockPort) { (res: Result<VZVirtioSocketConnection, Error>) in
-                    switch res {
-                    case .success(let conn):
-                        connBox.value = conn
-                    case .failure(let err):
-                        lastConnErrBox.value = err.localizedDescription
-                    }
-                    connSem.signal()
-                }
-            }
-            _ = connSem.wait(timeout: .now() + .seconds(1))
-            if connBox.value != nil {
+            if connectState.currentConnection() != nil {
                 break
             }
-            Thread.sleep(forTimeInterval: 0.05)
+            if connectState.tryBeginAttempt() {
+                vmQueue.async {
+                    guard let sockDev = vm.socketDevices.first as? VZVirtioSocketDevice else {
+                        connectState.completeWithError("missing VZVirtioSocketDevice on running VM")
+                        connectNotify.signal()
+                        return
+                    }
+                    sockDev.connect(toPort: vsockPort) { (res: Result<VZVirtioSocketConnection, Error>) in
+                        connectState.complete(result: res)
+                        connectNotify.signal()
+                    }
+                }
+            }
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining <= 0 {
+                break
+            }
+            let waitStep = min(remaining, 0.25)
+            if connectNotify.wait(timeout: .now() + waitStep) == .success {
+                if connectState.currentConnection() != nil {
+                    break
+                }
+                Thread.sleep(forTimeInterval: 0.05)
+            }
         }
 
-        guard let connection = connBox.value else {
+        let (maybeConnection, lastConnErr) = connectState.takeConnectionOrMarkFinished()
+        guard let connection = maybeConnection else {
             return failClosed(
                 code: "vsock_connect_failed",
-                message: "guest agent vsock port \(vsockPort) unreachable: \(lastConnErrBox.value)"
+                message: "guest agent vsock port \(vsockPort) unreachable: \(lastConnErr)"
             )
+        }
+        // Close vsock connection BEFORE the earlier defer stops the VM.
+        defer {
+            vmQueue.sync {
+                connection.close()
+            }
         }
 
         #if canImport(Darwin)
@@ -510,13 +617,14 @@ func runVzSpec(specJson: String, execCmd: String, execArgs: [String], timeoutMs:
                     message: "failed configuring SO_NOSIGPIPE/SO_RCVTIMEO/SO_SNDTIMEO on vsock fd"
                 )
             }
+            let guestTimeoutMs = UInt32(min(timeoutMs, UInt64(UInt32.max)))
             let reqObj: [String: Any] = [
                 "op": "exec",
                 "executable": execCmd,
                 "args": execArgs,
                 "working_dir": ".",
                 "env": [[String]](),
-                "timeout_ms": timeoutMs,
+                "timeout_ms": guestTimeoutMs,
             ]
             guard let reqPayload = try? JSONSerialization.data(withJSONObject: reqObj, options: []) else {
                 return failClosed(code: "encode_failed", message: "failed encoding guest exec request")
@@ -545,13 +653,21 @@ func runVzSpec(specJson: String, execCmd: String, execArgs: [String], timeoutMs:
                 return failClosed(code: "guest_exec_error", message: msg)
             }
             if let outB64 = respObj["stdout_b64"] as? String, let outBytes = Data(base64Encoded: outB64) {
-                FileHandle.standardOutput.write(outBytes)
+                writeStdoutData(outBytes)
             }
             if let errB64 = respObj["stderr_b64"] as? String, let errBytes = Data(base64Encoded: errB64) {
-                FileHandle.standardError.write(errBytes)
+                writeStderrData(errBytes)
             }
-            let exitCode = (respObj["exit_code"] as? Int) ?? 1
-            return Int32(clamping: exitCode)
+            if (respObj["timed_out"] as? Bool) == true {
+                writeStderr("wardline-vz-runner: guest command timed out after \(guestTimeoutMs)ms\n")
+                return 124
+            }
+            let rawExitCode = (respObj["exit_code"] as? Int) ?? 1
+            if rawExitCode == 0 {
+                return 0
+            }
+            let masked = rawExitCode & 0xFF
+            return Int32(masked == 0 ? 1 : masked)
         }
         #else
         return failClosed(code: "darwin_unavailable", message: "Darwin vsock file descriptor I/O unavailable")

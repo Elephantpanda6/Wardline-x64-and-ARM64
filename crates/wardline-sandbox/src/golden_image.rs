@@ -1,6 +1,6 @@
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -9,6 +9,8 @@ use sha2::{Digest, Sha256};
 use crate::driver::SandboxInitError;
 
 const IMAGE_SIG_DOMAIN: &[u8] = b"wardline.image.v2\0";
+const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+const MAX_SIGNATURE_BYTES: u64 = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoldenImageManifest {
@@ -30,38 +32,177 @@ pub struct GoldenImageManifest {
 }
 
 fn ensure_safe_rel_filename(name: &str) -> Result<(), SandboxInitError> {
-    if name.is_empty() || name.contains(['/', '\\', '\0']) || name == "." || name == ".." {
+    if name.is_empty() || name.contains(['/', '\\', '\0', ':']) || name == "." || name == ".." {
         return Err(SandboxInitError::ImageVerificationFailed(format!(
             "invalid relative image filename '{name}'"
+        )));
+    }
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => Err(SandboxInitError::ImageVerificationFailed(format!(
+            "invalid relative image filename '{name}'"
+        ))),
+    }
+}
+
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn is_macos_os_root_alias(path: &Path) -> bool {
+    let expected = if path == Path::new("/var") {
+        "private/var"
+    } else if path == Path::new("/tmp") {
+        "private/tmp"
+    } else if path == Path::new("/etc") {
+        "private/etc"
+    } else {
+        return false;
+    };
+    fs::read_link(path).is_ok_and(|target| target == Path::new(expected))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_macos_os_root_alias(_path: &Path) -> bool {
+    false
+}
+
+fn reject_dir_and_ancestor_symlinks(dir: &Path) -> Result<(), SandboxInitError> {
+    let mut cur = PathBuf::new();
+    for comp in dir.components() {
+        cur.push(comp);
+        if matches!(comp, Component::Prefix(_)) {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&cur).map_err(|e| {
+            SandboxInitError::ImageVerificationFailed(format!(
+                "failed inspecting golden image path '{}': {e}",
+                cur.display()
+            ))
+        })?;
+        if is_symlink_or_reparse(&meta) && !is_macos_os_root_alias(&cur) {
+            return Err(SandboxInitError::ImageVerificationFailed(format!(
+                "symlink or reparse point rejected in golden image path '{}'",
+                cur.display()
+            )));
+        }
+    }
+    let dir_meta = fs::symlink_metadata(dir).map_err(|e| {
+        SandboxInitError::ImageVerificationFailed(format!(
+            "failed inspecting golden image dir '{}': {e}",
+            dir.display()
+        ))
+    })?;
+    if is_symlink_or_reparse(&dir_meta) || !dir_meta.is_dir() {
+        return Err(SandboxInitError::ImageVerificationFailed(format!(
+            "golden image dir '{}' must be a regular directory",
+            dir.display()
         )));
     }
     Ok(())
 }
 
-fn reject_symlink(path: &Path) -> Result<(), SandboxInitError> {
+fn inspect_regular_no_symlink(path: &Path) -> Result<fs::Metadata, SandboxInitError> {
     let meta = fs::symlink_metadata(path).map_err(|e| {
         SandboxInitError::ImageVerificationFailed(format!(
             "failed inspecting '{}': {e}",
             path.display()
         ))
     })?;
-    if meta.file_type().is_symlink() {
+    if is_symlink_or_reparse(&meta) {
         return Err(SandboxInitError::ImageVerificationFailed(format!(
-            "symlink rejected in golden image asset '{}'",
+            "symlink or reparse point rejected in golden image asset '{}'",
             path.display()
         )));
     }
-    Ok(())
+    if !meta.is_file() {
+        return Err(SandboxInitError::ImageVerificationFailed(format!(
+            "non-regular file rejected in golden image asset '{}'",
+            path.display()
+        )));
+    }
+    Ok(meta)
 }
 
-pub fn sha256_file_hex(path: &Path) -> Result<String, SandboxInitError> {
-    reject_symlink(path)?;
-    let mut f = File::open(path).map_err(|e| {
+fn open_regular_no_symlink(path: &Path) -> Result<File, SandboxInitError> {
+    let pre_meta = inspect_regular_no_symlink(path)?;
+    let f = File::open(path).map_err(|e| {
         SandboxInitError::ImageVerificationFailed(format!(
             "failed opening '{}': {e}",
             path.display()
         ))
     })?;
+    let fd_meta = f.metadata().map_err(|e| {
+        SandboxInitError::ImageVerificationFailed(format!(
+            "failed inspecting opened '{}': {e}",
+            path.display()
+        ))
+    })?;
+    if is_symlink_or_reparse(&fd_meta) || !fd_meta.is_file() {
+        return Err(SandboxInitError::ImageVerificationFailed(format!(
+            "opened golden image asset '{}' is not a regular file",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if pre_meta.dev() != fd_meta.dev() || pre_meta.ino() != fd_meta.ino() {
+            return Err(SandboxInitError::ImageVerificationFailed(format!(
+                "TOCTOU file identity mismatch while opening '{}'",
+                path.display()
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pre_meta;
+    Ok(f)
+}
+
+fn read_regular_file_capped(path: &Path, max_bytes: u64) -> Result<Vec<u8>, SandboxInitError> {
+    let f = open_regular_no_symlink(path)?;
+    let mut buf = Vec::new();
+    f.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| {
+            SandboxInitError::ImageVerificationFailed(format!(
+                "failed reading '{}': {e}",
+                path.display()
+            ))
+        })?;
+    if buf.len() as u64 > max_bytes {
+        return Err(SandboxInitError::ImageVerificationFailed(format!(
+            "golden image metadata file '{}' exceeds maximum size ({max_bytes} bytes)",
+            path.display()
+        )));
+    }
+    Ok(buf)
+}
+
+/// Validates that a manifest asset filename is a safe single relative component (no empty name,
+/// no `/`, `\`, `:`, `..`, or NUL byte) and that the resolved path under `dir` exists as a
+/// regular non-symlink, non-reparse file.
+pub fn validate_manifest_rel_filename(dir: &Path, name: &str) -> Result<PathBuf, SandboxInitError> {
+    ensure_safe_rel_filename(name)?;
+    let path = dir.join(name);
+    inspect_regular_no_symlink(&path)?;
+    Ok(path)
+}
+
+pub fn sha256_file_hex(path: &Path) -> Result<String, SandboxInitError> {
+    let mut f = open_regular_no_symlink(path)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -122,7 +263,7 @@ pub fn sign_golden_image_dir_with_mem(
     build_epoch: u64,
     signing_seed: [u8; 32],
 ) -> Result<GoldenImageManifest, SandboxInitError> {
-    reject_symlink(dir)?;
+    reject_dir_and_ancestor_symlinks(dir)?;
     ensure_safe_rel_filename(kernel_file)?;
     ensure_safe_rel_filename(rootfs_file)?;
     if let Some(s) = snapshot_file {
@@ -178,15 +319,11 @@ pub fn verify_golden_image_dir(
     dir: &Path,
     pubkey_bytes: &[u8; 32],
 ) -> Result<GoldenImageManifest, SandboxInitError> {
-    reject_symlink(dir)?;
+    reject_dir_and_ancestor_symlinks(dir)?;
     let manifest_path = dir.join("manifest.json");
     let sig_path = dir.join("signature.bin");
-    reject_symlink(&manifest_path)?;
-    reject_symlink(&sig_path)?;
 
-    let manifest_raw = fs::read(&manifest_path).map_err(|e| {
-        SandboxInitError::ImageVerificationFailed(format!("missing manifest.json: {e}"))
-    })?;
+    let manifest_raw = read_regular_file_capped(&manifest_path, MAX_MANIFEST_BYTES)?;
     let manifest: GoldenImageManifest = serde_json::from_slice(&manifest_raw).map_err(|e| {
         SandboxInitError::ImageVerificationFailed(format!("invalid manifest.json: {e}"))
     })?;
@@ -197,9 +334,7 @@ pub fn verify_golden_image_dir(
         )));
     }
 
-    let sig_raw = fs::read(&sig_path).map_err(|e| {
-        SandboxInitError::ImageVerificationFailed(format!("missing signature.bin: {e}"))
-    })?;
+    let sig_raw = read_regular_file_capped(&sig_path, MAX_SIGNATURE_BYTES)?;
     let sig = Signature::from_slice(&sig_raw).map_err(|_| {
         SandboxInitError::ImageVerificationFailed(
             "signature.bin is not a valid Ed25519 signature".into(),
@@ -216,13 +351,13 @@ pub fn verify_golden_image_dir(
     ensure_safe_rel_filename(&manifest.kernel_file)?;
     ensure_safe_rel_filename(&manifest.rootfs_file)?;
     let actual_kernel = sha256_file_hex(&dir.join(&manifest.kernel_file))?;
-    if actual_kernel != manifest.kernel_sha256 {
+    if !actual_kernel.eq_ignore_ascii_case(manifest.kernel_sha256.trim()) {
         return Err(SandboxInitError::ImageVerificationFailed(
             "kernel SHA-256 mismatch".into(),
         ));
     }
     let actual_rootfs = sha256_file_hex(&dir.join(&manifest.rootfs_file))?;
-    if actual_rootfs != manifest.rootfs_sha256 {
+    if !actual_rootfs.eq_ignore_ascii_case(manifest.rootfs_sha256.trim()) {
         return Err(SandboxInitError::ImageVerificationFailed(
             "rootfs SHA-256 mismatch".into(),
         ));
@@ -379,6 +514,101 @@ mod tests {
             verify_golden_image_dir(&dir, &pubkey),
             Err(SandboxInitError::ImageVerificationFailed(_))
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_drive_prefix_non_regular_files_and_accepts_uppercase_digests() {
+        let dir = std::env::temp_dir().join(format!(
+            "wardline_img_m5_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        for bad_name in [
+            "",
+            ".",
+            "..",
+            "../vmlinux",
+            "sub/vmlinux",
+            "sub\\vmlinux",
+            "C:vmlinux",
+            "C:\\vmlinux",
+            "vmlinux:ads",
+            "bad\0name",
+        ] {
+            assert!(
+                matches!(
+                    ensure_safe_rel_filename(bad_name),
+                    Err(SandboxInitError::ImageVerificationFailed(_))
+                ),
+                "expected rejection for '{bad_name}'"
+            );
+        }
+        assert!(ensure_safe_rel_filename("vmlinux-6.1").is_ok());
+
+        // Non-regular file (directory) must be rejected by sha256_file_hex and validate_manifest_rel_filename.
+        let subdir = dir.join("not_a_file");
+        fs::create_dir_all(&subdir).unwrap();
+        assert!(matches!(
+            sha256_file_hex(&subdir),
+            Err(SandboxInitError::ImageVerificationFailed(_))
+        ));
+        assert!(matches!(
+            validate_manifest_rel_filename(&dir, "not_a_file"),
+            Err(SandboxInitError::ImageVerificationFailed(_))
+        ));
+
+        // Uppercase SHA-256 digests in kernel_sha256 and rootfs_sha256 verify cleanly.
+        fs::write(dir.join("vmlinux"), b"kernel-upper-v1").unwrap();
+        fs::write(dir.join("rootfs.ext4"), b"rootfs-upper-v1").unwrap();
+        let seed = [0x44u8; 32];
+        let sk = SigningKey::from_bytes(&seed);
+        let pubkey = sk.verifying_key().to_bytes();
+        let mut manifest = sign_golden_image_dir(
+            &dir,
+            "x64",
+            "vmlinux",
+            "rootfs.ext4",
+            None,
+            1_750_000_002,
+            seed,
+        )
+        .unwrap();
+        manifest.kernel_sha256 = manifest.kernel_sha256.to_ascii_uppercase();
+        manifest.rootfs_sha256 = manifest.rootfs_sha256.to_ascii_uppercase();
+        let sig = sk.sign(&manifest_signing_bytes(&manifest).unwrap());
+        fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        fs::write(dir.join("signature.bin"), sig.to_bytes()).unwrap();
+        assert!(verify_golden_image_dir(&dir, &pubkey).is_ok());
+
+        // Ancestor symlink on dir must be rejected fail-closed.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let base = fs::canonicalize(&dir).unwrap();
+            let real_parent = base.join("real_parent");
+            let real_img = real_parent.join("img");
+            fs::create_dir_all(&real_img).unwrap();
+            fs::write(real_img.join("vmlinux"), b"k").unwrap();
+            fs::write(real_img.join("rootfs.ext4"), b"r").unwrap();
+            sign_golden_image_dir(&real_img, "x64", "vmlinux", "rootfs.ext4", None, 1, seed)
+                .unwrap();
+
+            let sym_parent = base.join("sym_parent");
+            symlink(&real_parent, &sym_parent).unwrap();
+            assert!(matches!(
+                verify_golden_image_dir(&sym_parent.join("img"), &pubkey),
+                Err(SandboxInitError::ImageVerificationFailed(_))
+            ));
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

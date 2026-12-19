@@ -27,6 +27,8 @@ pub const HOST_RUNTIME_RO_MOUNTS: &[&str] = &[
     "/etc/ld.so.cache",
 ];
 
+const ALWAYS_BLOCKED_HOST_BIND_ROOTS: &[&str] = &["/proc", "/dev", "/sys"];
+
 const CRITICAL_HOST_RW_BLOCKED_ROOTS: &[&str] = &[
     "/proc", "/dev", "/sys", "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64",
 ];
@@ -173,10 +175,22 @@ pub fn ensure_no_symlinks_under(path: &Path) -> Result<(), SandboxInitError> {
     let mut cur = PathBuf::new();
     for comp in path.components() {
         cur.push(comp);
-        if let Ok(meta) = fs::symlink_metadata(&cur) {
-            if meta.file_type().is_symlink() {
+        if matches!(comp, Component::Prefix(_)) {
+            continue;
+        }
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(SandboxInitError::InvalidConfig(format!(
+                        "symlink rejected in gVisor path '{}'",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
                 return Err(SandboxInitError::InvalidConfig(format!(
-                    "symlink rejected in gVisor path '{}'",
+                    "failed inspecting gVisor path '{}': {e}",
                     cur.display()
                 )));
             }
@@ -257,26 +271,55 @@ fn normalize_gvisor_posix_path(raw: &str) -> Result<String, SandboxInitError> {
     }
 }
 
-/// Validates and normalizes a POSIX path used for gVisor bind mounts or working directory:
-/// - Trims whitespace, rejects empty strings, NUL bytes, non-absolute paths, and `..` components
-/// - Strips redundant slashes (preserving `"/"`)
-/// - When `is_rw` is true, fails closed on `"/"` or any ancestor/child of critical host roots
-///   (`/proc`, `/dev`, `/sys`, `/etc`, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`)
-/// - On Unix, rejects symlinks at the path or any existing ancestor via `fs::symlink_metadata`
-pub fn validate_and_normalize_gvisor_bind_path(
+fn collect_temp_dir_posix_paths() -> Vec<String> {
+    let mut out = Vec::new();
+    let raw_tmp = std::env::temp_dir();
+    for cand in [Some(raw_tmp.clone()), fs::canonicalize(&raw_tmp).ok()]
+        .into_iter()
+        .flatten()
+    {
+        let Some(s) = cand.to_str() else {
+            continue;
+        };
+        let Ok(norm) = normalize_gvisor_posix_path(s) else {
+            continue;
+        };
+        if !out.contains(&norm) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+fn validate_and_normalize_gvisor_bind_path_with_temps(
     raw: &str,
     is_rw: bool,
+    temp_dirs: &[String],
 ) -> Result<String, SandboxInitError> {
     let norm = normalize_gvisor_posix_path(raw)?;
-    if is_rw
-        && (norm == "/"
-            || CRITICAL_HOST_RW_BLOCKED_ROOTS.iter().any(|root| {
-                is_same_or_descendant(&norm, root) || is_same_or_descendant(root, &norm)
-            }))
+    if ALWAYS_BLOCKED_HOST_BIND_ROOTS
+        .iter()
+        .any(|root| is_same_or_descendant(&norm, root))
     {
         return Err(SandboxInitError::InvalidConfig(format!(
-            "read-write gVisor bind mount on critical host root '{norm}' rejected fail-closed"
+            "host virtual filesystem bind mount '{norm}' (/proc, /dev, /sys) rejected fail-closed"
         )));
+    }
+    if is_rw {
+        if norm == "/"
+            || CRITICAL_HOST_RW_BLOCKED_ROOTS.iter().any(|root| {
+                is_same_or_descendant(&norm, root) || is_same_or_descendant(root, &norm)
+            })
+        {
+            return Err(SandboxInitError::InvalidConfig(format!(
+                "read-write gVisor bind mount on critical host root '{norm}' rejected fail-closed"
+            )));
+        }
+        if norm == "/tmp" || temp_dirs.iter().any(|t| is_same_or_descendant(t, &norm)) {
+            return Err(SandboxInitError::InvalidConfig(format!(
+                "read-write gVisor bind mount on host temp directory or ancestor '{norm}' rejected fail-closed"
+            )));
+        }
     }
     #[cfg(unix)]
     {
@@ -285,37 +328,58 @@ pub fn validate_and_normalize_gvisor_bind_path(
     Ok(norm)
 }
 
+/// Validates and normalizes a POSIX path used for gVisor bind mounts or working directory:
+/// - Trims whitespace, rejects empty strings, NUL bytes, non-absolute paths, and `..` components
+/// - Strips redundant slashes (preserving `"/"`)
+/// - Always fails closed on `/proc`, `/dev`, `/sys` (and their subpaths) in both RO and RW modes
+/// - When `is_rw` is true, fails closed on `"/"`, `"/tmp"`, any ancestor/equal path of
+///   `std::env::temp_dir()` / `canonicalize(temp_dir())`, and any ancestor/child of critical host
+///   roots (`/proc`, `/dev`, `/sys`, `/etc`, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`)
+/// - On Unix, rejects symlinks at the path or any existing ancestor via `fs::symlink_metadata`
+pub fn validate_and_normalize_gvisor_bind_path(
+    raw: &str,
+    is_rw: bool,
+) -> Result<String, SandboxInitError> {
+    let temp_dirs = collect_temp_dir_posix_paths();
+    validate_and_normalize_gvisor_bind_path_with_temps(raw, is_rw, &temp_dirs)
+}
+
+fn is_valid_oci_env_pair(k: &str, v: &str) -> bool {
+    !k.is_empty() && !k.contains(['\0', '=', '\r', '\n']) && !v.contains(['\0', '\r', '\n'])
+}
+
 fn build_oci_spec_from_mounts(
     cfg: &SpawnConfig,
     rootfs_dir: &Path,
     cwd: String,
     user_mounts: BTreeMap<String, bool>,
 ) -> Value {
-    let mut args = if let Some(ref argv) = cfg.argv {
+    let args = if let Some(ref argv) = cfg.argv {
         if !argv.is_empty() {
             argv.clone()
         } else {
             vec![cfg.executable.clone()]
         }
-    } else {
+    } else if cfg.cmdline.contains('\0') {
         let mut a = vec![cfg.executable.clone()];
-        if !cfg.cmdline.is_empty() {
-            for part in cfg.cmdline.split('\0').filter(|s| !s.is_empty()) {
-                if a.len() == 1 && part == cfg.executable {
-                    continue;
-                }
-                a.push(part.to_string());
+        let mut parts = cfg.cmdline.split('\0');
+        if let Some(first) = parts.next() {
+            if !first.is_empty() && first != cfg.executable {
+                a.push(first.to_string());
             }
         }
+        for part in parts {
+            a.push(part.to_string());
+        }
         a
+    } else {
+        vec![cfg.executable.clone()]
     };
-    if args.is_empty() {
-        args.push(cfg.executable.clone());
-    }
 
     let env: Vec<String> = cfg
         .env_pairs
         .iter()
+        .filter(|(k, v)| is_valid_oci_env_pair(k, v))
         .map(|(k, v)| format!("{k}={v}"))
         .collect();
 
@@ -367,6 +431,12 @@ fn build_oci_spec_from_mounts(
     }
 
     let mem_limit = cfg.max_memory_bytes.max(16 * 1024 * 1024);
+    let rlimit_as = if cfg.max_memory_bytes == 0 {
+        256 * 1024 * 1024
+    } else {
+        cfg.max_memory_bytes.max(64 * 1024 * 1024)
+    };
+    let rlimit_cpu = u64::from(cfg.timeout_ms).div_ceil(1000).max(1);
     let pids_limit = cfg.max_processes.max(1);
     let cpu_period: u64 = 100_000;
     let cpu_quota: u64 = (cpu_period * u64::from(cfg.cpu_rate_percent.clamp(1, 100))) / 100;
@@ -389,7 +459,10 @@ fn build_oci_spec_from_mounts(
             },
             "rlimits": [
                 { "type": "RLIMIT_NOFILE", "hard": 256, "soft": 256 },
-                { "type": "RLIMIT_CORE", "hard": 0, "soft": 0 }
+                { "type": "RLIMIT_CORE", "hard": 0, "soft": 0 },
+                { "type": "RLIMIT_AS", "hard": rlimit_as, "soft": rlimit_as },
+                { "type": "RLIMIT_CPU", "hard": rlimit_cpu, "soft": rlimit_cpu },
+                { "type": "RLIMIT_NPROC", "hard": pids_limit, "soft": pids_limit }
             ]
         },
         "root": {
@@ -432,20 +505,38 @@ fn build_oci_spec_from_mounts(
 /// Builds and strictly validates a hardened OCI 1.0.2 runtime spec for gVisor `runsc`.
 ///
 /// Fails closed if any `ro_paths`, `rw_paths`, or `working_dir` entry is non-absolute, traverses
-/// via `..`, contains NUL bytes, traverses a symlink on Unix, attempts a bind mount onto `"/"`,
-/// or requests read-write access to `"/"` or any critical host root (`/proc`, `/dev`, `/sys`,
-/// `/etc`, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`).
+/// via `..`, contains NUL bytes, traverses a symlink on Unix, attempts a bind mount onto `"/"` or
+/// `/proc`/`/dev`/`/sys`, requests read-write access to `"/"`, `"/tmp"`, host temp-dir ancestors,
+/// or critical host roots, or contains malformed `env_pairs`.
+/// Explicit `ro_paths` ALWAYS take precedence over `rw_paths` for the same normalized path.
 pub fn build_oci_config_json_checked(
     cfg: &SpawnConfig,
     rootfs_dir: &Path,
 ) -> Result<Value, SandboxInitError> {
+    for (k, v) in &cfg.env_pairs {
+        if !is_valid_oci_env_pair(k, v) {
+            return Err(SandboxInitError::InvalidConfig(
+                "invalid gVisor environment variable key or value rejected fail-closed".into(),
+            ));
+        }
+    }
+
     let cwd = if cfg.working_dir.trim().is_empty() {
         "/".to_string()
     } else {
         validate_and_normalize_gvisor_bind_path(&cfg.working_dir, false)?
     };
 
+    // Insert rw_paths first, then ro_paths so explicit RO entries ALWAYS win over RW
+    // for the same normalized path (RO-over-RW invariant).
     let mut user_mounts: BTreeMap<String, bool> = BTreeMap::new();
+    for rw in &cfg.rw_paths {
+        if rw.trim().is_empty() {
+            continue;
+        }
+        let norm = validate_and_normalize_gvisor_bind_path(rw, true)?;
+        user_mounts.insert(norm, true);
+    }
     for ro in &cfg.ro_paths {
         if ro.trim().is_empty() {
             continue;
@@ -456,14 +547,7 @@ pub fn build_oci_config_json_checked(
                 "gVisor bind mount destination '/' rejected fail-closed".into(),
             ));
         }
-        user_mounts.entry(norm).or_insert(false);
-    }
-    for rw in &cfg.rw_paths {
-        if rw.trim().is_empty() {
-            continue;
-        }
-        let norm = validate_and_normalize_gvisor_bind_path(rw, true)?;
-        user_mounts.insert(norm, true);
+        user_mounts.insert(norm, false);
     }
 
     Ok(build_oci_spec_from_mounts(
@@ -478,9 +562,9 @@ pub fn build_oci_config_json_checked(
 /// - Read-only rootfs + read-only host system bind mounts (`/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/etc/ld.so.cache`)
 /// - Isolated read-write `tmpfs` at `/tmp` (`nosuid,nodev,noexec,mode=1777,size=64m`)
 /// - Explicit `ro_paths` (`rbind,ro,nosuid,nodev`) and `rw_paths` (`rbind,rw,nosuid,nodev`)
-///   normalized, deduplicated, and sorted by ascending component depth (RO-over-RW preserved)
+///   normalized, deduplicated (RO-over-RW precedence), and sorted by ascending component depth
 /// - Empty Linux capabilities & empty device list
-/// - Strict resource limits (`memory`, `pids`, `cpu`) and isolated `network` namespace
+/// - Strict resource limits (`memory`, `pids`, `cpu`) + Sentry `rlimits` and isolated `network` namespace
 pub fn build_oci_config_json(cfg: &SpawnConfig, rootfs_dir: &Path) -> Value {
     if let Ok(spec) = build_oci_config_json_checked(cfg, rootfs_dir) {
         return spec;
@@ -493,6 +577,14 @@ pub fn build_oci_config_json(cfg: &SpawnConfig, rootfs_dir: &Path) -> Value {
             .unwrap_or_else(|_| "/".to_string())
     };
     let mut user_mounts: BTreeMap<String, bool> = BTreeMap::new();
+    for rw in &cfg.rw_paths {
+        if rw.trim().is_empty() {
+            continue;
+        }
+        if let Ok(norm) = validate_and_normalize_gvisor_bind_path(rw, true) {
+            user_mounts.insert(norm, true);
+        }
+    }
     for ro in &cfg.ro_paths {
         if ro.trim().is_empty() {
             continue;
@@ -501,15 +593,7 @@ pub fn build_oci_config_json(cfg: &SpawnConfig, rootfs_dir: &Path) -> Value {
             .ok()
             .filter(|n| n != "/")
         {
-            user_mounts.entry(norm).or_insert(false);
-        }
-    }
-    for rw in &cfg.rw_paths {
-        if rw.trim().is_empty() {
-            continue;
-        }
-        if let Ok(norm) = validate_and_normalize_gvisor_bind_path(rw, true) {
-            user_mounts.insert(norm, true);
+            user_mounts.insert(norm, false);
         }
     }
     build_oci_spec_from_mounts(cfg, rootfs_dir, cwd, user_mounts)
@@ -624,10 +708,15 @@ struct BundleCleanupGuard {
     state_dir: PathBuf,
     cid: String,
     bundle: PathBuf,
+    deleted: bool,
 }
 
-impl Drop for BundleCleanupGuard {
-    fn drop(&mut self) {
+impl BundleCleanupGuard {
+    fn delete_now(&mut self) {
+        if self.deleted {
+            return;
+        }
+        self.deleted = true;
         let _ = Command::new(&self.runsc)
             .args([
                 "--rootless",
@@ -641,6 +730,12 @@ impl Drop for BundleCleanupGuard {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
+    }
+}
+
+impl Drop for BundleCleanupGuard {
+    fn drop(&mut self) {
+        self.delete_now();
         let _ = fs::remove_dir_all(&self.bundle);
     }
 }
@@ -673,9 +768,7 @@ pub fn read_capped_and_drain<R: Read>(mut reader: R, cap: usize) -> (Vec<u8>, bo
 }
 
 #[derive(Debug, Default)]
-pub struct GvisorBackend {
-    active_container: Option<String>,
-}
+pub struct GvisorBackend;
 
 impl IsolationBackend for GvisorBackend {
     fn tier(&self) -> IsolationLevel {
@@ -742,11 +835,12 @@ impl IsolationBackend for GvisorBackend {
                 ))
             })?;
 
-            let _cleanup = BundleCleanupGuard {
+            let mut cleanup = BundleCleanupGuard {
                 runsc: runsc.clone(),
                 state_dir: state_dir.clone(),
                 cid: cid.clone(),
                 bundle: bundle.clone(),
+                deleted: false,
             };
 
             wardline_platform::acl::protect_path_owner_only(&bundle).map_err(|e| {
@@ -814,21 +908,29 @@ impl IsolationBackend for GvisorBackend {
                     Ok(None) => {
                         if start.elapsed() >= timeout {
                             timed_out = true;
-                            let _ = child.kill();
                             let _ = Command::new(&runsc)
                                 .args(["--rootless", "--root", &state_arg, "kill", &cid, "SIGKILL"])
                                 .stdin(Stdio::null())
                                 .stdout(Stdio::null())
                                 .stderr(Stdio::null())
                                 .status();
+                            let _ = child.kill();
                             let _ = child.wait();
+                            cleanup.delete_now();
                             break 137;
                         }
                         thread::sleep(Duration::from_millis(5));
                     }
                     Err(_) => {
+                        let _ = Command::new(&runsc)
+                            .args(["--rootless", "--root", &state_arg, "kill", &cid, "SIGKILL"])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
                         let _ = child.kill();
                         let _ = child.wait();
+                        cleanup.delete_now();
                         break 1;
                     }
                 }
@@ -897,16 +999,7 @@ impl IsolationBackend for GvisorBackend {
         })
     }
 
-    fn teardown(&mut self) {
-        if let (Some(cid), Some(runsc)) = (self.active_container.take(), find_runsc_binary()) {
-            let _ = Command::new(runsc)
-                .args(["--rootless", "delete", "--force", &cid])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-    }
+    fn teardown(&mut self) {}
 }
 
 #[cfg(test)]
@@ -1003,5 +1096,198 @@ mod tests {
         assert_eq!(buf, payload[..4096]);
         // Proves the entire stream was drained to EOF (no broken pipe / SIGPIPE for child).
         assert_eq!(reader.pos, payload.len());
+    }
+
+    #[test]
+    fn gvisor_ro_over_rw_blocks_proc_dev_sys_and_temp_dir_rw_exposure() {
+        let rootfs = Path::new("/tmp/wl-rootfs");
+
+        // RO wins over RW for the same normalized path (even with trailing slashes/whitespace).
+        let cfg = SpawnConfig {
+            executable: "/bin/true".into(),
+            rw_paths: vec!["/workspace/shared".into(), "/workspace/write_only".into()],
+            ro_paths: vec![" /workspace/shared/ ".into()],
+            ..Default::default()
+        };
+        let spec = build_oci_config_json_checked(&cfg, rootfs).unwrap();
+        let mounts = spec["mounts"].as_array().unwrap();
+        let shared: Vec<_> = mounts
+            .iter()
+            .filter(|m| m["destination"] == "/workspace/shared")
+            .collect();
+        assert_eq!(shared.len(), 1);
+        let opts: Vec<&str> = shared[0]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(opts.contains(&"ro"), "expected ro to win over rw: {opts:?}");
+        assert!(!opts.contains(&"rw"));
+
+        // /proc, /dev, /sys (and subpaths) rejected in BOTH RO and RW modes.
+        for blocked in [
+            "/proc",
+            "/proc/self",
+            "/proc/1/environ",
+            "/dev",
+            "/dev/null",
+            "/dev/kvm",
+            "/sys",
+            "/sys/fs/cgroup",
+        ] {
+            for is_rw in [false, true] {
+                assert!(
+                    matches!(
+                        validate_and_normalize_gvisor_bind_path(blocked, is_rw),
+                        Err(SandboxInitError::InvalidConfig(_))
+                    ),
+                    "expected {blocked} (is_rw={is_rw}) to be rejected"
+                );
+            }
+        }
+
+        // /tmp and host temp_dir / ancestors rejected when is_rw == true, allowed when is_rw == false.
+        let fake_temps = vec!["/var/tmp/runner_tmp".to_string()];
+        for blocked_rw in ["/tmp", "/tmp/", "/var/tmp/runner_tmp", "/var/tmp", "/var"] {
+            assert!(
+                matches!(
+                    validate_and_normalize_gvisor_bind_path_with_temps(
+                        blocked_rw,
+                        true,
+                        &fake_temps
+                    ),
+                    Err(SandboxInitError::InvalidConfig(_))
+                ),
+                "expected RW bind '{blocked_rw}' to be rejected"
+            );
+        }
+        assert!(
+            validate_and_normalize_gvisor_bind_path_with_temps("/tmp", false, &fake_temps).is_ok()
+        );
+        assert!(validate_and_normalize_gvisor_bind_path_with_temps(
+            "/workspace/safe_sub",
+            true,
+            &fake_temps
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn gvisor_rlimits_env_sanitization_and_cmdline_splitting() {
+        let rootfs = Path::new("/tmp/wl-rootfs");
+
+        // Sentry rlimits: RLIMIT_AS, RLIMIT_CPU, RLIMIT_NPROC
+        let cfg = SpawnConfig {
+            executable: "/bin/echo".into(),
+            max_memory_bytes: 128 * 1024 * 1024,
+            max_processes: 12,
+            timeout_ms: 2_500,
+            ..Default::default()
+        };
+        let spec = build_oci_config_json_checked(&cfg, rootfs).unwrap();
+        let rlimits = spec["process"]["rlimits"].as_array().unwrap();
+        let find_rl = |ty: &str| {
+            rlimits
+                .iter()
+                .find(|r| r["type"] == ty)
+                .unwrap_or_else(|| panic!("missing {ty}"))
+        };
+        assert_eq!(find_rl("RLIMIT_AS")["hard"], 128 * 1024 * 1024);
+        assert_eq!(find_rl("RLIMIT_CPU")["hard"], 3);
+        assert_eq!(find_rl("RLIMIT_NPROC")["hard"], 12);
+
+        // Zero memory defaults RLIMIT_AS to 256 MiB and zero timeout to 1s CPU.
+        let zero_cfg = SpawnConfig {
+            executable: "/bin/true".into(),
+            max_memory_bytes: 0,
+            max_processes: 0,
+            timeout_ms: 0,
+            ..Default::default()
+        };
+        let zero_spec = build_oci_config_json_checked(&zero_cfg, rootfs).unwrap();
+        let zr = zero_spec["process"]["rlimits"].as_array().unwrap();
+        assert_eq!(
+            zr.iter().find(|r| r["type"] == "RLIMIT_AS").unwrap()["hard"],
+            256 * 1024 * 1024
+        );
+        assert_eq!(
+            zr.iter().find(|r| r["type"] == "RLIMIT_CPU").unwrap()["hard"],
+            1
+        );
+        assert_eq!(
+            zr.iter().find(|r| r["type"] == "RLIMIT_NPROC").unwrap()["hard"],
+            1
+        );
+
+        // Malformed env_pairs rejected fail-closed in checked builder and filtered in fallback.
+        for bad_env in [
+            ("", "v"),
+            ("A=B", "v"),
+            ("A\0B", "v"),
+            ("A\nB", "v"),
+            ("A\rB", "v"),
+            ("GOOD", "bad\0val"),
+            ("GOOD", "bad\nval"),
+            ("GOOD", "bad\rval"),
+        ] {
+            let bad_cfg = SpawnConfig {
+                executable: "/bin/true".into(),
+                env_pairs: vec![(bad_env.0.into(), bad_env.1.into())],
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    build_oci_config_json_checked(&bad_cfg, rootfs),
+                    Err(SandboxInitError::InvalidConfig(_))
+                ),
+                "expected bad env {bad_env:?} rejected"
+            );
+            let fallback = build_oci_config_json(&bad_cfg, rootfs);
+            assert!(fallback["process"]["env"].as_array().unwrap().is_empty());
+        }
+
+        // cmdline without NUL is NOT split or appended as a fake arg; NUL-split preserves empty args after index 0.
+        let non_nul_cfg = SpawnConfig {
+            executable: "/bin/echo".into(),
+            cmdline: "/bin/echo hello world".into(),
+            argv: None,
+            ..Default::default()
+        };
+        let non_nul_spec = build_oci_config_json_checked(&non_nul_cfg, rootfs).unwrap();
+        assert_eq!(non_nul_spec["process"]["args"], json!(["/bin/echo"]));
+
+        let empty_arg_cfg = SpawnConfig {
+            executable: "/bin/echo".into(),
+            cmdline: "/bin/echo\0\0after_empty".into(),
+            argv: None,
+            ..Default::default()
+        };
+        let empty_arg_spec = build_oci_config_json_checked(&empty_arg_cfg, rootfs).unwrap();
+        assert_eq!(
+            empty_arg_spec["process"]["args"],
+            json!(["/bin/echo", "", "after_empty"])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_no_symlinks_under_fails_closed_on_non_not_found_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "wardline_gv_enotdir_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let canonical = fs::canonicalize(&dir).unwrap();
+        let reg_file = canonical.join("regular.txt");
+        fs::write(&reg_file, b"hello").unwrap();
+        // Traversing through a regular file triggers ENOTDIR (not NotFound) on Unix -> fail closed.
+        assert!(matches!(
+            ensure_no_symlinks_under(&reg_file.join("child")),
+            Err(SandboxInitError::InvalidConfig(_))
+        ));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -37,42 +37,56 @@ fn parseDarwinRelease() u32 {
     return maj * 10000 + min * 100 + pat;
 }
 
-fn appendSbplExprEscaped(list: *std.ArrayList(u8), filter: []const u8, path: []const u8) !void {
-    try list.append(px.alloc, '(');
-    try list.appendSlice(px.alloc, filter);
-    try list.appendSlice(px.alloc, " \"");
-    for (path) |ch| {
+fn stripTrailingSlashes(path: []const u8) []const u8 {
+    var p = path;
+    while (p.len > 1 and p[p.len - 1] == '/') {
+        p = p[0 .. p.len - 1];
+    }
+    return p;
+}
+
+fn matchesExactOrPrefix(path: []const u8, base: []const u8) bool {
+    if (std.mem.eql(u8, path, base)) return true;
+    return path.len > base.len and std.mem.startsWith(u8, path, base) and path[base.len] == '/';
+}
+
+fn appendSbplEscapedSlice(list: *std.ArrayList(u8), s: []const u8) !void {
+    for (s) |ch| {
         if (ch == '"' or ch == '\\') {
             try list.append(px.alloc, '\\');
         }
         try list.append(px.alloc, ch);
     }
+}
+
+fn appendSbplExprEscapedParts(list: *std.ArrayList(u8), filter: []const u8, prefix: []const u8, path: []const u8) !void {
+    try list.append(px.alloc, '(');
+    try list.appendSlice(px.alloc, filter);
+    try list.appendSlice(px.alloc, " \"");
+    try appendSbplEscapedSlice(list, prefix);
+    try appendSbplEscapedSlice(list, path);
     try list.appendSlice(px.alloc, "\")");
 }
 
-fn appendSbplWithPrivateAliases(list: *std.ArrayList(u8), filter: []const u8, path: []const u8) !void {
+fn appendSbplWithPrivateAliases(list: *std.ArrayList(u8), filter: []const u8, raw_path: []const u8) !void {
+    const path = stripTrailingSlashes(raw_path);
     try list.appendSlice(px.alloc, "  ");
-    try appendSbplExprEscaped(list, filter, path);
+    try appendSbplExprEscapedParts(list, filter, "", path);
     try list.append(px.alloc, '\n');
 
-    if (std.mem.startsWith(u8, path, "/var/") or
-        std.mem.startsWith(u8, path, "/tmp/") or
-        std.mem.startsWith(u8, path, "/etc/"))
-    {
-        var tmp_buf: [1024]u8 = undefined;
-        if (path.len + 8 <= tmp_buf.len) {
-            @memcpy(tmp_buf[0..8], "/private");
-            @memcpy(tmp_buf[8 .. 8 + path.len], path);
-            try list.appendSlice(px.alloc, "  ");
-            try appendSbplExprEscaped(list, filter, tmp_buf[0 .. 8 + path.len]);
-            try list.append(px.alloc, '\n');
-        }
-    } else if (std.mem.startsWith(u8, path, "/private/var/") or
-        std.mem.startsWith(u8, path, "/private/tmp/") or
-        std.mem.startsWith(u8, path, "/private/etc/"))
+    if (matchesExactOrPrefix(path, "/var") or
+        matchesExactOrPrefix(path, "/tmp") or
+        matchesExactOrPrefix(path, "/etc"))
     {
         try list.appendSlice(px.alloc, "  ");
-        try appendSbplExprEscaped(list, filter, path[8..]);
+        try appendSbplExprEscapedParts(list, filter, "/private", path);
+        try list.append(px.alloc, '\n');
+    } else if (matchesExactOrPrefix(path, "/private/var") or
+        matchesExactOrPrefix(path, "/private/tmp") or
+        matchesExactOrPrefix(path, "/private/etc"))
+    {
+        try list.appendSlice(px.alloc, "  ");
+        try appendSbplExprEscapedParts(list, filter, "", path[8..]);
         try list.append(px.alloc, '\n');
     }
 }
@@ -104,17 +118,18 @@ fn buildSeatbeltProfile(
     // (including `hw.pagesize_compat`), making `sysconf(_SC_PAGESIZE)` return -1 and
     // aborting Rust/libc stack guard-page `mmap(MAP_FIXED)` with EINVAL. Deny `sysctl*`
     // and `sysctl-write` first, then explicitly re-allow `sysctl-read`.
+    // Default-deny mach-lookup and re-allow only minimal dyld/libSystem services so
+    // network/XPC/launch/prefs/keychain services (mDNSResponder, nsurlsessiond, networkd,
+    // cfprefsd, launchservicesd, lsd, xpc.launchd, SecurityServer, pasteboard, tccd) stay blocked.
     try buf.appendSlice(
         px.alloc,
-        "(deny mach-lookup\n" ++
-            "  (global-name \"com.apple.SecurityServer\")\n" ++
-            "  (global-name \"com.apple.securityd\")\n" ++
-            "  (global-name \"com.apple.authd\")\n" ++
-            "  (global-name \"com.apple.pasteboard.1\")\n" ++
-            "  (global-name \"com.apple.coreservices.appleevents\")\n" ++
-            "  (global-name \"com.apple.windowserver.active\")\n" ++
-            "  (global-name \"com.apple.tccd\")\n" ++
-            "  (global-name \"com.apple.tccd.system\"))\n" ++
+        "(deny mach-lookup)\n" ++
+            "(allow mach-lookup\n" ++
+            "  (global-name \"com.apple.system.logger\")\n" ++
+            "  (global-name \"com.apple.system.notification_center\")\n" ++
+            "  (global-name \"com.apple.system.opendirectoryd.libinfo\")\n" ++
+            "  (global-name \"com.apple.diagnosticd\")\n" ++
+            "  (global-name \"com.apple.bsd.dirhelper\"))\n" ++
             "(deny iokit-open)\n" ++
             "(deny nvram*)\n" ++
             "(deny system-fsctl)\n" ++
@@ -125,7 +140,7 @@ fn buildSeatbeltProfile(
             "(allow sysctl-read)\n",
     );
 
-    try buf.appendSlice(px.alloc, "(deny file-read-data)\n(allow file-read-data\n  (literal \"/\")\n");
+    try buf.appendSlice(px.alloc, "(deny file-read-data)\n(deny file-read-xattr)\n(allow file-read-data file-read-xattr\n  (literal \"/\")\n");
     const sys_ro = [_][]const u8{
         "/System",
         "/usr",
@@ -135,8 +150,6 @@ fn buildSeatbeltProfile(
         "/AppleInternal",
         "/dev",
         "/etc",
-        "/private/etc",
-        "/private/var/db",
         "/var/db",
     };
     for (sys_ro) |p| {
@@ -439,16 +452,23 @@ export fn wl_harden_current_process_dacl(out_win32_err: ?*u32) callconv(.c) u32 
     return px.hardenProcessCommon(e);
 }
 
-test "Seatbelt SBPL profile denies sensitive mach-lookup, iokit-open, sysctl-write while re-allowing sysctl-read after deny" {
+test "Seatbelt SBPL profile default-denies mach-lookup and file-read-xattr while allowing minimal dyld services (S1A-H7)" {
     const prof = try buildSeatbeltProfile("/usr/bin/true", "/tmp/ro", "/tmp/rw", true);
     defer px.alloc.free(prof);
     try std.testing.expect(std.mem.indexOf(u8, prof, "(deny network*)") != null);
     try std.testing.expect(std.mem.indexOf(u8, prof, "(deny process-fork)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, prof, "(deny mach-lookup") != null);
-    try std.testing.expect(std.mem.indexOf(u8, prof, "com.apple.SecurityServer") != null);
-    try std.testing.expect(std.mem.indexOf(u8, prof, "com.apple.pasteboard.1") != null);
-    try std.testing.expect(std.mem.indexOf(u8, prof, "com.apple.coreservices.appleevents") != null);
-    try std.testing.expect(std.mem.indexOf(u8, prof, "com.apple.tccd") != null);
+    const deny_mach = std.mem.indexOf(u8, prof, "(deny mach-lookup)") orelse return error.TestUnexpectedResult;
+    const allow_mach = std.mem.indexOf(u8, prof, "(allow mach-lookup\n") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(deny_mach < allow_mach);
+    try std.testing.expect(std.mem.indexOf(u8, prof, "com.apple.system.logger") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prof, "com.apple.system.notification_center") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prof, "com.apple.system.opendirectoryd.libinfo") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prof, "com.apple.diagnosticd") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prof, "com.apple.bsd.dirhelper") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prof, "com.apple.SecurityServer") == null);
+    try std.testing.expect(std.mem.indexOf(u8, prof, "com.apple.mDNSResponder") == null);
+    try std.testing.expect(std.mem.indexOf(u8, prof, "com.apple.nsurlsessiond") == null);
+    try std.testing.expect(std.mem.indexOf(u8, prof, "com.apple.cfprefsd") == null);
     try std.testing.expect(std.mem.indexOf(u8, prof, "(deny iokit-open)") != null);
     try std.testing.expect(std.mem.indexOf(u8, prof, "(deny nvram*)") != null);
     try std.testing.expect(std.mem.indexOf(u8, prof, "(deny system-fsctl)") != null);
@@ -457,4 +477,36 @@ test "Seatbelt SBPL profile denies sensitive mach-lookup, iokit-open, sysctl-wri
     const deny_sysctl_write = std.mem.indexOf(u8, prof, "(deny sysctl-write)") orelse return error.TestUnexpectedResult;
     const allow_sysctl_read = std.mem.indexOf(u8, prof, "(allow sysctl-read)") orelse return error.TestUnexpectedResult;
     try std.testing.expect(deny_sysctl_write < allow_sysctl_read);
+    const deny_xattr = std.mem.indexOf(u8, prof, "(deny file-read-xattr)") orelse return error.TestUnexpectedResult;
+    const allow_read_xattr = std.mem.indexOf(u8, prof, "(allow file-read-data file-read-xattr\n") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(deny_xattr < allow_read_xattr);
+}
+
+test "Seatbelt /private alias expansion handles exact roots, trailing slashes, and >1024-byte paths (S1A-M2)" {
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(px.alloc);
+
+    try appendSbplSubpathWithAliases(&list, "/tmp");
+    try appendSbplSubpathWithAliases(&list, "/var/");
+    try appendSbplSubpathWithAliases(&list, "/private/etc/");
+    try appendSbplSubpathWithAliases(&list, "/tmpdir");
+
+    var long_path: [1150]u8 = undefined;
+    @memcpy(long_path[0..5], "/tmp/");
+    @memset(long_path[5..], 'a');
+    try appendSbplSubpathWithAliases(&list, &long_path);
+
+    const out = list.items;
+    try std.testing.expect(std.mem.indexOf(u8, out, "(subpath \"/tmp\")\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "(subpath \"/private/tmp\")\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "(subpath \"/var\")\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "(subpath \"/private/var\")\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "(subpath \"/private/etc\")\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "(subpath \"/etc\")\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "(subpath \"/private/tmpdir\")") == null);
+
+    var expected_long_alias: [8 + long_path.len]u8 = undefined;
+    @memcpy(expected_long_alias[0..8], "/private");
+    @memcpy(expected_long_alias[8..], &long_path);
+    try std.testing.expect(std.mem.indexOf(u8, out, &expected_long_alias) != null);
 }

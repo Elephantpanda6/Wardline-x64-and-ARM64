@@ -12,11 +12,14 @@ pub struct ResolvedRoot {
 #[cfg(windows)]
 mod os_impl {
     use std::fs::File;
+    use std::io::ErrorKind;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::FromRawHandle;
     use std::path::{Component, Path, PathBuf};
 
-    use wardline_core::path::{is_host_prefix_match, normalize_windows_lexical_path};
+    use wardline_core::path::{
+        is_host_prefix_match, normalize_windows_lexical_path, validate_safe_windows_path,
+    };
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, GetFileInformationByHandle, GetFinalPathNameByHandleW,
@@ -47,6 +50,13 @@ mod os_impl {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect()
+    }
+
+    fn validate_win_path_str(path: &Path) -> Result<(), PlatformError> {
+        let s = path
+            .to_str()
+            .ok_or_else(|| PlatformError::Denied("non-UTF-8 Windows path rejected".into()))?;
+        validate_safe_windows_path(s).map_err(|e| PlatformError::Denied(e.to_string()))
     }
 
     fn open_no_follow(path: &Path, desired_access: u32) -> Result<OwnedHandle, PlatformError> {
@@ -135,9 +145,13 @@ mod os_impl {
                 }
                 Component::Normal(part) => {
                     cur.push(part);
-                    if cur.exists() || cur.symlink_metadata().is_ok() {
-                        let ah = open_no_follow(&cur, FILE_READ_ATTRIBUTES)?;
-                        assert_handle_not_reparse(ah.0, &cur)?;
+                    match std::fs::symlink_metadata(&cur) {
+                        Ok(_) => {
+                            let ah = open_no_follow(&cur, FILE_READ_ATTRIBUTES)?;
+                            assert_handle_not_reparse(ah.0, &cur)?;
+                        }
+                        Err(e) if e.kind() == ErrorKind::NotFound => break,
+                        Err(e) => return Err(PlatformError::Io(e)),
                     }
                 }
             }
@@ -157,25 +171,32 @@ mod os_impl {
             ))
         })?;
 
-        let root_h = open_no_follow(root, FILE_READ_ATTRIBUTES)?;
-        assert_handle_not_reparse(root_h.0, root)?;
-
-        let mut cur = root.to_path_buf();
+        let mut comps = Vec::new();
         for comp in rel.components() {
             match comp {
                 Component::CurDir => continue,
-                Component::Normal(part) => {
-                    cur.push(part);
-                    if cur.exists() || cur.symlink_metadata().is_ok() {
-                        let h = open_no_follow(&cur, FILE_READ_ATTRIBUTES)?;
-                        assert_handle_not_reparse(h.0, &cur)?;
-                    }
-                }
+                Component::Normal(part) => comps.push(part),
                 _ => {
                     return Err(PlatformError::Denied(
                         "unexpected non-normal path component after normalization".into(),
                     ));
                 }
+            }
+        }
+
+        let root_h = open_no_follow(root, FILE_READ_ATTRIBUTES)?;
+        assert_handle_not_reparse(root_h.0, root)?;
+
+        let mut cur = root.to_path_buf();
+        for part in comps {
+            cur.push(part);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(_) => {
+                    let h = open_no_follow(&cur, FILE_READ_ATTRIBUTES)?;
+                    assert_handle_not_reparse(h.0, &cur)?;
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => break,
+                Err(e) => return Err(PlatformError::Io(e)),
             }
         }
         Ok(())
@@ -209,6 +230,7 @@ mod os_impl {
         candidate_pb: &Path,
         allowed_roots: &[ResolvedRoot],
     ) -> Result<(File, String), PlatformError> {
+        validate_win_path_str(candidate_pb)?;
         let h = open_no_follow(candidate_pb, 0x8000_0000)?;
         assert_handle_not_reparse(h.0, candidate_pb)?;
         let final_path = final_dos_path_from_handle(h.0)?;
@@ -226,12 +248,25 @@ mod os_impl {
     }
 
     pub fn open_write_verified(
-        _parent_pin: &PinnedDir,
+        parent_pin: &PinnedDir,
         canonical_target: &Path,
         candidate_pb: &Path,
         write_roots: &[ResolvedRoot],
     ) -> Result<(File, String), PlatformError> {
         const GENERIC_WRITE_MASK: u32 = 0x4000_0000;
+        validate_win_path_str(canonical_target)?;
+        validate_win_path_str(candidate_pb)?;
+
+        let final_parent = final_dos_path_from_handle(parent_pin.0)?;
+        if !write_roots
+            .iter()
+            .any(|r| is_host_prefix_match(&final_parent, &r.canonical))
+        {
+            return Err(PlatformError::Denied(format!(
+                "pinned parent '{final_parent}' escaped workspace_write"
+            )));
+        }
+
         let wpath = to_wide_z(canonical_target);
         let h = unsafe {
             CreateFileW(
@@ -270,6 +305,7 @@ mod os_impl {
 mod os_impl {
     use std::ffi::CString;
     use std::fs::File;
+    use std::io::ErrorKind;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::io::{FromRawFd, RawFd};
     use std::path::{Component, Path, PathBuf};
@@ -299,7 +335,10 @@ mod os_impl {
     }
 
     fn os_err_or_reparse(err: std::io::Error, label: &Path) -> PlatformError {
-        if err.raw_os_error() == Some(libc::ELOOP) {
+        let is_symlink_err = err.raw_os_error() == Some(libc::ELOOP);
+        #[cfg(target_os = "freebsd")]
+        let is_symlink_err = is_symlink_err || err.raw_os_error() == Some(libc::EMLINK);
+        if is_symlink_err {
             PlatformError::ReparseBlocked(format!(
                 "component '{}' is a POSIX symlink (ELOOP blocked)",
                 label.display()
@@ -311,11 +350,29 @@ mod os_impl {
 
     fn open_no_follow(path: &Path, flags: libc::c_int) -> Result<OwnedFd, PlatformError> {
         let cpath = path_to_cstr(path)?;
-        let fd = unsafe { libc::open(cpath.as_ptr(), flags | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+        let fd = unsafe {
+            libc::open(
+                cpath.as_ptr(),
+                flags | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
         if fd < 0 {
             return Err(os_err_or_reparse(std::io::Error::last_os_error(), path));
         }
         Ok(OwnedFd(fd))
+    }
+
+    fn clear_nonblock(fd: RawFd) -> Result<(), PlatformError> {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(PlatformError::Io(std::io::Error::last_os_error()));
+        }
+        if (flags & libc::O_NONBLOCK) != 0
+            && unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0
+        {
+            return Err(PlatformError::Io(std::io::Error::last_os_error()));
+        }
+        Ok(())
     }
 
     fn assert_fd_not_symlink(fd: RawFd, label: &Path) -> Result<libc::stat, PlatformError> {
@@ -323,9 +380,16 @@ mod os_impl {
         if unsafe { libc::fstat(fd, &mut st) } != 0 {
             return Err(PlatformError::Io(std::io::Error::last_os_error()));
         }
-        if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+        let ftype = st.st_mode & libc::S_IFMT;
+        if ftype == libc::S_IFLNK {
             return Err(PlatformError::ReparseBlocked(format!(
                 "component '{}' is a symlink",
+                label.display()
+            )));
+        }
+        if ftype != libc::S_IFREG && ftype != libc::S_IFDIR {
+            return Err(PlatformError::Denied(format!(
+                "special file '{}' (FIFO/device/socket) is not permitted",
                 label.display()
             )));
         }
@@ -382,13 +446,17 @@ mod os_impl {
                 }
                 Component::Normal(part) => {
                     cur.push(part);
-                    if let Ok(meta) = std::fs::symlink_metadata(&cur) {
-                        if meta.file_type().is_symlink() {
-                            return Err(PlatformError::ReparseBlocked(format!(
-                                "component '{}' is a POSIX symlink",
-                                cur.display()
-                            )));
+                    match std::fs::symlink_metadata(&cur) {
+                        Ok(meta) => {
+                            if meta.file_type().is_symlink() {
+                                return Err(PlatformError::ReparseBlocked(format!(
+                                    "component '{}' is a POSIX symlink",
+                                    cur.display()
+                                )));
+                            }
                         }
+                        Err(e) if e.kind() == ErrorKind::NotFound => break,
+                        Err(e) => return Err(PlatformError::Io(e)),
                     }
                 }
                 Component::Prefix(_) => {}
@@ -409,13 +477,19 @@ mod os_impl {
         })?;
 
         let mut dir_fd = open_no_follow(root, libc::O_RDONLY | libc::O_DIRECTORY)?;
-        let comps: Vec<_> = rel
-            .components()
-            .filter_map(|c| match c {
-                Component::Normal(p) => Some(p),
-                _ => None,
-            })
-            .collect();
+        let mut comps = Vec::new();
+        for comp in rel.components() {
+            match comp {
+                Component::CurDir => continue,
+                Component::Normal(p) => comps.push(p),
+                _ => {
+                    return Err(PlatformError::Denied(
+                        "unexpected non-normal path component in verify_no_reparse_from_root"
+                            .into(),
+                    ));
+                }
+            }
+        }
         for (idx, part) in comps.iter().enumerate() {
             let cname = CString::new(part.as_bytes())
                 .map_err(|_| PlatformError::Denied("embedded NUL in path segment".into()))?;
@@ -427,23 +501,35 @@ mod os_impl {
             if rc != 0 {
                 let err = std::io::Error::last_os_error();
                 if err.raw_os_error() == Some(libc::ENOENT) {
-                    continue;
+                    break;
                 }
                 return Err(PlatformError::Io(err));
             }
-            if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+            let ftype = st.st_mode & libc::S_IFMT;
+            if ftype == libc::S_IFLNK {
                 return Err(PlatformError::ReparseBlocked(format!(
                     "component '{}' inside '{}' is a POSIX symlink",
                     Path::new(part).display(),
                     root.display()
                 )));
             }
-            if !is_last && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+            if !is_last {
+                if ftype != libc::S_IFDIR {
+                    return Err(PlatformError::Denied(format!(
+                        "intermediate component '{}' inside '{}' is not a directory",
+                        Path::new(part).display(),
+                        root.display()
+                    )));
+                }
                 let next_fd = unsafe {
                     libc::openat(
                         dir_fd.0,
                         cname.as_ptr(),
-                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        libc::O_RDONLY
+                            | libc::O_DIRECTORY
+                            | libc::O_NOFOLLOW
+                            | libc::O_NONBLOCK
+                            | libc::O_CLOEXEC,
                     )
                 };
                 if next_fd < 0 {
@@ -469,6 +555,13 @@ mod os_impl {
         allowed_roots: &[ResolvedRoot],
     ) -> Result<(File, String), PlatformError> {
         let fd = open_no_follow(candidate_pb, libc::O_RDONLY)?;
+        let st = assert_fd_not_symlink(fd.0, candidate_pb)?;
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Err(PlatformError::Denied(format!(
+                "read target '{}' is not a regular file",
+                candidate_pb.display()
+            )));
+        }
         let final_path = final_path_from_fd(fd.0, candidate_pb)?;
         if !allowed_roots
             .iter()
@@ -478,6 +571,7 @@ mod os_impl {
                 "resolved path '{final_path}' escaped workspace roots"
             )));
         }
+        clear_nonblock(fd.0)?;
         let file = unsafe { File::from_raw_fd(fd.0) };
         std::mem::forget(fd);
         Ok((file, final_path))
@@ -489,38 +583,105 @@ mod os_impl {
         candidate_pb: &Path,
         write_roots: &[ResolvedRoot],
     ) -> Result<(File, String), PlatformError> {
+        let parent_hint = canonical_target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("/"));
+        let parent_final = final_path_from_fd(parent_pin.0, parent_hint)?;
+        if !write_roots
+            .iter()
+            .any(|r| is_host_prefix_match(&parent_final, &r.canonical))
+        {
+            return Err(PlatformError::Denied(format!(
+                "pinned parent '{parent_final}' escaped workspace_write"
+            )));
+        }
+
         let file_name = canonical_target
             .file_name()
             .ok_or_else(|| PlatformError::Denied("missing target file name".into()))?;
         let cname = CString::new(file_name.as_bytes())
             .map_err(|_| PlatformError::Denied("embedded NUL in file name".into()))?;
+
+        // First attempt exclusive creation so we know whether we newly created the inode and can
+        // unlink it cleanly if any post-open verification fails.
+        let mut created_new = true;
         let fd_num = unsafe {
             libc::openat(
                 parent_pin.0,
                 cname.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                libc::O_WRONLY
+                    | libc::O_CREAT
+                    | libc::O_EXCL
+                    | libc::O_NOFOLLOW
+                    | libc::O_NONBLOCK
+                    | libc::O_CLOEXEC,
                 0o600,
             )
         };
-        if fd_num < 0 {
-            return Err(os_err_or_reparse(
-                std::io::Error::last_os_error(),
-                candidate_pb,
-            ));
-        }
+        let fd_num = if fd_num >= 0 {
+            fd_num
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EEXIST) {
+                created_new = false;
+                let existing_fd = unsafe {
+                    libc::openat(
+                        parent_pin.0,
+                        cname.as_ptr(),
+                        libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                    )
+                };
+                if existing_fd < 0 {
+                    return Err(os_err_or_reparse(
+                        std::io::Error::last_os_error(),
+                        candidate_pb,
+                    ));
+                }
+                existing_fd
+            } else {
+                return Err(os_err_or_reparse(err, candidate_pb));
+            }
+        };
+
         let target_fd = OwnedFd(fd_num);
-        let final_target = final_path_from_fd(target_fd.0, canonical_target)?;
-        if !write_roots
-            .iter()
-            .any(|r| is_host_prefix_match(&final_target, &r.canonical))
-        {
-            return Err(PlatformError::Denied(format!(
-                "resolved target '{final_target}' escaped workspace_write"
-            )));
+        let verify_res = (|| -> Result<String, PlatformError> {
+            let st = assert_fd_not_symlink(target_fd.0, candidate_pb)?;
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                return Err(PlatformError::Denied(format!(
+                    "write target '{}' is not a regular file",
+                    candidate_pb.display()
+                )));
+            }
+            let final_target = final_path_from_fd(target_fd.0, canonical_target)?;
+            if !write_roots
+                .iter()
+                .any(|r| is_host_prefix_match(&final_target, &r.canonical))
+            {
+                return Err(PlatformError::Denied(format!(
+                    "resolved target '{final_target}' escaped workspace_write"
+                )));
+            }
+            clear_nonblock(target_fd.0)?;
+            Ok(final_target)
+        })();
+
+        match verify_res {
+            Ok(final_target) => {
+                let file = unsafe { File::from_raw_fd(target_fd.0) };
+                std::mem::forget(target_fd);
+                Ok((file, final_target))
+            }
+            Err(e) => {
+                drop(target_fd);
+                if created_new {
+                    unsafe {
+                        let _ = libc::unlinkat(parent_pin.0, cname.as_ptr(), 0);
+                    }
+                }
+                Err(e)
+            }
         }
-        let file = unsafe { File::from_raw_fd(target_fd.0) };
-        std::mem::forget(target_fd);
-        Ok((file, final_target))
     }
 }
 
@@ -534,4 +695,159 @@ pub fn ensure_clean_read_target(
     allowed_roots: &[ResolvedRoot],
 ) -> Result<(File, String), PlatformError> {
     open_read_verified(candidate_pb, allowed_roots)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn fresh_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "wardline_fs_safe_{}_{}_{}",
+            tag,
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn verify_no_reparse_from_root_rejects_parent_dir_traversal() {
+        let root = fresh_dir("parent_dir");
+        let traversal = root.join("sub").join("..").join("..").join("escape.txt");
+        assert!(matches!(
+            verify_no_reparse_from_root(&root, &traversal),
+            Err(PlatformError::Denied(_))
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_verify_no_reparse_breaks_on_enoent_and_rejects_non_dir_intermediate() {
+        let root = fresh_dir("unix_enoent");
+        let outside = fresh_dir("unix_outside");
+        std::fs::write(root.join("regular.txt"), b"file").expect("write regular");
+        std::os::unix::fs::symlink(&outside, root.join("sym")).expect("symlink");
+
+        // Intermediate regular file before leaf MUST return Denied.
+        assert!(matches!(
+            verify_no_reparse_from_root(&root, &root.join("regular.txt").join("child.txt")),
+            Err(PlatformError::Denied(_))
+        ));
+
+        // Missing intermediate dir before a name that happens to match a root symlink MUST break
+        // on ENOENT (returning Ok) instead of probing `root/sym` in the parent fd!
+        verify_no_reparse_from_root(&root, &root.join("nonexistent_dir").join("sym"))
+            .expect("missing parent should break on ENOENT");
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_fifo_is_rejected_without_deadlock_and_regular_files_clear_nonblock() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::AsRawFd;
+
+        let root = fresh_dir("unix_fifo");
+        let canon = resolve_existing_final_path(&root).expect("resolve root");
+        let allowed = vec![ResolvedRoot {
+            lexical: canon.clone(),
+            canonical: canon,
+        }];
+
+        let fifo = root.join("deadlock.fifo");
+        let cfifo = CString::new(fifo.as_os_str().as_bytes()).expect("cstr");
+        assert_eq!(unsafe { libc::mkfifo(cfifo.as_ptr(), 0o600) }, 0);
+
+        // Read & resolve on FIFO must return immediately (not hang!) with Denied.
+        assert!(matches!(
+            open_read_verified(&fifo, &allowed),
+            Err(PlatformError::Denied(_))
+        ));
+        assert!(matches!(
+            resolve_existing_final_path(&fifo),
+            Err(PlatformError::Denied(_))
+        ));
+
+        // Write on FIFO without a reader fails immediately (ENXIO/Denied), never hangs.
+        let (pin, _) = open_dir_pin_no_delete(&root).expect("pin root");
+        assert!(open_write_verified(&pin, &fifo, &fifo, &allowed).is_err());
+
+        // Regular file open_write_verified and open_read_verified clear O_NONBLOCK.
+        let reg = root.join("regular.txt");
+        let (wf, _) = open_write_verified(&pin, &reg, &reg, &allowed).expect("open write reg");
+        let wflags = unsafe { libc::fcntl(wf.as_raw_fd(), libc::F_GETFL) };
+        assert!(wflags >= 0 && (wflags & libc::O_NONBLOCK) == 0);
+        drop(wf);
+
+        let (rf, _) = open_read_verified(&reg, &allowed).expect("open read reg");
+        let rflags = unsafe { libc::fcntl(rf.as_raw_fd(), libc::F_GETFL) };
+        assert!(rflags >= 0 && (rflags & libc::O_NONBLOCK) == 0);
+        drop(rf);
+
+        // open_write_verified rejects parent_pin outside write_roots BEFORE creating any file!
+        let outside = fresh_dir("unix_outside_write");
+        let (outside_pin, _) = open_dir_pin_no_delete(&outside).expect("pin outside");
+        let escaped_target = outside.join("should_never_be_created.txt");
+        assert!(matches!(
+            open_write_verified(&outside_pin, &escaped_target, &escaped_target, &allowed),
+            Err(PlatformError::Denied(_))
+        ));
+        assert!(!escaped_target.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_rejects_ads_and_outside_parent_pin_before_create() {
+        let root = fresh_dir("win_ads");
+        let outside = fresh_dir("win_outside");
+        let canon = resolve_existing_final_path(&root).expect("resolve root");
+        let allowed = vec![ResolvedRoot {
+            lexical: canon.clone(),
+            canonical: canon,
+        }];
+
+        let normal = root.join("ok.txt");
+        std::fs::write(&normal, b"ok").expect("write ok");
+
+        let ads = PathBuf::from(format!("{}:hidden_stream", normal.display()));
+        assert!(matches!(
+            open_read_verified(&ads, &allowed),
+            Err(PlatformError::Denied(_))
+        ));
+
+        let (pin, _) = open_dir_pin_no_delete(&root).expect("pin root");
+        assert!(matches!(
+            open_write_verified(&pin, &ads, &ads, &allowed),
+            Err(PlatformError::Denied(_))
+        ));
+
+        // Reserved DOS name rejected before CreateFileW.
+        let con = root.join("CON.txt");
+        assert!(matches!(
+            open_write_verified(&pin, &con, &con, &allowed),
+            Err(PlatformError::Denied(_))
+        ));
+
+        // Pinned parent outside write_roots rejected BEFORE CreateFileW creates any file.
+        let (outside_pin, _) = open_dir_pin_no_delete(&outside).expect("pin outside");
+        let escaped = outside.join("never_created.txt");
+        assert!(matches!(
+            open_write_verified(&outside_pin, &escaped, &escaped, &allowed),
+            Err(PlatformError::Denied(_))
+        ));
+        assert!(!escaped.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
 }

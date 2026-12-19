@@ -7,11 +7,26 @@ use serde_json::{json, Value};
 use wardline_core::IsolationLevel;
 
 use crate::driver::{IsolationBackend, SandboxInitError};
-use crate::golden_image::verify_golden_image_dir;
+use crate::golden_image::{validate_manifest_rel_filename, verify_golden_image_dir};
 use crate::l15_gvisor::read_capped_and_drain;
+use crate::l2_firecracker::extract_guest_args;
 use crate::{EngineStatus, HostCapabilitiesRaw, SpawnConfig, SpawnOutput};
 
 pub const HCS_RUNNER_FILENAME: &str = "wardline-hcs-runner.exe";
+pub(crate) const RUNNER_ERROR_PARSE_MIN_CAP: usize = 16 * 1024;
+pub(crate) const HELPER_TIMEOUT_HEADROOM_MS: u64 = 10_000;
+
+/// Detects a runner JSON error payload prefix even if stderr was truncated before the closing brace.
+pub(crate) fn has_runner_error_json_prefix(stderr: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(stderr);
+    let is_err_line = |s: &str| {
+        let t = s.trim_start();
+        t.starts_with(r#"{"status":"error""#)
+            || t.starts_with(r#"{"status": "error""#)
+            || (t.starts_with(r#"{"code":"#) && t.contains("Virtualization.framework"))
+    };
+    is_err_line(&text) || text.lines().any(is_err_line)
+}
 
 /// Discovers the native Windows HCS runner helper in deterministic precedence order:
 /// 1. Explicit `configured` (`runner_path`) — fail-closed if explicitly set to a missing path.
@@ -128,6 +143,15 @@ pub fn run_hcs_helper_capped(
     uvm_cfg: &Value,
     cfg: &SpawnConfig,
 ) -> Result<SpawnOutput, SandboxInitError> {
+    run_hcs_helper_capped_with_headroom(runner_bin, uvm_cfg, cfg, HELPER_TIMEOUT_HEADROOM_MS)
+}
+
+pub(crate) fn run_hcs_helper_capped_with_headroom(
+    runner_bin: &Path,
+    uvm_cfg: &Value,
+    cfg: &SpawnConfig,
+    headroom_ms: u64,
+) -> Result<SpawnOutput, SandboxInitError> {
     if !runner_bin.is_file() {
         return Err(SandboxInitError::IsolationUnavailable {
             required: cfg.isolation,
@@ -139,11 +163,8 @@ pub fn run_hcs_helper_capped(
     }
     let cfg_json = serde_json::to_string(uvm_cfg)
         .map_err(|e| SandboxInitError::InvalidConfig(e.to_string()))?;
-    let exec_args: &[String] = match cfg.argv.as_deref() {
-        Some([_, rest @ ..]) => rest,
-        _ => &[],
-    };
-    let args_json = serde_json::to_string(exec_args)
+    let exec_args = extract_guest_args(cfg);
+    let args_json = serde_json::to_string(&exec_args)
         .map_err(|e| SandboxInitError::InvalidConfig(e.to_string()))?;
     let timeout_ms = cfg.timeout_ms.max(100);
 
@@ -170,6 +191,7 @@ pub fn run_hcs_helper_capped(
     } else {
         cfg.max_output_bytes
     };
+    let err_cap = cap.max(RUNNER_ERROR_PARSE_MIN_CAP);
     let out_rx = child.stdout.take().map(|out| {
         let (tx, rx) = std::sync::mpsc::channel();
         thread::spawn(move || {
@@ -180,12 +202,12 @@ pub fn run_hcs_helper_capped(
     let err_rx = child.stderr.take().map(|err| {
         let (tx, rx) = std::sync::mpsc::channel();
         thread::spawn(move || {
-            let _ = tx.send(read_capped_and_drain(err, cap));
+            let _ = tx.send(read_capped_and_drain(err, err_cap));
         });
         rx
     });
 
-    let timeout = Duration::from_millis(u64::from(cfg.timeout_ms.max(100)));
+    let timeout = Duration::from_millis(u64::from(timeout_ms).saturating_add(headroom_ms));
     let start = Instant::now();
     let mut timed_out = false;
     let exit_code = loop {
@@ -215,12 +237,13 @@ pub fn run_hcs_helper_capped(
                 .ok()
         })
         .unwrap_or_default();
-    let (stderr, stderr_truncated) = err_rx
+    let (mut stderr, raw_stderr_truncated) = err_rx
         .and_then(|rx| {
             rx.recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
                 .ok()
         })
         .unwrap_or_default();
+    let stderr_truncated = raw_stderr_truncated || stderr.len() > cap;
 
     if !timed_out && exit_code != 0 && stdout.is_empty() {
         if let Some(reason) = parse_hcs_runner_error_json(&stderr) {
@@ -229,6 +252,16 @@ pub fn run_hcs_helper_capped(
                 reason: format!("Windows Hyper-V HCS runner failed: {reason}"),
             });
         }
+        if stderr_truncated && has_runner_error_json_prefix(&stderr) {
+            return Err(SandboxInitError::IsolationUnavailable {
+                required: cfg.isolation,
+                reason: "Windows Hyper-V HCS runner failed with truncated JSON error payload"
+                    .into(),
+            });
+        }
+    }
+    if stderr.len() > cap {
+        stderr.truncate(cap);
     }
 
     Ok(SpawnOutput {
@@ -292,6 +325,8 @@ impl IsolationBackend for HcsBackend {
             SandboxInitError::InvalidConfig("HCS image signing pubkey must be configured".into())
         })?;
         let manifest = verify_golden_image_dir(dir, pk)?;
+        let kernel_path = validate_manifest_rel_filename(dir, &manifest.kernel_file)?;
+        let rootfs_path = validate_manifest_rel_filename(dir, &manifest.rootfs_file)?;
         if !probe_hcs_runtime() {
             return Err(SandboxInitError::IsolationUnavailable {
                 required: cfg.isolation,
@@ -301,9 +336,9 @@ impl IsolationBackend for HcsBackend {
 
         let mut uvm_cfg = build_hcs_uvm_config(cfg, dir);
         uvm_cfg["VirtualMachine"]["Chipset"]["LinuxKernelDirect"]["KernelFilePath"] =
-            json!(dir.join(&manifest.kernel_file).display().to_string());
+            json!(kernel_path.display().to_string());
         uvm_cfg["VirtualMachine"]["Chipset"]["LinuxKernelDirect"]["InitRdPath"] =
-            json!(dir.join(&manifest.rootfs_file).display().to_string());
+            json!(rootfs_path.display().to_string());
         let Some(runner_bin) = find_hcs_runner(self.runner_path.as_deref()) else {
             return Err(SandboxInitError::IsolationUnavailable {
                 required: cfg.isolation,
@@ -329,5 +364,53 @@ mod tests {
         assert!(dev.contains_key("HvSocket"));
         assert!(!dev.contains_key("NetworkAdapters"));
         assert!(!dev.contains_key("Networking"));
+    }
+
+    #[test]
+    fn has_runner_error_json_prefix_detects_truncated_hcs_and_vz_error_payloads() {
+        assert!(has_runner_error_json_prefix(
+            br#"{"status":"error","code":"hcs_create_failed","message":"truncated..."#
+        ));
+        assert!(has_runner_error_json_prefix(
+            br#"  {"status": "error", "code": "x""#
+        ));
+        assert!(has_runner_error_json_prefix(
+            br#"{"code":"vz_start_failed","framework":"Virtualization.framework","message":"truncated..."#
+        ));
+        assert!(!has_runner_error_json_prefix(b"ordinary guest stderr"));
+        assert!(!has_runner_error_json_prefix(br#"{"status":"ok"}"#));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hcs_helper_kills_hanging_child_on_timeout_with_headroom() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "wardline_hcs_to_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let helper = dir.join("hang.sh");
+        std::fs::write(&helper, "#!/bin/sh\nsleep 10\n").unwrap();
+        let mut perms = std::fs::metadata(&helper).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&helper, perms).unwrap();
+
+        let cfg = SpawnConfig {
+            executable: "/bin/true".into(),
+            isolation: IsolationLevel::L2,
+            timeout_ms: 100,
+            ..Default::default()
+        };
+        let uvm = build_hcs_uvm_config(&cfg, &dir);
+        let out = run_hcs_helper_capped_with_headroom(&helper, &uvm, &cfg, 0)
+            .expect("timed out helper returns TimeoutKilled SpawnOutput");
+        assert!(out.timed_out);
+        assert_eq!(out.status, EngineStatus::TimeoutKilled);
+        assert_eq!(out.exit_code, 137);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

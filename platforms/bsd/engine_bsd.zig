@@ -4,12 +4,136 @@ const common = @import("common");
 const px = common.posix;
 const c = std.c;
 
+const CAP_RIGHTS_VERSION_00: u64 = 0;
+
+const CapRights = extern struct {
+    rights: [2]u64,
+};
+
+fn capRight(comptime idx: u6, comptime bit: u64) u64 {
+    return (@as(u64, 1) << (57 + idx)) | bit;
+}
+
+// Verified FreeBSD 14 <sys/capsicum.h> index-0 and index-1 capability right constants.
+const CAP_READ: u64 = capRight(0, 0x0000_0000_0000_0001);
+const CAP_WRITE: u64 = capRight(0, 0x0000_0000_0000_0002);
+const CAP_SEEK_TELL: u64 = capRight(0, 0x0000_0000_0000_0004);
+const CAP_SEEK: u64 = CAP_SEEK_TELL | 0x0000_0000_0000_0008;
+const CAP_CREATE: u64 = capRight(0, 0x0000_0000_0000_0040);
+const CAP_FEXECVE: u64 = capRight(0, 0x0000_0000_0000_0080);
+const CAP_FSYNC: u64 = capRight(0, 0x0000_0000_0000_0100);
+const CAP_FTRUNCATE: u64 = capRight(0, 0x0000_0000_0000_0200);
+const CAP_LOOKUP: u64 = capRight(0, 0x0000_0000_0000_0400);
+const CAP_FSTAT: u64 = capRight(0, 0x0000_0000_0008_0000);
+const CAP_FSTATAT: u64 = CAP_FSTAT | CAP_LOOKUP;
+const CAP_FUTIMES: u64 = capRight(0, 0x0000_0000_0020_0000);
+const CAP_FUTIMESAT: u64 = CAP_FUTIMES | CAP_LOOKUP;
+const CAP_LINKAT_TARGET: u64 = CAP_LOOKUP | 0x0000_0000_0040_0000;
+const CAP_MKDIRAT: u64 = CAP_LOOKUP | 0x0000_0000_0080_0000;
+const CAP_RENAMEAT_SOURCE: u64 = CAP_LOOKUP | 0x0000_0000_0400_0000;
+const CAP_SYMLINKAT: u64 = CAP_LOOKUP | 0x0000_0000_0800_0000;
+const CAP_UNLINKAT: u64 = CAP_LOOKUP | 0x0000_0000_1000_0000;
+const CAP_LINKAT_SOURCE: u64 = CAP_LOOKUP | 0x0000_0200_0000_0000;
+const CAP_RENAMEAT_TARGET: u64 = CAP_LOOKUP | 0x0000_0400_0000_0000;
+const CAP_EVENT: u64 = capRight(1, 0x0000_0000_0000_0020);
+
+fn capRightsInit(comptime list: []const u64) CapRights {
+    var out = CapRights{
+        .rights = .{
+            (CAP_RIGHTS_VERSION_00 << 62) | capRight(0, 0),
+            capRight(1, 0),
+        },
+    };
+    inline for (list) |r| {
+        const idx_bits = (r >> 57) & 0x1F;
+        if (idx_bits == 1) {
+            out.rights[0] |= r;
+        } else if (idx_bits == 2) {
+            out.rights[1] |= r;
+        } else {
+            @compileError("invalid FreeBSD Capsicum capability right index");
+        }
+    }
+    return out;
+}
+
+const CAP_RO_DIR_RIGHTS = capRightsInit(&.{
+    CAP_LOOKUP,
+    CAP_READ,
+    CAP_FSTAT,
+    CAP_FSTATAT,
+    CAP_EVENT,
+});
+
+const CAP_RW_DIR_RIGHTS = capRightsInit(&.{
+    CAP_LOOKUP,
+    CAP_READ,
+    CAP_WRITE,
+    CAP_SEEK,
+    CAP_CREATE,
+    CAP_FSYNC,
+    CAP_FTRUNCATE,
+    CAP_FSTAT,
+    CAP_FSTATAT,
+    CAP_FUTIMES,
+    CAP_FUTIMESAT,
+    CAP_LINKAT_SOURCE,
+    CAP_LINKAT_TARGET,
+    CAP_MKDIRAT,
+    CAP_RENAMEAT_SOURCE,
+    CAP_RENAMEAT_TARGET,
+    CAP_SYMLINKAT,
+    CAP_UNLINKAT,
+    CAP_EVENT,
+});
+
+const CAP_EXE_FD_RIGHTS = capRightsInit(&.{
+    CAP_FEXECVE,
+    CAP_FSTAT,
+    CAP_READ,
+});
+
 extern "c" fn cap_enter() c_int;
+extern "c" fn cap_rights_limit(fd: c_int, rights: *const CapRights) c_int;
 extern "c" fn fexecve(
     fd: c_int,
     argv: [*:null]const ?[*:0]const u8,
     envp: [*:null]const ?[*:0]const u8,
 ) c_int;
+
+const Elf64PhdrCheck = union(enum) {
+    static_no_phdrs,
+    fail_closed_interp,
+    inspect: struct {
+        endian: std.builtin.Endian,
+        phoff: c.off_t,
+        phentsize: u16,
+        phnum: u16,
+        total: usize,
+    },
+};
+
+fn validateElf64PhdrHeader(hdr: *const [64]u8, max_buf_len: usize) Elf64PhdrCheck {
+    if (!std.mem.eql(u8, hdr[0..4], "\x7fELF") or hdr[4] != 2) return .static_no_phdrs;
+    const endian: std.builtin.Endian = if (hdr[5] == 2) .big else .little;
+    const phoff = std.mem.readInt(u64, hdr[32..40], endian);
+    const phentsize = std.mem.readInt(u16, hdr[54..56], endian);
+    const phnum = std.mem.readInt(u16, hdr[56..58], endian);
+    if (phnum == 0) return .static_no_phdrs;
+    if (phentsize < 4 or phnum > 64) return .fail_closed_interp;
+    if (phoff > std.math.maxInt(i64)) return .fail_closed_interp;
+    const total: usize = @as(usize, phentsize) * @as(usize, phnum);
+    if (total > max_buf_len) return .fail_closed_interp;
+    return .{
+        .inspect = .{
+            .endian = endian,
+            .phoff = @intCast(phoff),
+            .phentsize = phentsize,
+            .phnum = phnum,
+            .total = total,
+        },
+    };
+}
 
 fn elfHasPtInterp(exe_path_z: [*:0]const u8) bool {
     var flags: c.O = .{};
@@ -21,27 +145,33 @@ fn elfHasPtInterp(exe_path_z: [*:0]const u8) bool {
 
     var hdr: [64]u8 = undefined;
     if (c.read(fd, &hdr, hdr.len) < 64) return false;
-    if (!std.mem.eql(u8, hdr[0..4], "\x7fELF") or hdr[4] != 2) return false;
-    const endian: std.builtin.Endian = if (hdr[5] == 2) .big else .little;
-    const phoff = std.mem.readInt(u64, hdr[32..40], endian);
-    const phentsize = std.mem.readInt(u16, hdr[54..56], endian);
-    const phnum = std.mem.readInt(u16, hdr[56..58], endian);
-    if (phentsize < 4 or phnum == 0 or phnum > 64) return false;
 
     var buf: [4096]u8 = undefined;
-    const total: usize = @min(buf.len, @as(usize, phentsize) * @as(usize, phnum));
-    if (c.lseek(fd, @intCast(phoff), c.SEEK.SET) < 0) return false;
-    const n = c.read(fd, &buf, total);
-    if (n <= 0) return false;
+    const info = switch (validateElf64PhdrHeader(&hdr, buf.len)) {
+        .static_no_phdrs => return false,
+        .fail_closed_interp => return true,
+        .inspect => |v| v,
+    };
+
+    if (c.lseek(fd, info.phoff, c.SEEK.SET) < 0) return true;
+    const n = c.read(fd, &buf, info.total);
+    if (n < @as(isize, @intCast(info.total))) return true;
     const avail: usize = @intCast(n);
     var idx: usize = 0;
-    while (idx < phnum) : (idx += 1) {
-        const off = idx * @as(usize, phentsize);
-        if (off + 4 > avail) break;
-        const p_type = std.mem.readInt(u32, buf[off..][0..4], endian);
+    while (idx < info.phnum) : (idx += 1) {
+        const off = idx * @as(usize, info.phentsize);
+        if (off + 4 > avail) return true;
+        const p_type = std.mem.readInt(u32, buf[off..][0..4], info.endian);
         if (p_type == 3) return true; // PT_INTERP
     }
     return false;
+}
+
+fn closeOpenedFds(exe_fd: c.fd_t, dir_fds: []const c.fd_t) void {
+    for (dir_fds) |fd| {
+        if (fd >= 0) _ = c.close(fd);
+    }
+    if (exe_fd >= 0) _ = c.close(exe_fd);
 }
 
 fn bsdPreExec(
@@ -72,22 +202,101 @@ fn bsdPreExec(
                 .detail = "open(O_EXEC) before cap_enter failed",
             };
         }
-        // Pre-open authorized ro/rw workspace directories as directory descriptors before cap_enter().
+
+        // Pre-open authorized ro/rw workspace directories as directory descriptors and bind
+        // least-privilege Capsicum capability rights on every descriptor BEFORE cap_enter().
+        var opened_fds: [256]c.fd_t = undefined;
+        var opened_count: usize = 0;
+
         for (ctx.ro_paths) |p| {
             var df: c.O = .{};
             df.ACCMODE = .RDONLY;
             df.DIRECTORY = true;
-            _ = c.open(p, df);
+            const dir_fd = c.open(p, df);
+            if (dir_fd < 0) {
+                const err = px.lastErrno();
+                if (err == @intFromEnum(c.E.NOENT)) continue;
+                closeOpenedFds(exe_fd, opened_fds[0..opened_count]);
+                return .{
+                    .status = .appcontainer,
+                    .errno_val = err,
+                    .detail = "open(O_RDONLY|O_DIRECTORY) failed for FreeBSD Capsicum ro_path",
+                };
+            }
+            if (cap_rights_limit(dir_fd, &CAP_RO_DIR_RIGHTS) != 0) {
+                const err = px.lastErrno();
+                _ = c.close(dir_fd);
+                closeOpenedFds(exe_fd, opened_fds[0..opened_count]);
+                return .{
+                    .status = .appcontainer,
+                    .errno_val = err,
+                    .detail = "cap_rights_limit() failed for FreeBSD Capsicum ro_path",
+                };
+            }
+            if (opened_count >= opened_fds.len) {
+                _ = c.close(dir_fd);
+                closeOpenedFds(exe_fd, opened_fds[0..opened_count]);
+                return .{
+                    .status = .appcontainer,
+                    .errno_val = @intFromEnum(c.E.MFILE),
+                    .detail = "too many pre-opened Capsicum directory descriptors",
+                };
+            }
+            opened_fds[opened_count] = dir_fd;
+            opened_count += 1;
         }
+
         for (ctx.rw_paths) |p| {
             var df: c.O = .{};
             df.ACCMODE = .RDONLY;
             df.DIRECTORY = true;
-            _ = c.open(p, df);
+            const dir_fd = c.open(p, df);
+            if (dir_fd < 0) {
+                const err = px.lastErrno();
+                if (err == @intFromEnum(c.E.NOENT)) continue;
+                closeOpenedFds(exe_fd, opened_fds[0..opened_count]);
+                return .{
+                    .status = .appcontainer,
+                    .errno_val = err,
+                    .detail = "open(O_RDONLY|O_DIRECTORY) failed for FreeBSD Capsicum rw_path",
+                };
+            }
+            if (cap_rights_limit(dir_fd, &CAP_RW_DIR_RIGHTS) != 0) {
+                const err = px.lastErrno();
+                _ = c.close(dir_fd);
+                closeOpenedFds(exe_fd, opened_fds[0..opened_count]);
+                return .{
+                    .status = .appcontainer,
+                    .errno_val = err,
+                    .detail = "cap_rights_limit() failed for FreeBSD Capsicum rw_path",
+                };
+            }
+            if (opened_count >= opened_fds.len) {
+                _ = c.close(dir_fd);
+                closeOpenedFds(exe_fd, opened_fds[0..opened_count]);
+                return .{
+                    .status = .appcontainer,
+                    .errno_val = @intFromEnum(c.E.MFILE),
+                    .detail = "too many pre-opened Capsicum directory descriptors",
+                };
+            }
+            opened_fds[opened_count] = dir_fd;
+            opened_count += 1;
         }
+
+        if (cap_rights_limit(exe_fd, &CAP_EXE_FD_RIGHTS) != 0) {
+            const err = px.lastErrno();
+            closeOpenedFds(exe_fd, opened_fds[0..opened_count]);
+            return .{
+                .status = .appcontainer,
+                .errno_val = err,
+                .detail = "cap_rights_limit() failed for FreeBSD Capsicum exe_fd",
+            };
+        }
+
         if (cap_enter() != 0) {
             const err = px.lastErrno();
-            _ = c.close(exe_fd);
+            closeOpenedFds(exe_fd, opened_fds[0..opened_count]);
             return .{
                 .status = .appcontainer,
                 .errno_val = err,
@@ -96,7 +305,7 @@ fn bsdPreExec(
         }
         _ = fexecve(exe_fd, argv_ptrs, envp_ptrs);
         const err = px.lastErrno();
-        _ = c.close(exe_fd);
+        closeOpenedFds(exe_fd, opened_fds[0..opened_count]);
         return .{
             .status = .spawn,
             .errno_val = err,
@@ -292,4 +501,57 @@ export fn wl_set_owner_only_dacl_utf8(
 export fn wl_harden_current_process_dacl(out_win32_err: ?*u32) callconv(.c) u32 {
     const e = out_win32_err orelse return @intFromEnum(common.WlStatusCode.invalid_arg);
     return px.hardenProcessCommon(e);
+}
+
+test "FreeBSD Capsicum rights layout and ELF64 phdr fail-closed bounds (S1A-H3, S1A-L1)" {
+    // Verify FreeBSD 14 CAP_RIGHTS_VERSION_00 index markers (bit 57 for word 0, bit 58 for word 1).
+    try std.testing.expectEqual(@as(u64, 0), CAP_RO_DIR_RIGHTS.rights[0] >> 62);
+    try std.testing.expectEqual(@as(u64, 1), (CAP_RO_DIR_RIGHTS.rights[0] >> 57) & 0x1F);
+    try std.testing.expectEqual(@as(u64, 2), (CAP_RO_DIR_RIGHTS.rights[1] >> 57) & 0x1F);
+    try std.testing.expect((CAP_RO_DIR_RIGHTS.rights[0] & CAP_READ) == CAP_READ);
+    try std.testing.expect((CAP_RO_DIR_RIGHTS.rights[0] & CAP_LOOKUP) == CAP_LOOKUP);
+    try std.testing.expect((CAP_RO_DIR_RIGHTS.rights[0] & CAP_FSTAT) == CAP_FSTAT);
+    try std.testing.expect((CAP_RO_DIR_RIGHTS.rights[1] & CAP_EVENT) == CAP_EVENT);
+    try std.testing.expect((CAP_RO_DIR_RIGHTS.rights[0] & (CAP_WRITE & 0x00FF_FFFF_FFFF_FFFF)) == 0);
+    try std.testing.expect((CAP_RO_DIR_RIGHTS.rights[0] & (CAP_FEXECVE & 0x00FF_FFFF_FFFF_FFFF)) == 0);
+
+    try std.testing.expect((CAP_RW_DIR_RIGHTS.rights[0] & CAP_WRITE) == CAP_WRITE);
+    try std.testing.expect((CAP_RW_DIR_RIGHTS.rights[0] & CAP_CREATE) == CAP_CREATE);
+    try std.testing.expect((CAP_RW_DIR_RIGHTS.rights[0] & (CAP_FEXECVE & 0x00FF_FFFF_FFFF_FFFF)) == 0);
+
+    try std.testing.expect((CAP_EXE_FD_RIGHTS.rights[0] & CAP_FEXECVE) == CAP_FEXECVE);
+    try std.testing.expect((CAP_EXE_FD_RIGHTS.rights[0] & CAP_FSTAT) == CAP_FSTAT);
+    try std.testing.expect((CAP_EXE_FD_RIGHTS.rights[0] & CAP_READ) == CAP_READ);
+
+    // S1A-L1: high-bit phoff (> i64 max), phnum > 64, and total > buf.len must all fail closed.
+    var hdr: [64]u8 = @splat(0);
+    @memcpy(hdr[0..4], "\x7fELF");
+    hdr[4] = 2; // ELF64
+    hdr[5] = 1; // little-endian
+    std.mem.writeInt(u64, hdr[32..40], @as(u64, std.math.maxInt(i64)) + 1, .little);
+    std.mem.writeInt(u16, hdr[54..56], 56, .little);
+    std.mem.writeInt(u16, hdr[56..58], 2, .little);
+    try std.testing.expectEqual(Elf64PhdrCheck.fail_closed_interp, validateElf64PhdrHeader(&hdr, 4096));
+
+    // phnum > 64 fails closed.
+    std.mem.writeInt(u64, hdr[32..40], 64, .little);
+    std.mem.writeInt(u16, hdr[54..56], 56, .little);
+    std.mem.writeInt(u16, hdr[56..58], 65, .little);
+    try std.testing.expectEqual(Elf64PhdrCheck.fail_closed_interp, validateElf64PhdrHeader(&hdr, 4096));
+
+    // total > max_buf_len fails closed even when phnum <= 64.
+    std.mem.writeInt(u16, hdr[54..56], 128, .little);
+    std.mem.writeInt(u16, hdr[56..58], 40, .little);
+    try std.testing.expectEqual(Elf64PhdrCheck.fail_closed_interp, validateElf64PhdrHeader(&hdr, 4096));
+
+    // Valid small phdr table proceeds to inspection.
+    std.mem.writeInt(u16, hdr[54..56], 56, .little);
+    std.mem.writeInt(u16, hdr[56..58], 4, .little);
+    switch (validateElf64PhdrHeader(&hdr, 4096)) {
+        .inspect => |info| {
+            try std.testing.expectEqual(@as(c.off_t, 64), info.phoff);
+            try std.testing.expectEqual(@as(usize, 224), info.total);
+        },
+        else => return error.TestUnexpectedResult,
+    }
 }

@@ -249,19 +249,79 @@ const ConfigValidationError = error{
     OutOfMemory,
 };
 
+fn checkPathAttrsNotReparse(allocator: std.mem.Allocator, prefix: []const u8) ConfigValidationError!void {
+    const path_w = utf8ToWideZ(allocator, prefix) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidImagePath,
+    };
+    defer allocator.free(path_w);
+    const attrs = GetFileAttributesW(path_w.ptr);
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        return error.InvalidImagePath;
+    }
+    if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        return error.ReparsePointRejected;
+    }
+}
+
 fn rejectIfReparsePoint(allocator: std.mem.Allocator, raw_path: []const u8) ConfigValidationError!void {
     const trimmed = std.mem.trim(u8, raw_path, " \t\r\n");
     if (trimmed.len == 0) return error.InvalidImagePath;
     if (std.mem.indexOfScalar(u8, trimmed, 0) != null) return error.InvalidImagePath;
     if (comptime builtin.os.tag == .windows) {
-        const path_w = utf8ToWideZ(allocator, trimmed) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.InvalidImagePath,
-        };
-        defer allocator.free(path_w);
-        const attrs = GetFileAttributesW(path_w.ptr);
-        if (attrs != INVALID_FILE_ATTRIBUTES and (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-            return error.ReparsePointRejected;
+        const norm = try allocator.alloc(u8, trimmed.len);
+        defer allocator.free(norm);
+        for (trimmed, 0..) |ch, idx| {
+            norm[idx] = if (ch == '/') '\\' else ch;
+        }
+
+        var start_idx: usize = 0;
+        if (norm.len >= 7 and std.mem.startsWith(u8, norm, "\\\\?\\") and std.ascii.isAlphabetic(norm[4]) and norm[5] == ':' and norm[6] == '\\') {
+            try checkPathAttrsNotReparse(allocator, norm[0..7]);
+            start_idx = 7;
+        } else if (norm.len >= 8 and std.ascii.startsWithIgnoreCase(norm, "\\\\?\\UNC\\")) {
+            const after = norm[8..];
+            const s1 = std.mem.indexOfScalar(u8, after, '\\') orelse return error.InvalidImagePath;
+            const after_s1 = after[s1 + 1 ..];
+            const s2 = std.mem.indexOfScalar(u8, after_s1, '\\') orelse after_s1.len;
+            if (s1 == 0 or s2 == 0) return error.InvalidImagePath;
+            const share_end = 8 + s1 + 1 + s2;
+            try checkPathAttrsNotReparse(allocator, norm[0..share_end]);
+            start_idx = if (share_end < norm.len) share_end + 1 else norm.len;
+        } else if (std.mem.startsWith(u8, norm, "\\\\?\\") or std.mem.startsWith(u8, norm, "\\\\.\\")) {
+            return error.InvalidImagePath;
+        } else if (norm.len >= 2 and norm[0] == '\\' and norm[1] == '\\') {
+            const after = norm[2..];
+            const s1 = std.mem.indexOfScalar(u8, after, '\\') orelse return error.InvalidImagePath;
+            const after_s1 = after[s1 + 1 ..];
+            const s2 = std.mem.indexOfScalar(u8, after_s1, '\\') orelse after_s1.len;
+            if (s1 == 0 or s2 == 0) return error.InvalidImagePath;
+            const share_end = 2 + s1 + 1 + s2;
+            try checkPathAttrsNotReparse(allocator, norm[0..share_end]);
+            start_idx = if (share_end < norm.len) share_end + 1 else norm.len;
+        } else if (norm.len >= 3 and std.ascii.isAlphabetic(norm[0]) and norm[1] == ':' and norm[2] == '\\') {
+            try checkPathAttrsNotReparse(allocator, norm[0..3]);
+            start_idx = 3;
+        } else if (norm.len >= 2 and std.ascii.isAlphabetic(norm[0]) and norm[1] == ':') {
+            return error.InvalidImagePath;
+        } else if (norm[0] == '\\') {
+            start_idx = 1;
+        }
+
+        var pos = start_idx;
+        var checked_leaf = false;
+        while (pos < norm.len) {
+            while (pos < norm.len and norm[pos] == '\\') : (pos += 1) {}
+            if (pos >= norm.len) break;
+            const next_sep = std.mem.indexOfScalarPos(u8, norm, pos, '\\') orelse norm.len;
+            const comp = norm[pos..next_sep];
+            if (std.mem.eql(u8, comp, "..")) return error.InvalidImagePath;
+            try checkPathAttrsNotReparse(allocator, norm[0..next_sep]);
+            if (next_sep == norm.len) checked_leaf = true;
+            pos = next_sep;
+        }
+        if (!checked_leaf) {
+            try checkPathAttrsNotReparse(allocator, norm);
         }
     }
 }
@@ -292,12 +352,25 @@ fn validateImagePathsInValue(allocator: std.mem.Allocator, val: std.json.Value) 
 }
 
 fn validateAllowedDevices(vm_obj: std.json.ObjectMap) ConfigValidationError!void {
-    const devices_val = vm_obj.get("Devices") orelse return;
-    if (devices_val != .object) return error.ForbiddenDeviceConfig;
-    var it = devices_val.object.iterator();
+    var devices_obj_opt: ?std.json.ObjectMap = null;
+    var vm_it = vm_obj.iterator();
+    while (vm_it.next()) |entry| {
+        if (std.ascii.eqlIgnoreCase(entry.key_ptr.*, "Devices")) {
+            if (devices_obj_opt != null) return error.ForbiddenDeviceConfig;
+            if (entry.value_ptr.* != .object) return error.ForbiddenDeviceConfig;
+            devices_obj_opt = entry.value_ptr.object;
+        }
+    }
+    const devices_obj = devices_obj_opt orelse return;
+    var hvsocket_seen = false;
+    var it = devices_obj.iterator();
     while (it.next()) |entry| {
         const key = entry.key_ptr.*;
-        if (!std.mem.eql(u8, key, "HvSocket")) {
+        if (std.ascii.eqlIgnoreCase(key, "HvSocket")) {
+            if (hvsocket_seen) return error.ForbiddenDeviceConfig;
+            if (entry.value_ptr.* != .object) return error.ForbiddenDeviceConfig;
+            hvsocket_seen = true;
+        } else {
             if (isForbiddenNetworkKey(key)) return error.ForbiddenNetworkConfig;
             return error.ForbiddenDeviceConfig;
         }
@@ -305,15 +378,26 @@ fn validateAllowedDevices(vm_obj: std.json.ObjectMap) ConfigValidationError!void
 }
 
 fn validateHcsConfigJson(allocator: std.mem.Allocator, raw: []const u8) ConfigValidationError!void {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch |err| switch (err) {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{
+        .duplicate_field_behavior = .@"error",
+    }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidJson,
     };
     defer parsed.deinit();
 
     if (parsed.value != .object) return error.RootNotObject;
-    const vm_val = parsed.value.object.get("VirtualMachine") orelse return error.MissingVirtualMachine;
-    if (vm_val != .object) return error.MissingVirtualMachine;
+
+    var vm_val_opt: ?std.json.Value = null;
+    var root_it = parsed.value.object.iterator();
+    while (root_it.next()) |entry| {
+        if (std.ascii.eqlIgnoreCase(entry.key_ptr.*, "VirtualMachine")) {
+            if (vm_val_opt != null) return error.InvalidJson;
+            if (entry.value_ptr.* != .object) return error.MissingVirtualMachine;
+            vm_val_opt = entry.value_ptr.*;
+        }
+    }
+    const vm_val = vm_val_opt orelse return error.MissingVirtualMachine;
     if (hasForbiddenNetworkKey(parsed.value)) return error.ForbiddenNetworkConfig;
     try validateAllowedDevices(vm_val.object);
     try validateImagePathsInValue(allocator, vm_val);
@@ -645,4 +729,73 @@ test "validateHcsConfigJson accepts HvSocket-only VirtualMachine and rejects non
     try std.testing.expect(validateArgsJsonArray(std.testing.allocator, "[\"-c\",\"echo hi\"]"));
     try std.testing.expect(!validateArgsJsonArray(std.testing.allocator, "{\"a\":1}"));
     try std.testing.expect(!validateArgsJsonArray(std.testing.allocator, "[123]"));
+}
+
+test "validateHcsConfigJson enforces case-insensitive key checks, duplicate rejection, and fail-closed image paths (S1A-M1)" {
+    // Lowercase "devices" must not bypass VirtualMachine.Devices allowlist.
+    const lower_devices_forbidden =
+        \\{"Owner":"wardline","VirtualMachine":{"devices":{"VirtualSmb":{}}}}
+    ;
+    try std.testing.expectError(
+        error.ForbiddenDeviceConfig,
+        validateHcsConfigJson(std.testing.allocator, lower_devices_forbidden),
+    );
+
+    const lower_vm_and_devices_forbidden =
+        \\{"Owner":"wardline","virtualmachine":{"devices":{"Plan9":{}}}}
+    ;
+    try std.testing.expectError(
+        error.ForbiddenDeviceConfig,
+        validateHcsConfigJson(std.testing.allocator, lower_vm_and_devices_forbidden),
+    );
+
+    // Duplicate case-variant keys must fail closed.
+    const dup_devices =
+        \\{"Owner":"wardline","VirtualMachine":{"Devices":{"HvSocket":{}},"devices":{"HvSocket":{}}}}
+    ;
+    try std.testing.expectError(
+        error.ForbiddenDeviceConfig,
+        validateHcsConfigJson(std.testing.allocator, dup_devices),
+    );
+
+    const dup_hvsocket =
+        \\{"Owner":"wardline","VirtualMachine":{"Devices":{"HvSocket":{},"hvsocket":{}}}}
+    ;
+    try std.testing.expectError(
+        error.ForbiddenDeviceConfig,
+        validateHcsConfigJson(std.testing.allocator, dup_hvsocket),
+    );
+
+    const non_object_hvsocket =
+        \\{"Owner":"wardline","VirtualMachine":{"Devices":{"HvSocket":[]}}}
+    ;
+    try std.testing.expectError(
+        error.ForbiddenDeviceConfig,
+        validateHcsConfigJson(std.testing.allocator, non_object_hvsocket),
+    );
+
+    const dup_vm =
+        \\{"Owner":"wardline","VirtualMachine":{"Devices":{"HvSocket":{}}},"virtualmachine":{"Devices":{"HvSocket":{}}}}
+    ;
+    try std.testing.expectError(
+        error.InvalidJson,
+        validateHcsConfigJson(std.testing.allocator, dup_vm),
+    );
+
+    // Lowercase HvSocket-only object is valid.
+    const valid_lower_hvsocket =
+        \\{"Owner":"wardline","virtualmachine":{"devices":{"hvsocket":{}}}}
+    ;
+    try validateHcsConfigJson(std.testing.allocator, valid_lower_hvsocket);
+
+    // On Windows, missing image paths (INVALID_FILE_ATTRIBUTES) must fail closed.
+    if (comptime builtin.os.tag == .windows) {
+        const missing_kernel =
+            \\{"Owner":"wardline","VirtualMachine":{"Chipset":{"LinuxKernelDirect":{"KernelFilePath":"C:\\wardline_nonexistent_ancestor_9f8e7d\\vmlinux"}},"Devices":{"HvSocket":{}}}}
+        ;
+        try std.testing.expectError(
+            error.InvalidImagePath,
+            validateHcsConfigJson(std.testing.allocator, missing_kernel),
+        );
+    }
 }
