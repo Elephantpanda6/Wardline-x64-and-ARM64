@@ -33,5 +33,6 @@ serde_json.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
+zeroize.workspace = true
 rustls = { workspace = true, optional = true }
 rustls-pki-types = { workspace = true, optional = true }

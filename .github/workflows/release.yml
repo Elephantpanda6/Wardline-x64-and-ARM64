@@ -33,17 +33,19 @@ jobs:
             artifact: wardline-macos-arm64
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
-      - uses: mlugg/setup-zig@v2
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: 0.17.1
       - name: Build Zig engines
         run: zig build all-engines
       - name: Build release binaries
-        run: cargo build --release --bins --target ${{ matrix.target }}
+        run: cargo build --release --locked --bins --target ${{ matrix.target }}
       - name: Package release archive & per-binary SHA256SUMS (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -95,7 +97,7 @@ jobs:
           if (Test-Path $archivePath) { Remove-Item -Path $archivePath -Force }
           Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $archivePath -Force
       - name: Upload target archive artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ matrix.artifact }}
           path: |
@@ -108,9 +110,11 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: Download all release archives
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           pattern: wardline-*
           path: release-assets
@@ -193,7 +197,7 @@ jobs:
           sha256sum "${files[@]}" > SHA256SUMS
           cat SHA256SUMS
       - name: Upload combined release bundle
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: wardline-release-bundle
           path: release-assets/*

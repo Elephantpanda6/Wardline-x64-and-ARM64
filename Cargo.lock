@@ -1405,6 +1405,7 @@ dependencies = [
  "wardline-policy",
  "wardline-sandbox",
  "wardline-vault",
+ "zeroize",
 ]
 
 [[package]]

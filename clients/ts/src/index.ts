@@ -1,16 +1,47 @@
 import { execFile } from "node:child_process";
+import * as fs from "node:fs";
 import { createConnection } from "node:net";
+import * as path from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 
-export const DEFAULT_PIPE_NAME =
-  process.platform === "win32"
-    ? "\\\\.\\pipe\\wardline_guard"
-    : "/tmp/wardline_guard.sock";
-const MAX_IPC_FRAME_BYTES = 16 * 1024 * 1024;
+const WIN_PIPE_PREFIX = "\\\\.\\pipe\\";
+const WIN_PIPE_COMPONENT_RE = /^[A-Za-z0-9._-]+$/;
+export const MAX_IPC_FRAME_BYTES = 16 * 1024 * 1024;
+export const DEFAULT_TIMEOUT_MS = 30_000;
 const PIPE_BUSY_MAX_RETRIES = 40;
+export const EXIT_RUNTIME_ERROR = 1;
+export const EXIT_DENIED = 2;
 export const EXIT_APPROVAL_REQUIRED = 3;
+
+const RUN_TOOL_DENIED_STATUSES = new Set([
+  "PrismBlocked",
+  "PeDisallowedArch",
+  "NotSupportedArch",
+  "PeInvalid",
+]);
+
+export function defaultPipeName(options?: {
+  platform?: NodeJS.Platform;
+  env?: Record<string, string | undefined>;
+  euid?: number;
+}): string {
+  const platform = options?.platform ?? process.platform;
+  if (platform === "win32") {
+    return "\\\\.\\pipe\\wardline_guard";
+  }
+  const env = options?.env ?? process.env;
+  const xdg = (env.XDG_RUNTIME_DIR ?? "").trim();
+  if (xdg.length > 0 && !xdg.includes("\0") && path.posix.isAbsolute(xdg)) {
+    return path.posix.join(xdg, "wardline", "guard.sock");
+  }
+  const uid =
+    options?.euid ?? (typeof process.geteuid === "function" ? process.geteuid() : 0);
+  return `/tmp/wardline-${uid}/guard.sock`;
+}
+
+export const DEFAULT_PIPE_NAME = defaultPipeName();
 
 function pipeBusyBackoffMs(attempt: number): number {
   if (attempt < 10) return 25;
@@ -168,6 +199,90 @@ function encodeContentB64(content: string | Uint8Array): string {
   return Buffer.from(content).toString("base64");
 }
 
+export function validatePipeName(
+  pipeName: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (typeof pipeName !== "string") {
+    throw new WardlineError("pipeName must be a string");
+  }
+  if (platform === "win32") {
+    if (pipeName.includes("\0") || !pipeName.startsWith(WIN_PIPE_PREFIX)) {
+      throw new WardlineError(
+        `invalid Windows named pipe '${pipeName}': must start with '${WIN_PIPE_PREFIX}'`,
+      );
+    }
+    const suffix = pipeName.slice(WIN_PIPE_PREFIX.length);
+    if (
+      suffix.length === 0 ||
+      suffix === "." ||
+      suffix.includes("..") ||
+      !WIN_PIPE_COMPONENT_RE.test(suffix)
+    ) {
+      throw new WardlineError(
+        `invalid Windows named pipe component in '${pipeName}': must match ^[A-Za-z0-9._-]+$ without '..'`,
+      );
+    }
+    return pipeName;
+  }
+  if (pipeName.length === 0 || pipeName.trim().length === 0 || pipeName.includes("\0")) {
+    throw new WardlineError(`invalid Unix socket path '${pipeName}'`);
+  }
+  return pipeName;
+}
+
+export function validateUnixSocketStat(
+  pipeName: string,
+  st: Pick<fs.Stats, "isSymbolicLink" | "isSocket" | "uid" | "mode">,
+  expectedUid?: number,
+): void {
+  if (st.isSymbolicLink()) {
+    throw new WardlineError(`refusing to connect to symlinked Unix socket: ${pipeName}`);
+  }
+  if (!st.isSocket()) {
+    throw new WardlineError(`refusing to connect to non-socket path: ${pipeName}`);
+  }
+  if (expectedUid !== undefined && st.uid !== expectedUid) {
+    throw new WardlineError(
+      `refusing to connect to Unix socket owned by uid ${st.uid} (expected ${expectedUid})`,
+    );
+  }
+  if ((st.mode & 0o077) !== 0) {
+    throw new WardlineError(
+      `refusing to connect to Unix socket with unsafe permissions 0o${(st.mode & 0o777).toString(8)}`,
+    );
+  }
+}
+
+export function verifyUnixSocketPath(pipeName: string): void {
+  const st = fs.lstatSync(pipeName);
+  const expectedUid = typeof process.geteuid === "function" ? process.geteuid() : undefined;
+  validateUnixSocketStat(pipeName, st, expectedUid);
+}
+
+function validateTimeoutMs(timeoutMs: number): number {
+  if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new WardlineError(`timeoutMs must be a positive finite number, got ${String(timeoutMs)}`);
+  }
+  return timeoutMs;
+}
+
+function readHeaderUInt32LE(chunks: Buffer[]): number {
+  const first = chunks[0];
+  if (first && first.length >= 4) {
+    return first.readUInt32LE(0);
+  }
+  const hdr = Buffer.allocUnsafe(4);
+  let offset = 0;
+  for (const chunk of chunks) {
+    const take = Math.min(4 - offset, chunk.length);
+    chunk.copy(hdr, offset, 0, take);
+    offset += take;
+    if (offset === 4) break;
+  }
+  return hdr.readUInt32LE(0);
+}
+
 export function encodeIpcFrame(req: Record<string, unknown>): Buffer {
   const body = Buffer.from(JSON.stringify(req), "utf8");
   if (body.length > MAX_IPC_FRAME_BYTES) {
@@ -178,50 +293,155 @@ export function encodeIpcFrame(req: Record<string, unknown>): Buffer {
   return Buffer.concat([hdr, body]);
 }
 
-export function unwrapCheckedResponse(resp: GuardResponse): GuardResponse {
-  if (resp.status === "ok") {
-    return resp;
+export function unwrapCheckedResponse(resp: unknown): GuardResponse {
+  if (!resp || typeof resp !== "object" || Array.isArray(resp)) {
+    throw new WardlineError("invalid Wardline response: expected JSON object");
   }
-  if (resp.status === "approval_required") {
+  const obj = resp as Record<string, unknown>;
+  const status = obj.status;
+  if (status === "ok") {
+    return obj as unknown as GuardResponse;
+  }
+  if (status === "approval_required") {
     throw new ApprovalRequiredError(
-      resp.ticket_id ?? "",
-      resp.action_digest_hex ?? "",
-      resp.scope_key ?? "",
-      resp.reason ?? "",
+      typeof obj.ticket_id === "string" ? obj.ticket_id : "",
+      typeof obj.action_digest_hex === "string" ? obj.action_digest_hex : "",
+      typeof obj.scope_key === "string" ? obj.scope_key : "",
+      typeof obj.reason === "string" ? obj.reason : "",
     );
   }
-  if (resp.status === "denied") {
-    throw new DeniedError(resp.reason ?? "denied", resp.remediation);
+  if (status === "denied") {
+    throw new DeniedError(
+      typeof obj.reason === "string" ? obj.reason : "denied",
+      typeof obj.remediation === "string" ? obj.remediation : undefined,
+    );
   }
-  if (resp.status === "error") {
-    throw new WardlineError(`${resp.code ?? "error"}: ${resp.message ?? ""}`);
+  if (status === "error") {
+    const code = typeof obj.code === "string" ? obj.code : "error";
+    const message = typeof obj.message === "string" ? obj.message : "";
+    throw new WardlineError(`${code}: ${message}`);
   }
-  return resp;
+  throw new WardlineError(
+    `unexpected or missing Wardline response status: ${String(status)}`,
+  );
+}
+
+function checkRunToolPayload(payload: Record<string, unknown>): void {
+  const engineStatus = payload.status;
+  const detail = typeof payload.detail === "string" ? payload.detail.trim() : "";
+  const suffix = detail.length > 0 ? `: ${detail}` : "";
+  if (
+    (typeof engineStatus === "string" && RUN_TOOL_DENIED_STATUSES.has(engineStatus)) ||
+    Boolean(payload.emulation_detected)
+  ) {
+    throw new DeniedError(`sandbox blocked execution (${String(engineStatus)})${suffix}`);
+  }
+  if (engineStatus === "TimeoutKilled" || Boolean(payload.timed_out)) {
+    throw new WardlineError(`sandbox timed out execution (${String(engineStatus)})${suffix}`);
+  }
+  if (engineStatus === "MemoryLimit" || Boolean(payload.oom_killed)) {
+    throw new WardlineError(
+      `sandbox killed execution due to memory limit (${String(engineStatus)})${suffix}`,
+    );
+  }
+  if (engineStatus !== "Ok") {
+    throw new WardlineError(
+      `sandbox execution failed with status ${String(engineStatus)}${suffix}`,
+    );
+  }
+}
+
+function unwrapRunToolResponse(resp: unknown): Record<string, unknown> {
+  if (!resp || typeof resp !== "object" || Array.isArray(resp)) {
+    throw new WardlineError("invalid runTool response: expected JSON object");
+  }
+  const obj = resp as Record<string, unknown>;
+  const status = obj.status;
+  if (status === "approval_required" || status === "denied" || status === "error") {
+    unwrapCheckedResponse(obj);
+  }
+  if (status === "ok") {
+    const inner = obj.payload;
+    if (
+      inner &&
+      typeof inner === "object" &&
+      !Array.isArray(inner) &&
+      ("status" in inner ||
+        "timed_out" in inner ||
+        "oom_killed" in inner ||
+        "emulation_detected" in inner)
+    ) {
+      checkRunToolPayload(inner as Record<string, unknown>);
+    }
+    return obj;
+  }
+  checkRunToolPayload(obj);
+  return obj;
+}
+
+function unwrapFetchResponse(resp: unknown): Record<string, unknown> {
+  if (!resp || typeof resp !== "object" || Array.isArray(resp)) {
+    throw new WardlineError("invalid fetch response: expected JSON object");
+  }
+  const obj = resp as Record<string, unknown>;
+  if ("status" in obj) {
+    return unwrapCheckedResponse(obj) as unknown as Record<string, unknown>;
+  }
+  if (typeof obj.status_code === "number" && typeof obj.bytes_received === "number") {
+    return obj;
+  }
+  return unwrapCheckedResponse(obj) as unknown as Record<string, unknown>;
+}
+
+export interface WardlineClientOptions {
+  timeoutMs?: number;
 }
 
 export class WardlineClient {
   private readonly wardlineBin: string;
   private readonly pipeName: string;
+  private readonly timeoutMs: number;
 
-  constructor(wardlineBin = "wardline", pipeName = DEFAULT_PIPE_NAME) {
+  constructor(
+    wardlineBin = "wardline",
+    pipeName = defaultPipeName(),
+    options: WardlineClientOptions | number = {},
+  ) {
     this.wardlineBin = wardlineBin;
     this.pipeName = pipeName;
+    const timeoutMs =
+      typeof options === "number" ? options : (options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+    this.timeoutMs = validateTimeoutMs(timeoutMs);
   }
 
-  protected async runJsonCli(cliArgs: string[]): Promise<Record<string, unknown>> {
+  protected async runJsonCli(
+    cliArgs: string[],
+    options: { allowExitCodes?: readonly number[] } = {},
+  ): Promise<Record<string, unknown>> {
+    const allowExitCodes = options.allowExitCodes ?? [0];
     try {
-      const { stdout } = await execFileAsync(this.wardlineBin, cliArgs);
+      const { stdout } = await execFileAsync(this.wardlineBin, cliArgs, {
+        timeout: this.timeoutMs,
+      });
       const trimmed = stdout.trim();
       if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
         return JSON.parse(trimmed) as Record<string, unknown>;
       }
       return { status: "ok", output: trimmed };
     } catch (err: unknown) {
-      const stdout = (err as { stdout?: unknown })?.stdout;
-      if (typeof stdout === "string" && stdout.trim().length > 0) {
+      const execErr = err as { code?: unknown; stdout?: unknown };
+      const exitCode = typeof execErr?.code === "number" ? execErr.code : undefined;
+      const stdout = execErr?.stdout;
+      if (
+        exitCode !== undefined &&
+        allowExitCodes.includes(exitCode) &&
+        typeof stdout === "string" &&
+        stdout.trim().length > 0
+      ) {
         try {
           return JSON.parse(stdout) as Record<string, unknown>;
         } catch {
+          throw err;
         }
       }
       throw err;
@@ -253,6 +473,43 @@ export class WardlineClient {
     return this.runJsonCli(cliArgs);
   }
 
+  async runToolChecked(
+    executable: string,
+    args: string[] = [],
+    policy = "schemas/wardline.v1.toml",
+    options: { isolation?: string; approvalTicket?: string } = {},
+  ): Promise<Record<string, unknown>> {
+    try {
+      const resp = await this.runTool(executable, args, policy, options);
+      return unwrapRunToolResponse(resp);
+    } catch (err: unknown) {
+      const execErr = err as { code?: unknown; stdout?: unknown };
+      const exitCode = typeof execErr?.code === "number" ? execErr.code : undefined;
+      const stdout = execErr?.stdout;
+      if (
+        exitCode !== undefined &&
+        (exitCode === EXIT_RUNTIME_ERROR ||
+          exitCode === EXIT_DENIED ||
+          exitCode === EXIT_APPROVAL_REQUIRED ||
+          exitCode === 124 ||
+          exitCode === 137) &&
+        typeof stdout === "string" &&
+        stdout.trim().length > 0
+      ) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(stdout);
+        } catch {
+          throw err;
+        }
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          unwrapRunToolResponse(parsed);
+        }
+      }
+      throw err;
+    }
+  }
+
   async fetch(
     url: string,
     options: { method?: string; grant?: string; policy?: string } = {},
@@ -270,6 +527,42 @@ export class WardlineClient {
     }
     cliArgs.push("--", url);
     return this.runJsonCli(cliArgs);
+  }
+
+  async fetchChecked(
+    url: string,
+    options: { method?: string; grant?: string; policy?: string } = {},
+  ): Promise<Record<string, unknown>> {
+    try {
+      const resp = await this.fetch(url, options);
+      return unwrapFetchResponse(resp);
+    } catch (err: unknown) {
+      const execErr = err as { code?: unknown; stdout?: unknown };
+      const exitCode = typeof execErr?.code === "number" ? execErr.code : undefined;
+      const stdout = execErr?.stdout;
+      if (
+        exitCode !== undefined &&
+        (exitCode === EXIT_RUNTIME_ERROR ||
+          exitCode === EXIT_DENIED ||
+          exitCode === EXIT_APPROVAL_REQUIRED) &&
+        typeof stdout === "string" &&
+        stdout.trim().length > 0
+      ) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(stdout);
+        } catch {
+          throw err;
+        }
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const status = (parsed as Record<string, unknown>).status;
+          if (status === "denied" || status === "approval_required" || status === "error") {
+            unwrapCheckedResponse(parsed);
+          }
+        }
+      }
+      throw err;
+    }
   }
 
   async checkNet(
@@ -363,8 +656,12 @@ export class WardlineClient {
     return unwrapCheckedResponse(await this.pipeRequest(req));
   }
 
-  async policyReload(): Promise<GuardResponse> {
-    return unwrapCheckedResponse(await this.pipeRequest({ op: "policy_reload" }));
+  async policyReload(certChain?: Record<string, unknown>): Promise<GuardResponse> {
+    const req: Record<string, unknown> = { op: "policy_reload" };
+    if (certChain !== undefined) {
+      req.cert_chain = certChain;
+    }
+    return unwrapCheckedResponse(await this.pipeRequest(req));
   }
 
   async consoleSnapshot(certChain?: Record<string, unknown>): Promise<GuardResponse> {
@@ -553,10 +850,18 @@ export class WardlineClient {
     return unwrapCheckedResponse(await this.pipeRequest({ op: "provenance_status" }));
   }
 
-  async sessionAdvancePhase(targetPhase: "setup" | "run" | string): Promise<GuardResponse> {
-    return unwrapCheckedResponse(
-      await this.pipeRequest({ op: "session_advance_phase", target_phase: targetPhase }),
-    );
+  async sessionAdvancePhase(
+    targetPhase: "setup" | "run" | string,
+    certChain?: Record<string, unknown>,
+  ): Promise<GuardResponse> {
+    const req: Record<string, unknown> = {
+      op: "session_advance_phase",
+      target_phase: targetPhase,
+    };
+    if (certChain !== undefined) {
+      req.cert_chain = certChain;
+    }
+    return unwrapCheckedResponse(await this.pipeRequest(req));
   }
 
   async opaqueMint(
@@ -619,8 +924,12 @@ export class WardlineClient {
     return unwrapCheckedResponse(await this.pipeRequest(req));
   }
 
-  async escrowRollback(): Promise<GuardResponse> {
-    return unwrapCheckedResponse(await this.pipeRequest({ op: "escrow_rollback" }));
+  async escrowRollback(certChain?: Record<string, unknown>): Promise<GuardResponse> {
+    const req: Record<string, unknown> = { op: "escrow_rollback" };
+    if (certChain !== undefined) {
+      req.cert_chain = certChain;
+    }
+    return unwrapCheckedResponse(await this.pipeRequest(req));
   }
 
   async auditStats(logPath = "wardline_audit.wlog"): Promise<Record<string, unknown>> {
@@ -671,54 +980,133 @@ export class WardlineClient {
     return this.runJsonCli(["panic", "--log", logPath, "--reason", reason, "--json"]);
   }
 
-  pipeRequest(req: Record<string, unknown>): Promise<GuardResponse> {
+  async pipeRequest(
+    req: Record<string, unknown>,
+    options?: { timeoutMs?: number } | number,
+  ): Promise<GuardResponse> {
+    const timeoutMs = validateTimeoutMs(
+      typeof options === "number" ? options : (options?.timeoutMs ?? this.timeoutMs),
+    );
+    validatePipeName(this.pipeName);
     const frame = encodeIpcFrame(req);
+    const overallDeadlineMs = Date.now() + timeoutMs;
 
     const sendOnce = (attempt: number): Promise<GuardResponse> =>
       new Promise<GuardResponse>((resolve, reject) => {
+        const remainingMs = overallDeadlineMs - Date.now();
+        if (remainingMs <= 0) {
+          reject(new WardlineError(`IPC request timed out after ${timeoutMs}ms`));
+          return;
+        }
+
+        if (process.platform !== "win32") {
+          try {
+            verifyUnixSocketPath(this.pipeName);
+          } catch (err: unknown) {
+            reject(err);
+            return;
+          }
+        }
+
         const socket = createConnection(this.pipeName);
-        let buf = Buffer.alloc(0);
+        const chunks: Buffer[] = [];
+        let totalBytes = 0;
+        let frameLen: number | null = null;
+        let connected = false;
         let settled = false;
+
+        let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+        const clearDeadline = () => {
+          if (deadlineTimer !== undefined) {
+            clearTimeout(deadlineTimer);
+            deadlineTimer = undefined;
+          }
+        };
+
+        const rejectNoRetry = (err: Error) => {
+          if (!settled) {
+            settled = true;
+            clearDeadline();
+            socket.setTimeout(0);
+            socket.destroy();
+            reject(err);
+          }
+        };
 
         const fail = (err: Error) => {
           if (!settled) {
             settled = true;
+            clearDeadline();
+            socket.setTimeout(0);
             socket.destroy();
             const code = (err as NodeJS.ErrnoException).code;
             const isTransientPipe =
-              code === "EBUSY" ||
-              code === "EAGAIN" ||
-              (process.platform === "win32" &&
-                this.pipeName.startsWith("\\\\") &&
-                code === "ENOENT");
+              !connected &&
+              (code === "EBUSY" ||
+                code === "EAGAIN" ||
+                (process.platform === "win32" &&
+                  this.pipeName.startsWith("\\\\") &&
+                  code === "ENOENT"));
             if (isTransientPipe && attempt < PIPE_BUSY_MAX_RETRIES) {
-              setTimeout(() => {
-                sendOnce(attempt + 1).then(resolve, reject);
-              }, pipeBusyBackoffMs(attempt));
-              return;
+              const backoffMs = pipeBusyBackoffMs(attempt);
+              if (Date.now() + backoffMs < overallDeadlineMs) {
+                setTimeout(() => {
+                  sendOnce(attempt + 1).then(resolve, reject);
+                }, backoffMs);
+                return;
+              }
             }
             reject(err);
           }
         };
 
+        socket.setTimeout(remainingMs);
+        deadlineTimer = setTimeout(() => {
+          rejectNoRetry(new WardlineError(`IPC request timed out after ${timeoutMs}ms`));
+        }, remainingMs);
+
+        socket.on("timeout", () => {
+          rejectNoRetry(new WardlineError(`IPC request timed out after ${timeoutMs}ms`));
+        });
+
         socket.on("error", fail);
         socket.on("connect", () => {
+          connected = true;
           socket.write(frame);
         });
         socket.on("data", (chunk: Buffer) => {
           if (settled) return;
-          buf = Buffer.concat([buf, chunk]);
-          if (buf.length >= 4) {
-            const respLen = buf.readUInt32LE(0);
-            if (respLen === 0 || respLen > MAX_IPC_FRAME_BYTES) {
-              fail(new Error(`invalid IPC response length ${respLen}`));
+          if (chunk.length === 0) return;
+          chunks.push(chunk);
+          totalBytes += chunk.length;
+
+          if (frameLen === null && totalBytes >= 4) {
+            const parsedLen = readHeaderUInt32LE(chunks);
+            if (parsedLen === 0 || parsedLen > MAX_IPC_FRAME_BYTES) {
+              rejectNoRetry(new WardlineError(`invalid IPC response length ${parsedLen}`));
               return;
             }
-            if (buf.length >= 4 + respLen) {
-              const jsonBytes = buf.subarray(4, 4 + respLen);
+            frameLen = parsedLen;
+          }
+
+          if (frameLen !== null) {
+            const expectedTotal = 4 + frameLen;
+            if (totalBytes > expectedTotal) {
+              rejectNoRetry(
+                new WardlineError(
+                  `IPC response frame exceeded declared length ${frameLen} (received ${totalBytes - 4} bytes)`,
+                ),
+              );
+              return;
+            }
+            if (totalBytes === expectedTotal) {
               settled = true;
+              clearDeadline();
+              socket.setTimeout(0);
               socket.destroy();
               try {
+                const full = Buffer.concat(chunks, totalBytes);
+                const jsonBytes = full.subarray(4, expectedTotal);
                 resolve(JSON.parse(jsonBytes.toString("utf8")) as GuardResponse);
               } catch (e) {
                 reject(e);
@@ -728,7 +1116,18 @@ export class WardlineClient {
         });
         socket.on("end", () => {
           if (!settled) {
-            fail(new Error("EOF reading pipe frame"));
+            rejectNoRetry(new WardlineError("EOF reading pipe frame"));
+          }
+        });
+        socket.on("close", (hadError: boolean) => {
+          if (!settled) {
+            rejectNoRetry(
+              new WardlineError(
+                hadError
+                  ? "IPC socket closed with error before response completed"
+                  : "IPC socket closed before response completed",
+              ),
+            );
           }
         });
       });
@@ -813,12 +1212,45 @@ export function wrapGuardedTool<TArgs, TResult>(
             }
           } else if (checkGuardState) {
             const snap = await client.consoleSnapshot(options.certChain);
-            const payload = snap.payload as Record<string, unknown> | undefined;
-            if (payload && payload.panic_frozen === true) {
+            const payload = snap.payload;
+            if (
+              !payload ||
+              typeof payload !== "object" ||
+              Array.isArray(payload) ||
+              (payload as Record<string, unknown>).panic_frozen !== false
+            ) {
+              if (
+                payload &&
+                typeof payload === "object" &&
+                !Array.isArray(payload) &&
+                (payload as Record<string, unknown>).panic_frozen === true
+              ) {
+                throw new DeniedError(
+                  `guard panic_frozen: tool '${options.name}' blocked`,
+                  "Resolve panic freeze before resuming agent tool execution.",
+                );
+              }
               throw new DeniedError(
-                `guard panic_frozen: tool '${options.name}' blocked`,
-                "Resolve panic freeze before resuming agent tool execution.",
+                `guard snapshot invalid or missing explicit panic_frozen=false: tool '${options.name}' blocked`,
+                "Verify guard daemon console_snapshot response before resuming execution.",
               );
+            }
+            const payloadObj = payload as Record<string, unknown>;
+            if (
+              payloadObj.behavioral_status !== undefined &&
+              payloadObj.behavioral_status !== null
+            ) {
+              const bs = payloadObj.behavioral_status;
+              if (
+                typeof bs !== "object" ||
+                Array.isArray(bs) ||
+                (bs as Record<string, unknown>).tripped !== false
+              ) {
+                throw new DeniedError(
+                  `behavioral guard lockdown/tripped: tool '${options.name}' blocked`,
+                  "Resolve behavioral anomaly lockdown before resuming agent tool execution.",
+                );
+              }
             }
           }
           return await handler(args, ctx);

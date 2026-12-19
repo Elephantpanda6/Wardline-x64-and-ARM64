@@ -7,6 +7,7 @@ set -euo pipefail
 # `wardline image sign` and `wardline image verify`.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 usage() {
   cat <<'EOF'
@@ -45,7 +46,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --target-bin)
-      if [[ $# -lt 2 ]]; then
+      if [[ $# -lt 2 || -z "$2" ]]; then
         echo "[wardline-image] --target-bin requires a file path argument" >&2
         exit 1
       fi
@@ -53,7 +54,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --arch)
-      if [[ $# -lt 2 ]]; then
+      if [[ $# -lt 2 || -z "$2" ]]; then
         echo "[wardline-image] --arch requires an architecture argument" >&2
         exit 1
       fi
@@ -61,7 +62,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --out-dir)
-      if [[ $# -lt 2 ]]; then
+      if [[ $# -lt 2 || -z "$2" ]]; then
         echo "[wardline-image] --out-dir requires a directory argument" >&2
         exit 1
       fi
@@ -84,8 +85,14 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+POS_IDX=0
 if [[ -z "${ARCH}" ]]; then
-  ARCH="${POSITIONAL[0]:-x64}"
+  if [[ "${POS_IDX}" -lt "${#POSITIONAL[@]}" ]]; then
+    ARCH="${POSITIONAL[${POS_IDX}]}"
+    POS_IDX=$((POS_IDX + 1))
+  else
+    ARCH="x64"
+  fi
 fi
 
 case "${ARCH}" in
@@ -106,7 +113,30 @@ case "${ARCH}" in
 esac
 
 if [[ -z "${OUT_DIR}" ]]; then
-  OUT_DIR="${POSITIONAL[1]:-./images/out-${CANON_ARCH}}"
+  if [[ "${POS_IDX}" -lt "${#POSITIONAL[@]}" ]]; then
+    OUT_DIR="${POSITIONAL[${POS_IDX}]}"
+    POS_IDX=$((POS_IDX + 1))
+  else
+    OUT_DIR="${REPO_ROOT}/images/out-${CANON_ARCH}"
+  fi
+fi
+if [[ "${POS_IDX}" -lt "${#POSITIONAL[@]}" ]]; then
+  echo "[wardline-image] Unexpected extra positional argument: ${POSITIONAL[${POS_IDX}]}" >&2
+  usage >&2
+  exit 1
+fi
+
+# Strip trailing slashes (preserving root "/") so [[ -L ]] never dereferences a symlinked directory.
+while [[ "${OUT_DIR}" != "/" && "${OUT_DIR}" == */ ]]; do
+  OUT_DIR="${OUT_DIR%/}"
+done
+if [[ -L "${OUT_DIR}" ]]; then
+  echo "[wardline-image] Fail-closed: output directory '${OUT_DIR}' is a symlink" >&2
+  exit 1
+fi
+if [[ -e "${OUT_DIR}" && ! -d "${OUT_DIR}" ]]; then
+  echo "[wardline-image] Fail-closed: output path '${OUT_DIR}' exists and is not a directory" >&2
+  exit 1
 fi
 mkdir -p "${OUT_DIR}"
 
@@ -159,12 +189,23 @@ if [[ -n "${TARGET_BIN}" ]]; then
   echo "[wardline-image] Reusing prebuilt guest agent binary: ${GUEST_AGENT_BIN}"
 else
   echo "[wardline-image] Building static guest agent for ${RUST_TARGET}..."
-  cargo build --release --package wardline-guest-agent --target "${RUST_TARGET}"
-  GUEST_AGENT_BIN="target/${RUST_TARGET}/release/wardline-guest-agent"
+  (cd "${REPO_ROOT}" && cargo build --release --package wardline-guest-agent --target "${RUST_TARGET}")
+  GUEST_AGENT_BIN="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}/${RUST_TARGET}/release/wardline-guest-agent"
 fi
 
 STAGE_DIR="$(mktemp -d)"
-trap 'rm -rf "${STAGE_DIR}"' EXIT
+ROOTFS_WORK_DIR=""
+ROOTFS_TMP=""
+KERNEL_TMP=""
+MANIFEST_TMP=""
+cleanup() {
+  [[ -n "${MANIFEST_TMP}" ]] && rm -f "${MANIFEST_TMP}"
+  [[ -n "${KERNEL_TMP}" ]] && rm -f "${KERNEL_TMP}"
+  [[ -n "${ROOTFS_TMP}" ]] && rm -f "${ROOTFS_TMP}"
+  [[ -n "${ROOTFS_WORK_DIR}" ]] && rm -rf "${ROOTFS_WORK_DIR}"
+  [[ -n "${STAGE_DIR}" ]] && rm -rf "${STAGE_DIR}"
+}
+trap cleanup EXIT
 
 mkdir -p \
   "${STAGE_DIR}/workspace" \
@@ -174,11 +215,19 @@ mkdir -p \
   "${STAGE_DIR}/sys" \
   "${STAGE_DIR}/tmp" \
   "${STAGE_DIR}/etc"
+chmod 0755 "${STAGE_DIR}"
+chmod 1777 "${STAGE_DIR}/tmp"
 cp "${GUEST_AGENT_BIN}" "${STAGE_DIR}/init"
 chmod 0755 "${STAGE_DIR}/init"
 
 ROOTFS_IMG="${OUT_DIR}/rootfs.ext4"
 KERNEL_IMG="${OUT_DIR}/vmlinux"
+MANIFEST_PATH="${OUT_DIR}/manifest.json"
+
+if [[ -d "${ROOTFS_IMG}" || -d "${KERNEL_IMG}" || -d "${MANIFEST_PATH}" ]]; then
+  echo "[wardline-image] Fail-closed: output artifact path in '${OUT_DIR}' is an existing directory" >&2
+  exit 1
+fi
 
 MKE2FS_BIN=""
 if command -v mke2fs >/dev/null 2>&1; then
@@ -190,14 +239,22 @@ elif [[ -x "/usr/sbin/mke2fs" ]]; then
 fi
 
 if [[ -n "${MKE2FS_BIN}" ]]; then
-  rm -f "${ROOTFS_IMG}"
-  "${MKE2FS_BIN}" -t ext4 -d "${STAGE_DIR}" -r 1 -N 0 -m 5 -L wardline-guest "${ROOTFS_IMG}" 32M
+  ROOTFS_WORK_DIR="$(mktemp -d "${OUT_DIR}/.rootfs.work.XXXXXX")"
+  "${MKE2FS_BIN}" -t ext4 -d "${STAGE_DIR}" -r 1 -N 0 -m 5 -L wardline-guest "${ROOTFS_WORK_DIR}/rootfs.ext4" 32M
+  chmod 0644 "${ROOTFS_WORK_DIR}/rootfs.ext4"
+  mv -f "${ROOTFS_WORK_DIR}/rootfs.ext4" "${ROOTFS_IMG}"
+  rmdir "${ROOTFS_WORK_DIR}"
+  ROOTFS_WORK_DIR=""
 elif [[ "${STRICT}" -eq 1 ]]; then
   echo "[wardline-image] Fail-closed (--strict): mke2fs (e2fsprogs) is required to build ext4 rootfs" >&2
   exit 1
 else
   echo "[wardline-image] Warning: mke2fs not found; falling back to tar archive at ${ROOTFS_IMG}" >&2
-  tar -cf "${ROOTFS_IMG}" -C "${STAGE_DIR}" .
+  ROOTFS_TMP="$(mktemp "${OUT_DIR}/.rootfs.ext4.tmp.XXXXXX")"
+  tar -cf "${ROOTFS_TMP}" -C "${STAGE_DIR}" .
+  chmod 0644 "${ROOTFS_TMP}"
+  mv -f "${ROOTFS_TMP}" "${ROOTFS_IMG}"
+  ROOTFS_TMP=""
 fi
 
 if [[ -n "${WARDLINE_KERNEL_PATH:-}" ]]; then
@@ -205,9 +262,16 @@ if [[ -n "${WARDLINE_KERNEL_PATH:-}" ]]; then
     echo "[wardline-image] Fail-closed: WARDLINE_KERNEL_PATH='${WARDLINE_KERNEL_PATH}' does not exist" >&2
     exit 1
   fi
-  cp "${WARDLINE_KERNEL_PATH}" "${KERNEL_IMG}"
+  KERNEL_TMP="$(mktemp "${OUT_DIR}/.vmlinux.tmp.XXXXXX")"
+  cp "${WARDLINE_KERNEL_PATH}" "${KERNEL_TMP}"
+  chmod 0644 "${KERNEL_TMP}"
+  mv -f "${KERNEL_TMP}" "${KERNEL_IMG}"
+  KERNEL_TMP=""
 elif [[ "${FETCH_KERNEL}" -eq 1 ]]; then
   bash "${SCRIPT_DIR}/fetch-kernel.sh" "${FC_ARCH}" "${KERNEL_IMG}"
+elif [[ -L "${KERNEL_IMG}" ]]; then
+  echo "[wardline-image] Fail-closed: existing kernel path '${KERNEL_IMG}' is a symlink" >&2
+  exit 1
 fi
 
 if [[ "${STRICT}" -eq 1 ]]; then
@@ -218,14 +282,19 @@ if [[ "${STRICT}" -eq 1 ]]; then
   fi
 elif [[ ! -f "${KERNEL_IMG}" ]]; then
   echo "[wardline-image] Note: place guest kernel at ${KERNEL_IMG} (or pass --fetch-kernel / set WARDLINE_KERNEL_PATH) before signing." >&2
-  printf "WARDLINE_KERNEL_PLACEHOLDER_%s\n" "${CANON_ARCH}" > "${KERNEL_IMG}"
+  KERNEL_TMP="$(mktemp "${OUT_DIR}/.vmlinux.tmp.XXXXXX")"
+  printf "WARDLINE_KERNEL_PLACEHOLDER_%s\n" "${CANON_ARCH}" > "${KERNEL_TMP}"
+  chmod 0644 "${KERNEL_TMP}"
+  mv -f "${KERNEL_TMP}" "${KERNEL_IMG}"
+  KERNEL_TMP=""
 fi
 
 KERNEL_SHA="$(compute_sha256 "${KERNEL_IMG}")"
 ROOTFS_SHA="$(compute_sha256 "${ROOTFS_IMG}")"
 EPOCH="$(date -u +%s)"
 
-cat > "${OUT_DIR}/manifest.json" <<EOF
+MANIFEST_TMP="$(mktemp "${OUT_DIR}/.manifest.json.tmp.XXXXXX")"
+cat > "${MANIFEST_TMP}" <<EOF
 {
   "format_version": 2,
   "arch": "${CANON_ARCH}",
@@ -238,6 +307,9 @@ cat > "${OUT_DIR}/manifest.json" <<EOF
   "build_epoch": ${EPOCH}
 }
 EOF
+chmod 0644 "${MANIFEST_TMP}"
+mv -f "${MANIFEST_TMP}" "${MANIFEST_PATH}"
+MANIFEST_TMP=""
 
 echo "[wardline-image] Built ${OUT_DIR}/manifest.json (arch=${CANON_ARCH})"
 echo "[wardline-image]   vmlinux:     ${KERNEL_SHA}"

@@ -7,7 +7,7 @@
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use wardline_core::capability::parse_canonical_destination;
 use wardline_core::{ActionRequest, Decision, NetMethod};
 use wardline_policy::{evaluate_action_explained, CompiledPolicy};
-use wardline_vault::{SecretBytes, StreamingScrubber};
+use wardline_vault::{expand_secret_scrub_variants, SecretBytes, StreamingScrubber};
 
 use crate::poisoning::{
     has_high_severity_findings, scan_tool_definition, PinVerification, PoisonSeverity, ToolPinStore,
@@ -24,6 +24,9 @@ use crate::registry::build_exec_context;
 use crate::{read_line_bounded, MAX_RPC_FRAME_BYTES, MAX_RPC_ID_LEN};
 
 const MAX_ARGS_DEPTH: usize = 32;
+const MAX_RESULT_DEPTH: usize = 64;
+/// Maximum number of security decision records retained in memory by [`McpGateway`].
+pub const MAX_GATEWAY_DECISIONS: usize = 10_000;
 const GATEWAY_SERVER_NAME: &str = "wardline-mcp-gateway";
 const MCP_PROTOCOL_2024: &str = "2024-11-05";
 const MCP_PROTOCOL_2025: &str = "2025-03-26";
@@ -73,7 +76,7 @@ pub struct McpGateway {
     servers: BTreeMap<String, RegisteredBackend>,
     policy: CompiledPolicy,
     pin_store: ToolPinStore,
-    scrub_secrets: Vec<(String, Vec<u8>)>,
+    scrub_secrets: Vec<(String, SecretBytes)>,
     block_poisoned_tools: bool,
     tainted: bool,
     decisions: Vec<GatewayDecisionLog>,
@@ -93,7 +96,16 @@ impl McpGateway {
     }
 
     pub fn with_scrub_secrets(mut self, secrets: Vec<(String, Vec<u8>)>) -> Self {
-        self.scrub_secrets = secrets;
+        let wrapped = secrets
+            .into_iter()
+            .map(|(k, v)| (k, SecretBytes::new(v)))
+            .collect();
+        self.scrub_secrets = expand_secret_scrub_variants(wrapped);
+        self
+    }
+
+    pub fn with_scrub_secret_bytes(mut self, secrets: Vec<(String, SecretBytes)>) -> Self {
+        self.scrub_secrets = expand_secret_scrub_variants(secrets);
         self
     }
 
@@ -574,18 +586,29 @@ impl McpGateway {
         }
 
         match call_res {
-            Ok(raw_result) => {
-                let scrubbed = scrub_json_value(&self.scrub_secrets, raw_result);
-                let result_payload = format_mcp_tool_success(scrubbed);
-                push_decision(
-                    &mut self.decisions,
-                    server_name,
-                    tool_name,
-                    true,
-                    "allowed".to_string(),
-                );
-                rpc_ok_json(id, result_payload)
-            }
+            Ok(raw_result) => match scrub_json_value(&self.scrub_secrets, raw_result) {
+                Ok(scrubbed) => {
+                    let result_payload = format_mcp_tool_success(scrubbed);
+                    push_decision(
+                        &mut self.decisions,
+                        server_name,
+                        tool_name,
+                        true,
+                        "allowed".to_string(),
+                    );
+                    rpc_ok_json(id, result_payload)
+                }
+                Err(reason) => {
+                    push_decision(
+                        &mut self.decisions,
+                        server_name,
+                        tool_name,
+                        false,
+                        reason.clone(),
+                    );
+                    rpc_ok_json(id, mcp_tool_error(&reason))
+                }
+            },
             Err(err_msg) => {
                 let scrubbed_err = scrub_string_with(&self.scrub_secrets, &err_msg);
                 let reason = format!("upstream tool error: {scrubbed_err}");
@@ -733,6 +756,10 @@ fn push_decision(
     allowed: bool,
     reason: String,
 ) {
+    if decisions.len() >= MAX_GATEWAY_DECISIONS {
+        let excess = decisions.len() + 1 - MAX_GATEWAY_DECISIONS;
+        decisions.drain(..excess);
+    }
     decisions.push(GatewayDecisionLog {
         server_name: server_name.to_string(),
         tool_name: tool_name.to_string(),
@@ -769,6 +796,10 @@ fn is_exec_key(key: &str) -> bool {
     matches!(key, "executable" | "command" | "cmd" | "binary" | "program")
 }
 
+fn is_args_key(key: &str) -> bool {
+    matches!(key, "args" | "argv" | "arguments")
+}
+
 fn is_url_key(key: &str) -> bool {
     matches!(
         key,
@@ -781,6 +812,10 @@ fn is_path_key(key: &str) -> bool {
         key,
         "path" | "file" | "file_path" | "filepath" | "target_path" | "targetpath"
     )
+}
+
+fn contains_shell_metachars(s: &str) -> bool {
+    s.contains([';', '|', '&', '`', '\n', '\r', '>', '<']) || s.contains("$(")
 }
 
 fn looks_like_url_scheme(s: &str) -> bool {
@@ -796,6 +831,20 @@ fn looks_like_url_scheme(s: &str) -> bool {
         || lower.starts_with("gopher://")
 }
 
+fn extract_url_candidate(tok: &str) -> Option<&str> {
+    let clean = tok.trim_matches(['\'', '"']);
+    if looks_like_url_scheme(clean) {
+        return Some(clean);
+    }
+    if let Some((_, rhs)) = clean.split_once('=') {
+        let rhs_clean = rhs.trim_matches(['\'', '"']);
+        if looks_like_url_scheme(rhs_clean) {
+            return Some(rhs_clean);
+        }
+    }
+    None
+}
+
 fn is_ssrf_v4(v4: Ipv4Addr) -> bool {
     let octets = v4.octets();
     octets[0] == 0
@@ -806,17 +855,12 @@ fn is_ssrf_v4(v4: Ipv4Addr) -> bool {
         || v4.is_broadcast()
         || v4.is_multicast()
         || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
-}
-
-fn ipv4_compatible_v6(v6: Ipv6Addr) -> Option<Ipv4Addr> {
-    let segs = v6.segments();
-    if segs[0..6] == [0, 0, 0, 0, 0, 0] {
-        let hi = segs[6].to_be_bytes();
-        let lo = segs[7].to_be_bytes();
-        Some(Ipv4Addr::new(hi[0], hi[1], lo[0], lo[1]))
-    } else {
-        None
-    }
+        || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
+        || octets[0] >= 240
+        || (octets[0] == 192 && octets[1] == 0 && (octets[2] == 0 || octets[2] == 2))
+        || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
+        || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
+        || (octets[0] == 192 && octets[1] == 88 && octets[2] == 99)
 }
 
 fn is_ambiguous_numeric_ipv4_host(host: &str) -> bool {
@@ -865,10 +909,21 @@ fn is_ssrf_host(host: &str) -> bool {
         .trim_end_matches('.')
         .to_ascii_lowercase();
     if lower.is_empty()
-        || lower == "localhost"
+        || matches!(
+            lower.as_str(),
+            "localhost"
+                | "localhost.localdomain"
+                | "ip6-localhost"
+                | "ip6-loopback"
+                | "metadata"
+                | "metadata.google.internal"
+                | "metadata.goog"
+                | "instance-data"
+                | "instance-data.ec2.internal"
+        )
         || lower.ends_with(".localhost")
-        || lower == "metadata.google.internal"
-        || lower == "metadata.goog"
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
         || is_ambiguous_numeric_ipv4_host(&lower)
     {
         return true;
@@ -878,15 +933,31 @@ fn is_ssrf_host(host: &str) -> bool {
             IpAddr::V4(v4) => is_ssrf_v4(v4),
             IpAddr::V6(v6) => {
                 let segs = v6.segments();
-                let is_nat64 = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0];
+                let is_ipv4_compat = segs[..6] == [0; 6];
+                let is_ipv4_translated = segs[..6] == [0, 0, 0, 0, 0xffff, 0];
+                // Covers both 64:ff9b::/96 (NAT64 well-known) and 64:ff9b:1::/48 (NAT64 local-use).
+                let is_nat64 = segs[0] == 0x0064 && segs[1] == 0xff9b;
+                let is_6to4 = segs[0] == 0x2002;
+                let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
+                let is_discard = segs[..4] == [0x0100, 0, 0, 0];
+                let is_special_2001 = segs[0] == 0x2001
+                    && (matches!(segs[1] & 0xfff0, 0x0010 | 0x0020)
+                        || segs[1] == 0x0db8
+                        || (segs[1] == 0x0002 && segs[2] == 0x0000));
                 v6.is_loopback()
                     || v6.is_unspecified()
                     || v6.is_multicast()
                     || (segs[0] & 0xfe00) == 0xfc00
                     || (segs[0] & 0xffc0) == 0xfe80
+                    || (segs[0] & 0xffc0) == 0xfec0
+                    || is_ipv4_compat
+                    || is_ipv4_translated
                     || is_nat64
+                    || is_6to4
+                    || is_teredo
+                    || is_discard
+                    || is_special_2001
                     || v6.to_ipv4_mapped().is_some_and(is_ssrf_v4)
-                    || ipv4_compatible_v6(v6).is_some_and(is_ssrf_v4)
             }
         };
     }
@@ -908,6 +979,7 @@ fn check_url_against_policy(
     policy: &CompiledPolicy,
     method: NetMethod,
     url: &str,
+    context_label: &str,
 ) -> Option<String> {
     match parse_canonical_destination(url) {
         Ok((_scheme, host, _port, _path)) => {
@@ -918,7 +990,21 @@ fn check_url_against_policy(
             }
         }
         Err(err) => {
-            return Some(format!("blocked gateway URL '{url}': {err}"));
+            if let Some((_, rest)) = url.trim().split_once("://") {
+                let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+                let host_part = authority.rsplit('@').next().unwrap_or(authority);
+                let raw_host = if let Some(inner) = host_part.strip_prefix('[') {
+                    inner.split(']').next().unwrap_or("")
+                } else {
+                    host_part.split(':').next().unwrap_or("")
+                };
+                if is_ssrf_host(raw_host) {
+                    return Some(format!(
+                        "blocked SSRF URL '{url}': host '{raw_host}' targets loopback, private, or metadata address"
+                    ));
+                }
+            }
+            return Some(format!("blocked {context_label} URL '{url}': {err}"));
         }
     }
 
@@ -934,7 +1020,7 @@ fn check_url_against_policy(
     match ev.decision {
         Decision::Allow => None,
         Decision::Deny { reason } | Decision::RequireApproval { reason, .. } => {
-            Some(format!("blocked gateway URL '{url}': {reason}"))
+            Some(format!("blocked {context_label} URL '{url}': {reason}"))
         }
     }
 }
@@ -943,6 +1029,7 @@ fn check_path_against_policy(
     policy: &CompiledPolicy,
     tool_name: &str,
     path: &str,
+    context_label: &str,
 ) -> Option<String> {
     let tl = tool_name.to_ascii_lowercase();
     let is_read = [
@@ -951,7 +1038,9 @@ fn check_path_against_policy(
     .iter()
     .any(|kw| tl.contains(kw))
         && ![
-            "write", "edit", "delete", "rm", "put", "create", "save", "append", "modify", "deploy",
+            "write", "edit", "delete", "rm", "put", "create", "save", "append", "modify",
+            "replace", "patch", "update", "truncate", "unlink", "deploy", "rename", "move", "copy",
+            "chmod", "chown", "mkdir", "rmdir",
         ]
         .iter()
         .any(|kw| tl.contains(kw));
@@ -968,7 +1057,7 @@ fn check_path_against_policy(
     match ev.decision {
         Decision::Allow => None,
         Decision::Deny { reason } | Decision::RequireApproval { reason, .. } => {
-            Some(format!("blocked gateway path '{path}': {reason}"))
+            Some(format!("blocked {context_label} path '{path}': {reason}"))
         }
     }
 }
@@ -978,6 +1067,7 @@ fn check_exec_against_policy(
     exe_raw: &str,
     cmd_args: Vec<String>,
     display_cmd: &str,
+    context_label: &str,
 ) -> Option<String> {
     let (resolved_exe, exec_ctx) = build_exec_context(exe_raw);
     let ev = evaluate_action_explained(
@@ -990,9 +1080,9 @@ fn check_exec_against_policy(
     );
     match ev.decision {
         Decision::Allow => None,
-        Decision::Deny { reason } | Decision::RequireApproval { reason, .. } => {
-            Some(format!("blocked gateway command '{display_cmd}': {reason}"))
-        }
+        Decision::Deny { reason } | Decision::RequireApproval { reason, .. } => Some(format!(
+            "blocked {context_label} command '{display_cmd}': {reason}"
+        )),
     }
 }
 
@@ -1001,7 +1091,16 @@ fn inspect_arguments_against_policy(
     tool_name: &str,
     args: &Value,
 ) -> Option<String> {
-    inspect_args_recursive(policy, tool_name, args, 0, NetMethod::Get)
+    inspect_arguments_against_policy_labeled(policy, tool_name, args, "gateway")
+}
+
+pub(crate) fn inspect_arguments_against_policy_labeled(
+    policy: &CompiledPolicy,
+    tool_name: &str,
+    args: &Value,
+    context_label: &str,
+) -> Option<String> {
+    inspect_args_recursive(policy, tool_name, args, 0, NetMethod::Get, context_label)
 }
 
 fn inspect_args_recursive(
@@ -1010,28 +1109,46 @@ fn inspect_args_recursive(
     value: &Value,
     depth: usize,
     inherited_method: NetMethod,
+    context_label: &str,
 ) -> Option<String> {
     if depth > MAX_ARGS_DEPTH {
         return Some(format!(
-            "blocked gateway arguments: nesting depth exceeds {MAX_ARGS_DEPTH}"
+            "blocked {context_label} arguments: nesting depth exceeds {MAX_ARGS_DEPTH}"
         ));
     }
 
     match value {
         Value::Object(map) => {
-            let sibling_args: Option<Vec<String>> = map
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("args"))
-                .and_then(|(_, v)| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
-                        .collect()
-                });
+            let mut merged_sibling_args: Vec<String> = Vec::new();
+            let mut has_sibling_args = false;
+            for (k, v) in map {
+                if is_args_key(&k.to_ascii_lowercase()) {
+                    if let Some(arr) = v.as_array() {
+                        has_sibling_args = true;
+                        for item in arr {
+                            if let Some(s) = item.as_str() {
+                                merged_sibling_args.push(s.to_string());
+                            }
+                        }
+                    } else if let Some(s) = v.as_str() {
+                        if !s.trim().is_empty() {
+                            has_sibling_args = true;
+                            merged_sibling_args.extend(s.split_whitespace().map(ToOwned::to_owned));
+                        }
+                    }
+                }
+            }
+            let sibling_args = has_sibling_args.then_some(merged_sibling_args);
+
             let sibling_method = map
                 .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("method"))
-                .and_then(|(_, v)| v.as_str())
+                .find_map(|(k, v)| {
+                    if k.eq_ignore_ascii_case("method") {
+                        v.as_str()
+                    } else {
+                        None
+                    }
+                })
                 .map(|m| parse_net_method_opt(Some(m)))
                 .unwrap_or(inherited_method);
 
@@ -1040,39 +1157,71 @@ fn inspect_args_recursive(
                 match v {
                     Value::String(s) => {
                         if is_exec_key(&k_lower) {
-                            let (exe_raw, cmd_args) = if let Some(ref explicit_args) = sibling_args
-                            {
-                                (s.as_str(), explicit_args.clone())
-                            } else if !std::path::Path::new(s).is_file() {
+                            let is_existing_file = std::path::Path::new(s).is_file();
+                            if !is_existing_file {
+                                if !policy.manifest.execution.allow_inline_shell
+                                    && contains_shell_metachars(s)
+                                {
+                                    return Some(format!(
+                                        "blocked {context_label} command '{s}': shell chaining/redirection/substitution metacharacters rejected while allow_inline_shell is false"
+                                    ));
+                                }
+                                for tok in s.split_whitespace() {
+                                    if let Some(url_cand) = extract_url_candidate(tok) {
+                                        if let Some(denial) = check_url_against_policy(
+                                            policy,
+                                            sibling_method,
+                                            url_cand,
+                                            context_label,
+                                        ) {
+                                            return Some(denial);
+                                        }
+                                    }
+                                }
+                            }
+                            let (exe_raw, cmd_args) = if is_existing_file {
+                                (s.as_str(), sibling_args.clone().unwrap_or_default())
+                            } else {
                                 let mut parts = s.split_whitespace();
                                 if let Some(first) = parts.next() {
-                                    let rest: Vec<String> = parts.map(ToOwned::to_owned).collect();
-                                    (first, rest)
+                                    let mut combined: Vec<String> =
+                                        parts.map(ToOwned::to_owned).collect();
+                                    if let Some(ref extra) = sibling_args {
+                                        combined.extend(extra.iter().cloned());
+                                    }
+                                    (first, combined)
                                 } else {
-                                    (s.as_str(), Vec::new())
+                                    (s.as_str(), sibling_args.clone().unwrap_or_default())
                                 }
-                            } else {
-                                (s.as_str(), Vec::new())
                             };
-                            if let Some(denial) =
-                                check_exec_against_policy(policy, exe_raw, cmd_args, s)
-                            {
+                            if let Some(denial) = check_exec_against_policy(
+                                policy,
+                                exe_raw,
+                                cmd_args,
+                                s,
+                                context_label,
+                            ) {
                                 return Some(denial);
                             }
                         } else if is_url_key(&k_lower) {
                             if let Some(denial) =
-                                check_url_against_policy(policy, sibling_method, s)
+                                check_url_against_policy(policy, sibling_method, s, context_label)
                             {
                                 return Some(denial);
                             }
                         } else if is_path_key(&k_lower) {
-                            if let Some(denial) = check_path_against_policy(policy, tool_name, s) {
+                            if let Some(denial) =
+                                check_path_against_policy(policy, tool_name, s, context_label)
+                            {
                                 return Some(denial);
                             }
-                        } else if looks_like_url_scheme(s) {
-                            if let Some(denial) =
-                                check_url_against_policy(policy, sibling_method, s)
-                            {
+                        } else if let Some(url_cand) = extract_url_candidate(s) {
+                            if let Some(denial) = check_url_against_policy(
+                                policy,
+                                sibling_method,
+                                url_cand,
+                                context_label,
+                            ) {
                                 return Some(denial);
                             }
                         }
@@ -1080,18 +1229,28 @@ fn inspect_args_recursive(
                     Value::Array(items) => {
                         if is_exec_key(&k_lower) {
                             if let Some(exe) = items.first().and_then(Value::as_str) {
-                                let inline_args: Vec<String> = items[1..]
+                                if !std::path::Path::new(exe).is_file()
+                                    && !policy.manifest.execution.allow_inline_shell
+                                    && contains_shell_metachars(exe)
+                                {
+                                    return Some(format!(
+                                        "blocked {context_label} command '{exe}': shell chaining/redirection/substitution metacharacters rejected while allow_inline_shell is false"
+                                    ));
+                                }
+                                let mut cmd_args: Vec<String> = items[1..]
                                     .iter()
                                     .filter_map(|item| item.as_str().map(ToOwned::to_owned))
                                     .collect();
-                                let cmd_args = if inline_args.is_empty() {
-                                    sibling_args.clone().unwrap_or_default()
-                                } else {
-                                    inline_args
-                                };
-                                if let Some(denial) =
-                                    check_exec_against_policy(policy, exe, cmd_args, exe)
-                                {
+                                if let Some(ref extra) = sibling_args {
+                                    cmd_args.extend(extra.iter().cloned());
+                                }
+                                if let Some(denial) = check_exec_against_policy(
+                                    policy,
+                                    exe,
+                                    cmd_args,
+                                    exe,
+                                    context_label,
+                                ) {
                                     return Some(denial);
                                 }
                             }
@@ -1102,6 +1261,7 @@ fn inspect_args_recursive(
                                     item,
                                     depth + 1,
                                     sibling_method,
+                                    context_label,
                                 ) {
                                     return Some(denial);
                                 }
@@ -1109,9 +1269,12 @@ fn inspect_args_recursive(
                         } else if is_path_key(&k_lower) {
                             for item in items {
                                 if let Some(s) = item.as_str() {
-                                    if let Some(denial) =
-                                        check_path_against_policy(policy, tool_name, s)
-                                    {
+                                    if let Some(denial) = check_path_against_policy(
+                                        policy,
+                                        tool_name,
+                                        s,
+                                        context_label,
+                                    ) {
                                         return Some(denial);
                                     }
                                 } else if let Some(denial) = inspect_args_recursive(
@@ -1120,6 +1283,7 @@ fn inspect_args_recursive(
                                     item,
                                     depth + 1,
                                     sibling_method,
+                                    context_label,
                                 ) {
                                     return Some(denial);
                                 }
@@ -1127,9 +1291,12 @@ fn inspect_args_recursive(
                         } else if is_url_key(&k_lower) {
                             for item in items {
                                 if let Some(s) = item.as_str() {
-                                    if let Some(denial) =
-                                        check_url_against_policy(policy, sibling_method, s)
-                                    {
+                                    if let Some(denial) = check_url_against_policy(
+                                        policy,
+                                        sibling_method,
+                                        s,
+                                        context_label,
+                                    ) {
                                         return Some(denial);
                                     }
                                 } else if let Some(denial) = inspect_args_recursive(
@@ -1138,20 +1305,31 @@ fn inspect_args_recursive(
                                     item,
                                     depth + 1,
                                     sibling_method,
+                                    context_label,
                                 ) {
                                     return Some(denial);
                                 }
                             }
-                        } else if let Some(denial) =
-                            inspect_args_recursive(policy, tool_name, v, depth + 1, sibling_method)
-                        {
+                        } else if let Some(denial) = inspect_args_recursive(
+                            policy,
+                            tool_name,
+                            v,
+                            depth + 1,
+                            sibling_method,
+                            context_label,
+                        ) {
                             return Some(denial);
                         }
                     }
                     _ => {
-                        if let Some(denial) =
-                            inspect_args_recursive(policy, tool_name, v, depth + 1, sibling_method)
-                        {
+                        if let Some(denial) = inspect_args_recursive(
+                            policy,
+                            tool_name,
+                            v,
+                            depth + 1,
+                            sibling_method,
+                            context_label,
+                        ) {
                             return Some(denial);
                         }
                     }
@@ -1161,17 +1339,22 @@ fn inspect_args_recursive(
         }
         Value::Array(items) => {
             for item in items {
-                if let Some(denial) =
-                    inspect_args_recursive(policy, tool_name, item, depth + 1, inherited_method)
-                {
+                if let Some(denial) = inspect_args_recursive(
+                    policy,
+                    tool_name,
+                    item,
+                    depth + 1,
+                    inherited_method,
+                    context_label,
+                ) {
                     return Some(denial);
                 }
             }
             None
         }
         Value::String(s) => {
-            if looks_like_url_scheme(s) {
-                return check_url_against_policy(policy, inherited_method, s);
+            if let Some(url_cand) = extract_url_candidate(s) {
+                return check_url_against_policy(policy, inherited_method, url_cand, context_label);
             }
             None
         }
@@ -1179,42 +1362,60 @@ fn inspect_args_recursive(
     }
 }
 
-fn scrub_bytes_with(secrets: &[(String, Vec<u8>)], raw: &[u8]) -> Vec<u8> {
+pub(crate) fn clone_secret_bytes(secrets: &[(String, SecretBytes)]) -> Vec<(String, SecretBytes)> {
+    secrets
+        .iter()
+        .map(|(k, v)| (k.clone(), SecretBytes::new(v.as_bytes().to_vec())))
+        .collect()
+}
+
+fn scrub_bytes_with(secrets: &[(String, SecretBytes)], raw: &[u8]) -> Vec<u8> {
     if secrets.is_empty() {
         return wardline_vault::redact_detected_secrets(raw).0;
     }
-    let pairs: Vec<(String, SecretBytes)> = secrets
-        .iter()
-        .map(|(k, v)| (k.clone(), SecretBytes::new(v.clone())))
-        .collect();
-    let mut scrubber = StreamingScrubber::from_secret_bytes(pairs);
+    let mut scrubber = StreamingScrubber::from_secret_bytes(clone_secret_bytes(secrets));
     let mut after_vault = scrubber.push_chunk(raw);
     after_vault.extend_from_slice(&scrubber.finish());
     wardline_vault::redact_detected_secrets(&after_vault).0
 }
 
-fn scrub_string_with(secrets: &[(String, Vec<u8>)], raw: &str) -> String {
+fn scrub_string_with(secrets: &[(String, SecretBytes)], raw: &str) -> String {
     let cleaned = scrub_bytes_with(secrets, raw.as_bytes());
     String::from_utf8_lossy(&cleaned).into_owned()
 }
 
-fn scrub_json_value(secrets: &[(String, Vec<u8>)], val: Value) -> Value {
+fn scrub_json_value(secrets: &[(String, SecretBytes)], val: Value) -> Result<Value, String> {
+    scrub_json_value_bounded(secrets, val, 0)
+}
+
+fn scrub_json_value_bounded(
+    secrets: &[(String, SecretBytes)],
+    val: Value,
+    depth: usize,
+) -> Result<Value, String> {
+    if depth > MAX_RESULT_DEPTH {
+        return Err(format!(
+            "upstream tool result exceeds maximum JSON nesting depth of {MAX_RESULT_DEPTH}"
+        ));
+    }
     match val {
-        Value::String(s) => Value::String(scrub_string_with(secrets, &s)),
-        Value::Array(arr) => Value::Array(
-            arr.into_iter()
-                .map(|item| scrub_json_value(secrets, item))
-                .collect(),
-        ),
+        Value::String(s) => Ok(Value::String(scrub_string_with(secrets, &s))),
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                out.push(scrub_json_value_bounded(secrets, item, depth + 1)?);
+            }
+            Ok(Value::Array(out))
+        }
         Value::Object(map) => {
             let mut out = serde_json::Map::with_capacity(map.len());
             for (k, v) in map {
                 let clean_k = scrub_string_with(secrets, &k);
-                let clean_v = scrub_json_value(secrets, v);
+                let clean_v = scrub_json_value_bounded(secrets, v, depth + 1)?;
                 out.insert(clean_k, clean_v);
             }
-            Value::Object(out)
+            Ok(Value::Object(out))
         }
-        other => other,
+        other => Ok(other),
     }
 }

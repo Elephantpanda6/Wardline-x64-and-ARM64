@@ -587,7 +587,8 @@ tbody tr:hover { background: rgba(56, 189, 248, 0.05); }
 
   const MAX_AUDIT_ROWS = 500;
   let authToken = '';
-  let eventSource = null;
+  let sseAbortController = null;
+  let sseConnectionSeq = 0;
   let reconnectTimer = null;
   let reconnectAttempts = 0;
   let auditMap = new Map();
@@ -1482,53 +1483,41 @@ tbody tr:hover { background: rgba(56, 189, 248, 0.05); }
   }
 
   function disconnectSse() {
+    sseConnectionSeq += 1;
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
-    if (eventSource) {
-      eventSource.close();
-      eventSource = null;
+    if (sseAbortController) {
+      try {
+        sseAbortController.abort();
+      } catch (_err) {}
+      sseAbortController = null;
     }
     setSseUi('SSE offline', 'dot-warn');
   }
 
-  function connectSse() {
-    disconnectSse();
-    if (!authToken) return;
-    setSseUi('SSE connecting', 'dot-warn');
-    const url = '/api/events?token=' + encodeURIComponent(authToken);
-    const es = new EventSource(url);
-    eventSource = es;
-
-    es.onopen = () => {
-      reconnectAttempts = 0;
-      setSseUi('SSE live', 'dot-live');
-    };
-
-    es.addEventListener('wal', (ev) => {
+  function dispatchSseFrame(eventName, dataText) {
+    if (!dataText) return;
+    if (eventName === 'wal') {
       try {
-        const frame = JSON.parse(ev.data);
+        const frame = JSON.parse(dataText);
         mergeWalEvents([frame]);
         if (lastSnapshot && lastSnapshot.wal) {
           lastSnapshot.wal.total_frames = Math.max(lastSnapshot.wal.total_frames || 0, frame.seq + 1);
           $('walFramesPill').textContent = String(lastSnapshot.wal.total_frames) + ' frames';
         }
       } catch (_err) {}
-    });
-
-    es.addEventListener('snapshot', (ev) => {
+    } else if (eventName === 'snapshot') {
       try {
-        const snap = JSON.parse(ev.data);
+        const snap = JSON.parse(dataText);
         applySnapshot(snap);
       } catch (_err) {}
-    });
-
-    es.addEventListener('tamper', (ev) => {
+    } else if (eventName === 'tamper') {
       setSseUi('TAMPER ALERT', 'dot-err');
       let msg = 'Audit WAL tamper detected during live stream!';
       try {
-        const payload = JSON.parse(ev.data);
+        const payload = JSON.parse(dataText);
         if (payload && payload.error) {
           msg = 'LIVE WAL TAMPER DETECTED: ' + payload.error;
         }
@@ -1537,19 +1526,126 @@ tbody tr:hover { background: rgba(56, 189, 248, 0.05); }
       $('tamperBanner').classList.add('visible');
       $('walState').textContent = 'TAMPERED';
       setPillClass($('walPill'), 'danger');
-    });
+    }
+  }
 
-    es.onerror = () => {
-      if (eventSource !== es) return;
-      es.close();
-      eventSource = null;
-      setSseUi('SSE reconnecting', 'dot-warn');
-      reconnectAttempts = Math.min(reconnectAttempts + 1, 6);
-      const delay = Math.min(1000 * Math.pow(2, reconnectAttempts - 1), 15000);
-      reconnectTimer = setTimeout(() => {
-        if (authToken) connectSse();
-      }, delay);
-    };
+  function scheduleSseReconnect(connSeq) {
+    if (connSeq !== sseConnectionSeq || !authToken) return;
+    sseAbortController = null;
+    setSseUi('SSE reconnecting', 'dot-warn');
+    reconnectAttempts = Math.min(reconnectAttempts + 1, 6);
+    const delay = Math.min(1000 * Math.pow(2, reconnectAttempts - 1), 15000);
+    reconnectTimer = setTimeout(() => {
+      if (connSeq === sseConnectionSeq && authToken) {
+        connectSse();
+      }
+    }, delay);
+  }
+
+  async function connectSse() {
+    disconnectSse();
+    if (!authToken) return;
+    const connSeq = sseConnectionSeq;
+    const abortController = new AbortController();
+    sseAbortController = abortController;
+    setSseUi('SSE connecting', 'dot-warn');
+
+    let reader = null;
+    try {
+      const resp = await fetch('/api/events', {
+        method: 'GET',
+        headers: {
+          'Authorization': 'Bearer ' + authToken,
+          'Accept': 'text/event-stream'
+        },
+        credentials: 'same-origin',
+        signal: abortController.signal
+      });
+      if (connSeq !== sseConnectionSeq) {
+        return;
+      }
+      if (resp.status === 401) {
+        disconnectSse();
+        openTokenModal('Session token rejected (401 Unauthorized). Please enter the active token.');
+        return;
+      }
+      if (!resp.ok || !resp.body) {
+        scheduleSseReconnect(connSeq);
+        return;
+      }
+
+      reconnectAttempts = 0;
+      setSseUi('SSE live', 'dot-live');
+
+      reader = resp.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+      let eventName = 'message';
+      let dataLines = [];
+
+      const processLine = (rawLine) => {
+        const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+        if (line === '') {
+          if (dataLines.length > 0) {
+            dispatchSseFrame(eventName, dataLines.join('\n'));
+          }
+          eventName = 'message';
+          dataLines = [];
+          return;
+        }
+        if (line.startsWith(':')) {
+          return;
+        }
+        const colonIdx = line.indexOf(':');
+        const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
+        let value = colonIdx === -1 ? '' : line.slice(colonIdx + 1);
+        if (value.startsWith(' ')) {
+          value = value.slice(1);
+        }
+        if (field === 'event') {
+          eventName = value || 'message';
+        } else if (field === 'data') {
+          dataLines.push(value);
+        }
+      };
+
+      while (connSeq === sseConnectionSeq) {
+        const chunk = await reader.read();
+        if (connSeq !== sseConnectionSeq) {
+          break;
+        }
+        if (chunk.done) {
+          buffer += decoder.decode();
+          if (buffer.length > 0) {
+            processLine(buffer);
+            processLine('');
+          }
+          break;
+        }
+        buffer += decoder.decode(chunk.value, { stream: true });
+        let nlIdx = buffer.indexOf('\n');
+        while (nlIdx !== -1) {
+          const line = buffer.slice(0, nlIdx);
+          buffer = buffer.slice(nlIdx + 1);
+          processLine(line);
+          nlIdx = buffer.indexOf('\n');
+        }
+      }
+
+      if (connSeq === sseConnectionSeq) {
+        scheduleSseReconnect(connSeq);
+      }
+    } catch (_err) {
+      if (connSeq === sseConnectionSeq && !abortController.signal.aborted) {
+        scheduleSseReconnect(connSeq);
+      }
+    } finally {
+      if (reader) {
+        try {
+          reader.releaseLock();
+        } catch (_err) {}
+      }
+    }
   }
 
   async function startSession(token) {

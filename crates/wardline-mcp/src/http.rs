@@ -171,6 +171,19 @@ struct HttpRuntimeState {
     tls_config: Option<Arc<rustls::ServerConfig>>,
 }
 
+impl HttpRuntimeState {
+    fn is_tls_enabled(&self) -> bool {
+        #[cfg(feature = "tls")]
+        {
+            self.tls_config.is_some()
+        }
+        #[cfg(not(feature = "tls"))]
+        {
+            false
+        }
+    }
+}
+
 struct ActiveConnGuard(Arc<AtomicUsize>);
 
 impl Drop for ActiveConnGuard {
@@ -409,30 +422,45 @@ pub fn start_mcp_http_server<T: GuardTransport + Send + 'static>(
                             }
                         };
                         if !admitted {
-                            let _ = tcp.set_nonblocking(false);
-                            let _ = tcp.set_write_timeout(Some(Duration::from_secs(2)));
-                            let _ = write_json_error(
-                                &mut tcp,
-                                503,
-                                "Service Unavailable",
-                                "too many concurrent HTTP connections",
-                            );
+                            if !state.is_tls_enabled() {
+                                // Best-effort non-blocking 503 on plain HTTP so a slow peer can
+                                // never stall the accept loop; drop immediately afterwards.
+                                let _ = tcp.set_nonblocking(true);
+                                let body = br#"{"error":"too many concurrent HTTP connections"}"#;
+                                let head = format!(
+                                    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nMCP-Protocol-Version: {MCP_HTTP_PROTOCOL_VERSION}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    body.len()
+                                );
+                                let mut wire = Vec::with_capacity(head.len() + body.len());
+                                wire.extend_from_slice(head.as_bytes());
+                                wire.extend_from_slice(body);
+                                let _ = tcp.write(&wire);
+                            }
+                            drop(tcp);
                             continue;
                         }
                         let guard = ActiveConnGuard(Arc::clone(&active_conns));
                         let server_c = Arc::clone(&server);
                         let sessions_c = Arc::clone(&sessions);
                         let state_c = Arc::clone(&state);
-                        let _ = thread::spawn(move || {
-                            let _conn_guard = guard;
-                            handle_tcp_connection(
-                                tcp,
-                                io_timeout,
-                                &server_c,
-                                &sessions_c,
-                                &state_c,
-                            );
-                        });
+                        if thread::Builder::new()
+                            .name("wardline-mcp-http-conn".to_string())
+                            .spawn(move || {
+                                let _conn_guard = guard;
+                                handle_tcp_connection(
+                                    tcp,
+                                    io_timeout,
+                                    &server_c,
+                                    &sessions_c,
+                                    &state_c,
+                                );
+                            })
+                            .is_err()
+                        {
+                            // Closure (and ActiveConnGuard) was dropped on spawn failure; back off
+                            // briefly to avoid spinning under OS thread exhaustion.
+                            thread::sleep(Duration::from_millis(10));
+                        }
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(15));
@@ -456,29 +484,76 @@ pub fn start_mcp_http_server<T: GuardTransport + Send + 'static>(
     })
 }
 
+struct DeadlineTcpStream {
+    inner: TcpStream,
+    deadline: Instant,
+}
+
+impl DeadlineTcpStream {
+    fn new(inner: TcpStream, deadline: Instant) -> Self {
+        Self { inner, deadline }
+    }
+
+    fn remaining(&self) -> io::Result<Duration> {
+        match self.deadline.checked_duration_since(Instant::now()) {
+            Some(rem) if !rem.is_zero() => Ok(rem.max(Duration::from_millis(1))),
+            _ => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "HTTP/TLS connection wall-clock deadline exceeded",
+            )),
+        }
+    }
+
+    fn shutdown_write(&self) {
+        let _ = self.inner.shutdown(std::net::Shutdown::Write);
+    }
+}
+
+impl Read for DeadlineTcpStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let rem = self.remaining()?;
+        let _ = self.inner.set_read_timeout(Some(rem));
+        self.inner.read(buf)
+    }
+}
+
+impl Write for DeadlineTcpStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let rem = self.remaining()?;
+        let _ = self.inner.set_write_timeout(Some(rem));
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let rem = self.remaining()?;
+        let _ = self.inner.set_write_timeout(Some(rem));
+        self.inner.flush()
+    }
+}
+
 trait DeadlineRead: Read {
     fn set_read_timeout_opt(&self, _timeout: Option<Duration>) -> io::Result<()> {
         Ok(())
     }
 }
 
-impl DeadlineRead for TcpStream {
+impl DeadlineRead for DeadlineTcpStream {
     fn set_read_timeout_opt(&self, timeout: Option<Duration>) -> io::Result<()> {
-        self.set_read_timeout(timeout)
+        self.inner.set_read_timeout(timeout)
     }
 }
 
 #[cfg(feature = "tls")]
-impl DeadlineRead for rustls::StreamOwned<rustls::ServerConnection, TcpStream> {
+impl DeadlineRead for rustls::StreamOwned<rustls::ServerConnection, DeadlineTcpStream> {
     fn set_read_timeout_opt(&self, timeout: Option<Duration>) -> io::Result<()> {
-        self.get_ref().set_read_timeout(timeout)
+        self.get_ref().inner.set_read_timeout(timeout)
     }
 }
 
 impl DeadlineRead for io::Cursor<&[u8]> {}
 
 fn handle_tcp_connection<T: GuardTransport>(
-    mut tcp: TcpStream,
+    tcp: TcpStream,
     io_timeout: Duration,
     server: &Arc<Mutex<McpServer<T>>>,
     sessions: &Arc<Mutex<SessionStore>>,
@@ -490,18 +565,19 @@ fn handle_tcp_connection<T: GuardTransport>(
     let _ = tcp.set_read_timeout(Some(io_timeout));
     let _ = tcp.set_write_timeout(Some(io_timeout));
     let deadline = Instant::now() + io_timeout;
+    let mut deadline_stream = DeadlineTcpStream::new(tcp, deadline);
 
     #[cfg(feature = "tls")]
     if let Some(ref tls_cfg) = state.tls_config {
         if let Ok(conn) = rustls::ServerConnection::new(Arc::clone(tls_cfg)) {
-            let mut tls_stream = rustls::StreamOwned::new(conn, tcp);
+            let mut tls_stream = rustls::StreamOwned::new(conn, deadline_stream);
             handle_http_stream(&mut tls_stream, deadline, server, sessions, state);
         }
         return;
     }
 
-    handle_http_stream(&mut tcp, deadline, server, sessions, state);
-    let _ = tcp.shutdown(std::net::Shutdown::Write);
+    handle_http_stream(&mut deadline_stream, deadline, server, sessions, state);
+    deadline_stream.shutdown_write();
 }
 
 enum BodyFraming {
@@ -747,9 +823,25 @@ fn read_http_headers<R: DeadlineRead>(
         buf.extend_from_slice(&tmp[..n]);
     };
 
+    // Reject any bare CR (not followed by LF) or bare LF (not preceded by CR) inside the
+    // header block to prevent HTTP/1.1 bare-LF / bare-CR request smuggling (RFC 9112 §2.2).
+    let header_bytes = &buf[..header_end];
+    for (idx, &b) in header_bytes.iter().enumerate() {
+        if b == b'\r' && header_bytes.get(idx + 1) != Some(&b'\n') {
+            return Err(HttpReadError::BadRequest(
+                "bare CR in HTTP headers rejected".into(),
+            ));
+        }
+        if b == b'\n' && (idx == 0 || header_bytes[idx - 1] != b'\r') {
+            return Err(HttpReadError::BadRequest(
+                "bare LF in HTTP headers rejected".into(),
+            ));
+        }
+    }
+
     let mut header_slots = [httparse::EMPTY_HEADER; 64];
     let mut parsed = httparse::Request::new(&mut header_slots);
-    let parsed_end = match parsed.parse(&buf[..header_end]) {
+    let parsed_end = match parsed.parse(header_bytes) {
         Ok(httparse::Status::Complete(off)) => off,
         Ok(httparse::Status::Partial) => {
             return Err(HttpReadError::BadRequest("incomplete HTTP headers".into()));
@@ -760,6 +852,11 @@ fn read_http_headers<R: DeadlineRead>(
             )));
         }
     };
+    if parsed_end != header_end {
+        return Err(HttpReadError::BadRequest(
+            "HTTP header boundary mismatch rejected".into(),
+        ));
+    }
 
     let method = parsed
         .method
@@ -1366,6 +1463,32 @@ fn handle_mcp_post<W: Write, T: GuardTransport>(
         }
         single => (false, vec![single]),
     };
+
+    if req_sid.is_none() {
+        let is_single_init = !is_batch
+            && items.len() == 1
+            && items[0].as_object().is_some_and(|obj| {
+                obj.get("method").and_then(Value::as_str) == Some("initialize")
+                    && obj.contains_key("id")
+            });
+        if !is_single_init {
+            let _ = write_json_error(stream, 400, "Bad Request", "missing Mcp-Session-Id header");
+            return;
+        }
+    } else if items.iter().any(|item| {
+        item.as_object()
+            .and_then(|obj| obj.get("method"))
+            .and_then(Value::as_str)
+            == Some("initialize")
+    }) {
+        let _ = write_json_error(
+            stream,
+            400,
+            "Bad Request",
+            "initialize is not allowed on an existing MCP session",
+        );
+        return;
+    }
 
     let mut responses = Vec::with_capacity(items.len());
     let mut initialized_ok = false;

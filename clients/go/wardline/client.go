@@ -2,16 +2,14 @@ package wardline
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net"
-	"os"
 	"os/exec"
-	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -20,8 +18,10 @@ import (
 const (
 	MaxIPCFrameBytes     = 16 * 1024 * 1024
 	ExitApprovalRequired = 3
+	DefaultIPCTimeout    = 30 * time.Second
 	winErrorPipeBusy     = syscall.Errno(231)
 	pipeBusyMaxRetries   = 40
+	windowsPipePrefix    = `\\.\pipe\`
 )
 
 func pipeBusyBackoff(attempt int) time.Duration {
@@ -35,11 +35,38 @@ func pipeBusyBackoff(attempt int) time.Duration {
 	}
 }
 
-func DefaultPipeName() string {
-	if runtime.GOOS == "windows" {
-		return `\\.\pipe\wardline_guard`
+func validateWindowsPipeName(name string) error {
+	if !strings.HasPrefix(name, windowsPipePrefix) {
+		return fmt.Errorf("invalid Windows named pipe %q: must start with %q", name, windowsPipePrefix)
 	}
-	return "/tmp/wardline_guard.sock"
+	leaf := name[len(windowsPipePrefix):]
+	if leaf == "" {
+		return fmt.Errorf("invalid Windows named pipe %q: missing pipe name", name)
+	}
+	if leaf == "." || strings.Contains(leaf, "..") {
+		return fmt.Errorf("invalid Windows named pipe %q: relative traversal not allowed", name)
+	}
+	for i := 0; i < len(leaf); i++ {
+		b := leaf[i]
+		valid := (b >= 'A' && b <= 'Z') ||
+			(b >= 'a' && b <= 'z') ||
+			(b >= '0' && b <= '9') ||
+			b == '.' || b == '_' || b == '-'
+		if !valid {
+			return fmt.Errorf("invalid Windows named pipe %q: disallowed character %q", name, b)
+		}
+	}
+	return nil
+}
+
+func validateUnixPipeName(name string) error {
+	if name == "" {
+		return errors.New("invalid Unix socket path: empty path")
+	}
+	if strings.ContainsRune(name, 0) {
+		return errors.New("invalid Unix socket path: contains NUL byte")
+	}
+	return nil
 }
 
 type GuardResponse struct {
@@ -108,6 +135,7 @@ func (e *DeniedError) Error() string {
 type Client struct {
 	WardlineBin string
 	PipeName    string
+	Timeout     time.Duration
 }
 
 func NewClient(wardlineBin, pipeName string) *Client {
@@ -120,7 +148,15 @@ func NewClient(wardlineBin, pipeName string) *Client {
 	return &Client{
 		WardlineBin: wardlineBin,
 		PipeName:    pipeName,
+		Timeout:     DefaultIPCTimeout,
 	}
+}
+
+func (c *Client) effectiveTimeout() time.Duration {
+	if c.Timeout <= 0 {
+		return DefaultIPCTimeout
+	}
+	return c.Timeout
 }
 
 func EncodeIPCFrame(payload any) ([]byte, error) {
@@ -181,7 +217,7 @@ func CheckResponse(resp *GuardResponse) (*GuardResponse, error) {
 	case "error":
 		return nil, fmt.Errorf("%s: %s", resp.Code, resp.Message)
 	default:
-		return resp, nil
+		return nil, fmt.Errorf("unexpected or missing guard response status: %q", resp.Status)
 	}
 }
 
@@ -198,40 +234,14 @@ func isPipeBusyError(err error) bool {
 }
 
 func (c *Client) PipeRequest(req any) (*GuardResponse, error) {
+	if err := ValidatePipeName(c.PipeName); err != nil {
+		return nil, err
+	}
 	frame, err := EncodeIPCFrame(req)
 	if err != nil {
 		return nil, err
 	}
-	if !strings.HasPrefix(c.PipeName, `\\`) {
-		conn, err := net.Dial("unix", c.PipeName)
-		if err != nil {
-			return nil, err
-		}
-		defer conn.Close()
-		if _, err := conn.Write(frame); err != nil {
-			return nil, err
-		}
-		return DecodeIPCFrame(conn)
-	}
-
-	var fh *os.File
-	var openErr error
-	for attempt := 0; attempt <= pipeBusyMaxRetries; attempt++ {
-		fh, openErr = os.OpenFile(c.PipeName, os.O_RDWR, 0)
-		if openErr == nil {
-			break
-		}
-		if isPipeBusyError(openErr) && attempt < pipeBusyMaxRetries {
-			time.Sleep(pipeBusyBackoff(attempt))
-			continue
-		}
-		return nil, openErr
-	}
-	defer fh.Close()
-	if _, err := fh.Write(frame); err != nil {
-		return nil, err
-	}
-	return DecodeIPCFrame(fh)
+	return c.sendIPCFrame(frame)
 }
 
 func withCertChain(req map[string]any, certChain map[string]any) map[string]any {
@@ -339,8 +349,8 @@ func buildHttpFetchRequest(
 	return req
 }
 
-func buildPolicyReloadRequest() map[string]any {
-	return map[string]any{"op": "policy_reload"}
+func buildPolicyReloadRequest(certChain map[string]any) map[string]any {
+	return withCertChain(map[string]any{"op": "policy_reload"}, certChain)
 }
 
 func buildConsoleSnapshotRequest(certChain map[string]any) map[string]any {
@@ -439,7 +449,7 @@ func buildScopedRequest(agentID string, inner map[string]any) (map[string]any, e
 	}, nil
 }
 
-func buildFsReadRequest(path string, maxBytes *int) map[string]any {
+func buildFsReadRequest(path string, maxBytes *int, certChain map[string]any) map[string]any {
 	req := map[string]any{
 		"op":   "broker_file_read",
 		"path": path,
@@ -447,20 +457,42 @@ func buildFsReadRequest(path string, maxBytes *int) map[string]any {
 	if maxBytes != nil {
 		req["max_bytes"] = *maxBytes
 	}
+	if certChain != nil {
+		req["cert_chain"] = certChain
+	}
 	return req
 }
 
-func buildFsReadOpaqueRequest(path string, allowedHosts []string, allowFsWrite bool) map[string]any {
-	return map[string]any{
+func buildFsReadOpaqueRequest(
+	path string,
+	allowedHosts []string,
+	allowFsWrite bool,
+	maxBytes *int,
+	certChain map[string]any,
+) map[string]any {
+	req := map[string]any{
 		"op":               "broker_file_read",
 		"path":             path,
 		"as_opaque_handle": true,
 		"allowed_hosts":    nonNilHosts(allowedHosts),
 		"allow_fs_write":   allowFsWrite,
 	}
+	if maxBytes != nil {
+		req["max_bytes"] = *maxBytes
+	}
+	if certChain != nil {
+		req["cert_chain"] = certChain
+	}
+	return req
 }
 
-func buildFsWriteRequest(path string, content []byte, appendMode bool, approvalTicketID string) map[string]any {
+func buildFsWriteRequest(
+	path string,
+	content []byte,
+	appendMode bool,
+	approvalTicketID string,
+	certChain map[string]any,
+) map[string]any {
 	req := map[string]any{
 		"op":          "broker_file_write",
 		"path":        path,
@@ -470,6 +502,9 @@ func buildFsWriteRequest(path string, content []byte, appendMode bool, approvalT
 	if approvalTicketID != "" {
 		req["approval_ticket_id"] = approvalTicketID
 	}
+	if certChain != nil {
+		req["cert_chain"] = certChain
+	}
 	return req
 }
 
@@ -477,14 +512,24 @@ func buildProvenanceStatusRequest() map[string]any {
 	return map[string]any{"op": "provenance_status"}
 }
 
-func buildSessionAdvancePhaseRequest(targetPhase string) map[string]any {
-	return map[string]any{
+func buildSessionAdvancePhaseRequest(targetPhase string, certChain map[string]any) map[string]any {
+	req := map[string]any{
 		"op":           "session_advance_phase",
 		"target_phase": targetPhase,
 	}
+	if certChain != nil {
+		req["cert_chain"] = certChain
+	}
+	return req
 }
 
-func buildOpaqueMintRequest(content []byte, allowedHosts []string, allowFsWrite bool, ttlSecs *uint64) map[string]any {
+func buildOpaqueMintRequest(
+	content []byte,
+	allowedHosts []string,
+	allowFsWrite bool,
+	ttlSecs *uint64,
+	certChain map[string]any,
+) map[string]any {
 	req := map[string]any{
 		"op":             "opaque_mint",
 		"content_b64":    base64.StdEncoding.EncodeToString(content),
@@ -493,6 +538,9 @@ func buildOpaqueMintRequest(content []byte, allowedHosts []string, allowFsWrite 
 	}
 	if ttlSecs != nil {
 		req["ttl_secs"] = *ttlSecs
+	}
+	if certChain != nil {
+		req["cert_chain"] = certChain
 	}
 	return req
 }
@@ -504,10 +552,13 @@ func buildOpaqueInspectRequest(handle string) map[string]any {
 	}
 }
 
-func buildEscrowBeginRequest(label string) map[string]any {
+func buildEscrowBeginRequest(label string, certChain map[string]any) map[string]any {
 	req := map[string]any{"op": "escrow_begin"}
 	if label != "" {
 		req["label"] = label
+	}
+	if certChain != nil {
+		req["cert_chain"] = certChain
 	}
 	return req
 }
@@ -516,16 +567,19 @@ func buildEscrowStatusRequest() map[string]any {
 	return map[string]any{"op": "escrow_status"}
 }
 
-func buildEscrowCommitRequest(approvalTicketID string) map[string]any {
+func buildEscrowCommitRequest(approvalTicketID string, certChain map[string]any) map[string]any {
 	req := map[string]any{"op": "escrow_commit"}
 	if approvalTicketID != "" {
 		req["approval_ticket_id"] = approvalTicketID
 	}
+	if certChain != nil {
+		req["cert_chain"] = certChain
+	}
 	return req
 }
 
-func buildEscrowRollbackRequest() map[string]any {
-	return map[string]any{"op": "escrow_rollback"}
+func buildEscrowRollbackRequest(certChain map[string]any) map[string]any {
+	return withCertChain(map[string]any{"op": "escrow_rollback"}, certChain)
 }
 
 func (c *Client) Health() (*GuardResponse, error) {
@@ -537,15 +591,39 @@ func (c *Client) Learn() (*GuardResponse, error) {
 }
 
 func (c *Client) FsRead(path string, maxBytes *int) (*GuardResponse, error) {
-	return c.checkedPipeRequest(buildFsReadRequest(path, maxBytes))
+	return c.FsReadWithCert(path, maxBytes, nil)
+}
+
+func (c *Client) FsReadWithCert(path string, maxBytes *int, certChain map[string]any) (*GuardResponse, error) {
+	return c.checkedPipeRequest(buildFsReadRequest(path, maxBytes, certChain))
 }
 
 func (c *Client) FsReadOpaque(path string, allowedHosts []string, allowFsWrite bool) (*GuardResponse, error) {
-	return c.checkedPipeRequest(buildFsReadOpaqueRequest(path, allowedHosts, allowFsWrite))
+	return c.FsReadOpaqueWithOptions(path, allowedHosts, allowFsWrite, nil, nil)
+}
+
+func (c *Client) FsReadOpaqueWithOptions(
+	path string,
+	allowedHosts []string,
+	allowFsWrite bool,
+	maxBytes *int,
+	certChain map[string]any,
+) (*GuardResponse, error) {
+	return c.checkedPipeRequest(buildFsReadOpaqueRequest(path, allowedHosts, allowFsWrite, maxBytes, certChain))
 }
 
 func (c *Client) FsWrite(path string, content []byte, appendMode bool, approvalTicketID string) (*GuardResponse, error) {
-	return c.checkedPipeRequest(buildFsWriteRequest(path, content, appendMode, approvalTicketID))
+	return c.FsWriteWithCert(path, content, appendMode, approvalTicketID, nil)
+}
+
+func (c *Client) FsWriteWithCert(
+	path string,
+	content []byte,
+	appendMode bool,
+	approvalTicketID string,
+	certChain map[string]any,
+) (*GuardResponse, error) {
+	return c.checkedPipeRequest(buildFsWriteRequest(path, content, appendMode, approvalTicketID, certChain))
 }
 
 func (c *Client) ProvenanceStatus() (*GuardResponse, error) {
@@ -553,11 +631,25 @@ func (c *Client) ProvenanceStatus() (*GuardResponse, error) {
 }
 
 func (c *Client) SessionAdvancePhase(targetPhase string) (*GuardResponse, error) {
-	return c.checkedPipeRequest(buildSessionAdvancePhaseRequest(targetPhase))
+	return c.SessionAdvancePhaseWithCert(targetPhase, nil)
+}
+
+func (c *Client) SessionAdvancePhaseWithCert(targetPhase string, certChain map[string]any) (*GuardResponse, error) {
+	return c.checkedPipeRequest(buildSessionAdvancePhaseRequest(targetPhase, certChain))
 }
 
 func (c *Client) OpaqueMint(content []byte, allowedHosts []string, allowFsWrite bool, ttlSecs *uint64) (*GuardResponse, error) {
-	return c.checkedPipeRequest(buildOpaqueMintRequest(content, allowedHosts, allowFsWrite, ttlSecs))
+	return c.OpaqueMintWithCert(content, allowedHosts, allowFsWrite, ttlSecs, nil)
+}
+
+func (c *Client) OpaqueMintWithCert(
+	content []byte,
+	allowedHosts []string,
+	allowFsWrite bool,
+	ttlSecs *uint64,
+	certChain map[string]any,
+) (*GuardResponse, error) {
+	return c.checkedPipeRequest(buildOpaqueMintRequest(content, allowedHosts, allowFsWrite, ttlSecs, certChain))
 }
 
 func (c *Client) OpaqueInspect(handle string) (*GuardResponse, error) {
@@ -565,7 +657,11 @@ func (c *Client) OpaqueInspect(handle string) (*GuardResponse, error) {
 }
 
 func (c *Client) EscrowBegin(label string) (*GuardResponse, error) {
-	return c.checkedPipeRequest(buildEscrowBeginRequest(label))
+	return c.EscrowBeginWithCert(label, nil)
+}
+
+func (c *Client) EscrowBeginWithCert(label string, certChain map[string]any) (*GuardResponse, error) {
+	return c.checkedPipeRequest(buildEscrowBeginRequest(label, certChain))
 }
 
 func (c *Client) EscrowStatus() (*GuardResponse, error) {
@@ -573,11 +669,19 @@ func (c *Client) EscrowStatus() (*GuardResponse, error) {
 }
 
 func (c *Client) EscrowCommit(approvalTicketID string) (*GuardResponse, error) {
-	return c.checkedPipeRequest(buildEscrowCommitRequest(approvalTicketID))
+	return c.EscrowCommitWithCert(approvalTicketID, nil)
+}
+
+func (c *Client) EscrowCommitWithCert(approvalTicketID string, certChain map[string]any) (*GuardResponse, error) {
+	return c.checkedPipeRequest(buildEscrowCommitRequest(approvalTicketID, certChain))
 }
 
 func (c *Client) EscrowRollback() (*GuardResponse, error) {
-	return c.checkedPipeRequest(buildEscrowRollbackRequest())
+	return c.EscrowRollbackWithCert(nil)
+}
+
+func (c *Client) EscrowRollbackWithCert(certChain map[string]any) (*GuardResponse, error) {
+	return c.checkedPipeRequest(buildEscrowRollbackRequest(certChain))
 }
 
 func (c *Client) RunTool(
@@ -604,7 +708,11 @@ func (c *Client) HttpFetch(
 }
 
 func (c *Client) PolicyReload() (*GuardResponse, error) {
-	return c.checkedPipeRequest(buildPolicyReloadRequest())
+	return c.PolicyReloadWithCert(nil)
+}
+
+func (c *Client) PolicyReloadWithCert(certChain map[string]any) (*GuardResponse, error) {
+	return c.checkedPipeRequest(buildPolicyReloadRequest(certChain))
 }
 
 func (c *Client) ConsoleSnapshot(certChain map[string]any) (*GuardResponse, error) {
@@ -660,15 +768,22 @@ func (c *Client) SendScoped(agentID string, inner map[string]any) (*GuardRespons
 }
 
 func (c *Client) RunCLIJSON(args ...string) (map[string]any, error) {
-	cmd := exec.Command(c.WardlineBin, args...)
+	ctx, cancel := context.WithTimeout(context.Background(), c.effectiveTimeout())
+	defer cancel()
+	cmd := exec.CommandContext(ctx, c.WardlineBin, args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
+	if ctx.Err() != nil {
+		return nil, fmt.Errorf("wardline CLI timed out (%w): %s", ctx.Err(), strings.TrimSpace(stderr.String()))
+	}
 	if stdout.Len() > 0 {
 		var parsed map[string]any
 		if jErr := json.Unmarshal(stdout.Bytes(), &parsed); jErr == nil {
 			return parsed, err
+		} else if err == nil {
+			return nil, fmt.Errorf("invalid JSON output from wardline CLI: %w", jErr)
 		}
 	}
 	if err != nil {
@@ -711,15 +826,22 @@ func (c *Client) ApproveList(store, stateDir string) (any, error) {
 	if store != "" {
 		args = append(args, "--store", store)
 	}
-	cmd := exec.Command(c.WardlineBin, args...)
+	ctx, cancel := context.WithTimeout(context.Background(), c.effectiveTimeout())
+	defer cancel()
+	cmd := exec.CommandContext(ctx, c.WardlineBin, args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
+	if ctx.Err() != nil {
+		return nil, fmt.Errorf("wardline CLI timed out (%w): %s", ctx.Err(), strings.TrimSpace(stderr.String()))
+	}
 	if stdout.Len() > 0 {
 		var parsed any
 		if jErr := json.Unmarshal(stdout.Bytes(), &parsed); jErr == nil {
 			return parsed, err
+		} else if err == nil {
+			return nil, fmt.Errorf("invalid JSON output from wardline CLI: %w", jErr)
 		}
 	}
 	if err != nil {
@@ -736,11 +858,16 @@ func (c *Client) ApproveTicket(ticketID, store, stateDir string) (map[string]any
 	if store != "" {
 		args = append(args, "--store", store)
 	}
-	cmd := exec.Command(c.WardlineBin, args...)
+	ctx, cancel := context.WithTimeout(context.Background(), c.effectiveTimeout())
+	defer cancel()
+	cmd := exec.CommandContext(ctx, c.WardlineBin, args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
+	if ctx.Err() != nil {
+		return nil, fmt.Errorf("wardline CLI timed out (%w): %s", ctx.Err(), strings.TrimSpace(stderr.String()))
+	}
 	trimmed := strings.TrimSpace(stdout.String())
 	if strings.HasPrefix(trimmed, "{") {
 		var parsed map[string]any

@@ -1,23 +1,137 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Mapping
 import errno
 import json
+import math
 import os
+import posixpath
+import re
 import socket
+import stat
 import struct
 import subprocess
+import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
-DEFAULT_PIPE_NAME = (
-    r"\\.\pipe\wardline_guard" if os.name == "nt" else "/tmp/wardline_guard.sock"
-)
+_WIN_PIPE_PREFIX = "\\\\.\\pipe\\"
+_WIN_PIPE_COMPONENT_RE = re.compile(r"[A-Za-z0-9._-]+", re.ASCII)
 MAX_IPC_FRAME_BYTES = 16 * 1024 * 1024
+DEFAULT_TIMEOUT_SECS = 30.0
 ERROR_PIPE_BUSY = 231
 PIPE_BUSY_MAX_RETRIES = 40
+EXIT_RUNTIME_ERROR = 1
+EXIT_DENIED = 2
 EXIT_APPROVAL_REQUIRED = 3
+_RUN_TOOL_DENIED_STATUSES = frozenset(
+    {"PrismBlocked", "PeDisallowedArch", "NotSupportedArch", "PeInvalid"}
+)
+
+
+def default_pipe_name(
+    *,
+    platform_is_windows: bool | None = None,
+    env: Mapping[str, str] | None = None,
+    euid: int | None = None,
+) -> str:
+    """Return the platform-appropriate per-user default Wardline IPC endpoint."""
+    is_win = (os.name == "nt") if platform_is_windows is None else platform_is_windows
+    if is_win:
+        return r"\\.\pipe\wardline_guard"
+    env_map = os.environ if env is None else env
+    xdg = env_map.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg and "\x00" not in xdg and posixpath.isabs(xdg):
+        return posixpath.join(xdg, "wardline", "guard.sock")
+    if euid is None:
+        geteuid = getattr(os, "geteuid", None)
+        if geteuid is None:
+            raise RuntimeError("os.geteuid() is unavailable on this platform")
+        uid = int(geteuid())
+    else:
+        uid = int(euid)
+    return f"/tmp/wardline-{uid}/guard.sock"
+
+
+DEFAULT_PIPE_NAME = default_pipe_name()
+
+
+def validate_pipe_name(
+    pipe_name: str,
+    *,
+    platform_is_windows: bool | None = None,
+) -> str:
+    """Validate an IPC endpoint before connecting/opening (prevents UNC leaks & file overwrite)."""
+    if not isinstance(pipe_name, str):
+        raise ValueError(f"pipe_name must be a str, got {type(pipe_name).__name__}")
+    is_win = (os.name == "nt") if platform_is_windows is None else platform_is_windows
+    if is_win:
+        if "\x00" in pipe_name or not pipe_name.startswith(_WIN_PIPE_PREFIX):
+            raise ValueError(
+                f"invalid Windows named pipe {pipe_name!r}: must start with { _WIN_PIPE_PREFIX!r }"
+            )
+        suffix = pipe_name[len(_WIN_PIPE_PREFIX) :]
+        if (
+            not suffix
+            or suffix == "."
+            or ".." in suffix
+            or _WIN_PIPE_COMPONENT_RE.fullmatch(suffix) is None
+        ):
+            raise ValueError(
+                f"invalid Windows named pipe component in {pipe_name!r}: "
+                "must be a single safe component matching ^[A-Za-z0-9._-]+$ without '..'"
+            )
+        return pipe_name
+
+    if not pipe_name or not pipe_name.strip() or "\x00" in pipe_name:
+        raise ValueError(f"invalid Unix socket path {pipe_name!r}")
+    return pipe_name
+
+
+def _validate_timeout_secs(timeout_secs: float) -> float:
+    if (
+        isinstance(timeout_secs, bool)
+        or not isinstance(timeout_secs, (int, float))
+        or not math.isfinite(timeout_secs)
+        or timeout_secs <= 0
+    ):
+        raise ValueError(f"timeout_secs must be a positive finite number, got {timeout_secs!r}")
+    return float(timeout_secs)
+
+
+def _verify_unix_socket_path(path: str) -> None:
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        raise PermissionError(f"refusing to connect to symlinked Unix socket: {path!r}")
+    if not stat.S_ISSOCK(st.st_mode):
+        raise PermissionError(f"refusing to connect to non-socket path: {path!r}")
+    geteuid = getattr(os, "geteuid", None)
+    if geteuid is not None:
+        euid = geteuid()
+        if st.st_uid != euid:
+            raise PermissionError(
+                f"refusing to connect to Unix socket owned by uid {st.st_uid} (expected {euid})"
+            )
+    if (st.st_mode & 0o077) != 0:
+        raise PermissionError(
+            f"refusing to connect to Unix socket with unsafe permissions "
+            f"{oct(stat.S_IMODE(st.st_mode))}"
+        )
+
+
+def _verify_unix_peer_cred(sock: socket.socket) -> None:
+    if sys.platform.startswith("linux") and hasattr(socket, "SO_PEERCRED"):
+        creds = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+        _pid, uid, _gid = struct.unpack("3i", creds)
+        geteuid = getattr(os, "geteuid", None)
+        if geteuid is not None:
+            euid = geteuid()
+            if uid != euid:
+                raise PermissionError(
+                    f"Unix socket peer UID mismatch: peer={uid}, expected={euid}"
+                )
 
 
 def _pipe_busy_backoff_secs(attempt: int) -> float:
@@ -60,22 +174,32 @@ def _encode_b64(content: str | bytes) -> str:
     return base64.b64encode(raw).decode("ascii")
 
 
-def _run_json_cli(cmd: list[str], allow_exit_codes: tuple[int, ...] = (0,)) -> Any:
-    proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
-    if proc.returncode in allow_exit_codes or (
-        proc.stdout and proc.stdout.strip().startswith(("{", "["))
-    ):
-        try:
-            payload = json.loads(proc.stdout)
-            if isinstance(payload, (dict, list)):
-                return payload
-        except json.JSONDecodeError:
-            pass
-    if proc.returncode != 0:
+def _run_json_cli(
+    cmd: list[str],
+    allow_exit_codes: tuple[int, ...] = (0,),
+    timeout_secs: float | None = DEFAULT_TIMEOUT_SECS,
+) -> Any:
+    if timeout_secs is not None:
+        _validate_timeout_secs(timeout_secs)
+    proc = subprocess.run(
+        cmd,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=timeout_secs,
+    )
+    if proc.returncode not in allow_exit_codes:
         raise subprocess.CalledProcessError(
             proc.returncode, cmd, output=proc.stdout, stderr=proc.stderr
         )
-    return json.loads(proc.stdout)
+    try:
+        return json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        if proc.returncode != 0:
+            raise subprocess.CalledProcessError(
+                proc.returncode, cmd, output=proc.stdout, stderr=proc.stderr
+            ) from None
+        raise
 
 
 def encode_ipc_frame(payload: dict[str, Any]) -> bytes:
@@ -97,13 +221,23 @@ def decode_ipc_frame(buf: bytes) -> dict[str, Any]:
 @dataclass(frozen=True)
 class WardlineClient:
     wardline_bin: str = "wardline"
-    pipe_name: str = DEFAULT_PIPE_NAME
+    pipe_name: str = field(default_factory=default_pipe_name)
+    timeout_secs: float = DEFAULT_TIMEOUT_SECS
+
+    def __post_init__(self) -> None:
+        _validate_timeout_secs(self.timeout_secs)
 
     def doctor(self) -> dict[str, Any]:
-        return _run_json_cli([self.wardline_bin, "doctor", "--json"])
+        return _run_json_cli(
+            [self.wardline_bin, "doctor", "--json"],
+            timeout_secs=self.timeout_secs,
+        )
 
     def policy_show(self, policy: str = "schemas/wardline.v1.toml") -> dict[str, Any]:
-        return _run_json_cli([self.wardline_bin, "policy", "show", "--policy", policy, "--json"])
+        return _run_json_cli(
+            [self.wardline_bin, "policy", "show", "--policy", policy, "--json"],
+            timeout_secs=self.timeout_secs,
+        )
 
     def run_tool(
         self,
@@ -121,7 +255,7 @@ class WardlineClient:
         cmd.extend(["--", executable])
         if args:
             cmd.extend(args)
-        return _run_json_cli(cmd, allow_exit_codes=(0, EXIT_APPROVAL_REQUIRED))
+        return _run_json_cli(cmd, allow_exit_codes=(0,), timeout_secs=self.timeout_secs)
 
     def run_tool_checked(
         self,
@@ -131,14 +265,28 @@ class WardlineClient:
         isolation: str | None = None,
         approval_ticket: str | None = None,
     ) -> dict[str, Any]:
-        resp = self.run_tool(
-            executable,
-            args=args,
-            policy=policy,
-            isolation=isolation,
-            approval_ticket=approval_ticket,
-        )
-        return _unwrap_checked_response(resp)
+        try:
+            resp = self.run_tool(
+                executable,
+                args=args,
+                policy=policy,
+                isolation=isolation,
+                approval_ticket=approval_ticket,
+            )
+        except subprocess.CalledProcessError as exc:
+            if (
+                exc.returncode
+                in (EXIT_RUNTIME_ERROR, EXIT_DENIED, EXIT_APPROVAL_REQUIRED, 124, 137)
+                and exc.output
+            ):
+                try:
+                    parsed = json.loads(exc.output)
+                except json.JSONDecodeError:
+                    raise exc from None
+                if isinstance(parsed, dict):
+                    _unwrap_run_tool_response(parsed)
+            raise
+        return _unwrap_run_tool_response(resp)
 
     def fetch(
         self,
@@ -151,7 +299,34 @@ class WardlineClient:
         if grant:
             cmd.extend(["--grant", grant])
         cmd.extend(["--", url])
-        return _run_json_cli(cmd, allow_exit_codes=(0, EXIT_APPROVAL_REQUIRED))
+        return _run_json_cli(cmd, allow_exit_codes=(0,), timeout_secs=self.timeout_secs)
+
+    def fetch_checked(
+        self,
+        url: str,
+        method: str = "get",
+        grant: str | None = None,
+        policy: str = "schemas/wardline.v1.toml",
+    ) -> dict[str, Any]:
+        try:
+            resp = self.fetch(url, method=method, grant=grant, policy=policy)
+        except subprocess.CalledProcessError as exc:
+            if (
+                exc.returncode in (EXIT_RUNTIME_ERROR, EXIT_DENIED, EXIT_APPROVAL_REQUIRED)
+                and exc.output
+            ):
+                try:
+                    parsed = json.loads(exc.output)
+                except json.JSONDecodeError:
+                    raise exc from None
+                if isinstance(parsed, dict) and parsed.get("status") in (
+                    "denied",
+                    "approval_required",
+                    "error",
+                ):
+                    _unwrap_checked_response(parsed)
+            raise
+        return _unwrap_fetch_response(resp)
 
     def check_net(
         self,
@@ -164,7 +339,7 @@ class WardlineClient:
         if grant:
             cmd.extend(["--grant", grant])
         cmd.extend(["--", url])
-        return _run_json_cli(cmd)
+        return _run_json_cli(cmd, timeout_secs=self.timeout_secs)
 
     def health(self) -> dict[str, Any]:
         return _unwrap_checked_response(self.pipe_request({"op": "health"}))
@@ -224,8 +399,14 @@ class WardlineClient:
             req["cert_chain"] = cert_chain
         return _unwrap_checked_response(self.pipe_request(req))
 
-    def policy_reload(self) -> dict[str, Any]:
-        return _unwrap_checked_response(self.pipe_request({"op": "policy_reload"}))
+    def policy_reload(
+        self,
+        cert_chain: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        req: dict[str, Any] = {"op": "policy_reload"}
+        if cert_chain is not None:
+            req["cert_chain"] = cert_chain
+        return _unwrap_checked_response(self.pipe_request(req))
 
     def console_snapshot(
         self,
@@ -397,10 +578,18 @@ class WardlineClient:
     def provenance_status(self) -> dict[str, Any]:
         return _unwrap_checked_response(self.pipe_request({"op": "provenance_status"}))
 
-    def session_advance_phase(self, target_phase: str) -> dict[str, Any]:
-        return _unwrap_checked_response(
-            self.pipe_request({"op": "session_advance_phase", "target_phase": target_phase})
-        )
+    def session_advance_phase(
+        self,
+        target_phase: str,
+        cert_chain: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        req: dict[str, Any] = {
+            "op": "session_advance_phase",
+            "target_phase": target_phase,
+        }
+        if cert_chain is not None:
+            req["cert_chain"] = cert_chain
+        return _unwrap_checked_response(self.pipe_request(req))
 
     def opaque_mint(
         self,
@@ -454,11 +643,20 @@ class WardlineClient:
             req["cert_chain"] = cert_chain
         return _unwrap_checked_response(self.pipe_request(req))
 
-    def escrow_rollback(self) -> dict[str, Any]:
-        return _unwrap_checked_response(self.pipe_request({"op": "escrow_rollback"}))
+    def escrow_rollback(
+        self,
+        cert_chain: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        req: dict[str, Any] = {"op": "escrow_rollback"}
+        if cert_chain is not None:
+            req["cert_chain"] = cert_chain
+        return _unwrap_checked_response(self.pipe_request(req))
 
     def audit_stats(self, log_path: str = "wardline_audit.wlog") -> dict[str, Any]:
-        return _run_json_cli([self.wardline_bin, "audit", "stats", "--log", log_path, "--json"])
+        return _run_json_cli(
+            [self.wardline_bin, "audit", "stats", "--log", log_path, "--json"],
+            timeout_secs=self.timeout_secs,
+        )
 
     def audit_events(
         self,
@@ -471,7 +669,7 @@ class WardlineClient:
             cmd.extend(["--session-id", session_id])
         if limit is not None:
             cmd.extend(["--limit", str(limit)])
-        return _run_json_cli(cmd)
+        return _run_json_cli(cmd, timeout_secs=self.timeout_secs)
 
     def approve_list(
         self,
@@ -481,7 +679,7 @@ class WardlineClient:
         cmd = [self.wardline_bin, "approve", "list", "--state-dir", state_dir, "--json"]
         if store:
             cmd.extend(["--store", store])
-        return _run_json_cli(cmd)
+        return _run_json_cli(cmd, timeout_secs=self.timeout_secs)
 
     def approve_ticket(
         self,
@@ -500,7 +698,17 @@ class WardlineClient:
         ]
         if store:
             cmd.extend(["--store", store])
-        proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
+        proc = subprocess.run(
+            cmd,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=self.timeout_secs,
+        )
+        if proc.returncode != 0:
+            raise subprocess.CalledProcessError(
+                proc.returncode, cmd, output=proc.stdout, stderr=proc.stderr
+            )
         if proc.stdout and proc.stdout.strip().startswith("{"):
             try:
                 parsed = json.loads(proc.stdout)
@@ -508,10 +716,6 @@ class WardlineClient:
                     return parsed
             except json.JSONDecodeError:
                 pass
-        if proc.returncode != 0:
-            raise subprocess.CalledProcessError(
-                proc.returncode, cmd, output=proc.stdout, stderr=proc.stderr
-            )
         return {"status": "ok", "output": proc.stdout.strip()}
 
     def panic(
@@ -520,21 +724,34 @@ class WardlineClient:
         log_path: str = "wardline_audit.wlog",
     ) -> dict[str, Any]:
         return _run_json_cli(
-            [self.wardline_bin, "panic", "--log", log_path, "--reason", reason, "--json"]
+            [self.wardline_bin, "panic", "--log", log_path, "--reason", reason, "--json"],
+            timeout_secs=self.timeout_secs,
         )
 
-    def pipe_request(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def pipe_request(
+        self,
+        payload: dict[str, Any],
+        timeout_secs: float | None = None,
+    ) -> dict[str, Any]:
+        effective_timeout = _validate_timeout_secs(
+            self.timeout_secs if timeout_secs is None else timeout_secs
+        )
+        validate_pipe_name(self.pipe_name)
         frame = encode_ipc_frame(payload)
 
-        if os.name != "nt" and not self.pipe_name.startswith(r"\\"):
+        if os.name != "nt":
+            deadline = time.monotonic() + effective_timeout
+            _verify_unix_socket_path(self.pipe_name)
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(effective_timeout)
                 sock.connect(self.pipe_name)
+                _verify_unix_peer_cred(sock)
                 sock.sendall(frame)
-                hdr = _recv_exact_socket(sock, 4)
+                hdr = _recv_exact_socket(sock, 4, deadline=deadline)
                 resp_len = struct.unpack("<I", hdr)[0]
                 if resp_len == 0 or resp_len > MAX_IPC_FRAME_BYTES:
                     raise ValueError(f"invalid IPC response length {resp_len}")
-                resp_bytes = _recv_exact_socket(sock, resp_len)
+                resp_bytes = _recv_exact_socket(sock, resp_len, deadline=deadline)
                 return json.loads(resp_bytes.decode("utf-8"))
 
         def _read_exact(pipe: Any, n: int) -> bytes:
@@ -548,7 +765,7 @@ class WardlineClient:
 
         pipe_fh = None
         wait_named_pipe = None
-        if os.name == "nt" and self.pipe_name.startswith(r"\\"):
+        if os.name == "nt":
             import ctypes
 
             kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
@@ -556,6 +773,7 @@ class WardlineClient:
             kernel32.WaitNamedPipeW.restype = ctypes.c_int
             wait_named_pipe = kernel32.WaitNamedPipeW
 
+        deadline = time.monotonic() + effective_timeout
         for attempt in range(PIPE_BUSY_MAX_RETRIES + 1):
             try:
                 pipe_fh = open(self.pipe_name, "r+b", buffering=0)
@@ -568,17 +786,21 @@ class WardlineClient:
                 is_busy = (
                     winerr == ERROR_PIPE_BUSY
                     or exc.errno == errno.EBUSY
-                    or (
-                        os.name == "nt"
-                        and self.pipe_name.startswith(r"\\")
-                        and exc.errno == errno.EINVAL
-                    )
+                    or (os.name == "nt" and exc.errno == errno.EINVAL)
                 )
                 if is_busy and attempt < PIPE_BUSY_MAX_RETRIES:
-                    backoff_s = _pipe_busy_backoff_secs(attempt)
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            f"timed out waiting for Wardline named pipe {self.pipe_name!r}"
+                        ) from exc
+                    backoff_s = min(_pipe_busy_backoff_secs(attempt), remaining)
                     if wait_named_pipe is not None:
-                        if not wait_named_pipe(self.pipe_name, int(backoff_s * 1000)):
-                            time.sleep(backoff_s)
+                        wait_ms = max(1, int(backoff_s * 1000))
+                        if not wait_named_pipe(self.pipe_name, wait_ms):
+                            sleep_s = min(backoff_s, max(0.0, deadline - time.monotonic()))
+                            if sleep_s > 0:
+                                time.sleep(sleep_s)
                     else:
                         time.sleep(backoff_s)
                     continue
@@ -601,7 +823,9 @@ class WardlineClient:
         return json.loads(resp_bytes.decode("utf-8"))
 
 
-def _unwrap_checked_response(resp: dict[str, Any]) -> dict[str, Any]:
+def _unwrap_checked_response(resp: Any) -> dict[str, Any]:
+    if not isinstance(resp, dict):
+        raise WardlineError(f"invalid Wardline response type: {type(resp).__name__}")
     status = resp.get("status")
     if status == "ok":
         return resp
@@ -619,12 +843,73 @@ def _unwrap_checked_response(resp: dict[str, Any]) -> dict[str, Any]:
         )
     if status == "error":
         raise WardlineError(f"{resp.get('code', 'error')}: {resp.get('message', '')}")
+    raise WardlineError(f"unexpected or missing Wardline response status: {status!r}")
+
+
+def _check_run_tool_payload(payload: dict[str, Any]) -> None:
+    engine_status = payload.get("status")
+    detail = str(payload.get("detail") or "").strip()
+    suffix = f": {detail}" if detail else ""
+    if engine_status in _RUN_TOOL_DENIED_STATUSES or bool(payload.get("emulation_detected")):
+        raise DeniedError(
+            f"sandbox blocked execution ({engine_status}){suffix}",
+        )
+    if engine_status == "TimeoutKilled" or bool(payload.get("timed_out")):
+        raise WardlineError(f"sandbox timed out execution ({engine_status}){suffix}")
+    if engine_status == "MemoryLimit" or bool(payload.get("oom_killed")):
+        raise WardlineError(
+            f"sandbox killed execution due to memory limit ({engine_status}){suffix}"
+        )
+    if engine_status != "Ok":
+        raise WardlineError(
+            f"sandbox execution failed with status {engine_status!r}{suffix}"
+        )
+
+
+def _unwrap_run_tool_response(resp: Any) -> dict[str, Any]:
+    if not isinstance(resp, dict):
+        raise WardlineError(f"invalid run_tool response type: {type(resp).__name__}")
+    status = resp.get("status")
+    if status in ("approval_required", "denied", "error"):
+        return _unwrap_checked_response(resp)
+    if status == "ok":
+        inner = resp.get("payload")
+        if isinstance(inner, dict) and any(
+            k in inner for k in ("status", "timed_out", "oom_killed", "emulation_detected")
+        ):
+            _check_run_tool_payload(inner)
+        return resp
+    _check_run_tool_payload(resp)
     return resp
 
 
-def _recv_exact_socket(sock: socket.socket, n: int) -> bytes:
+def _unwrap_fetch_response(resp: Any) -> dict[str, Any]:
+    if not isinstance(resp, dict):
+        raise WardlineError(f"invalid fetch response type: {type(resp).__name__}")
+    if "status" in resp:
+        return _unwrap_checked_response(resp)
+    status_code = resp.get("status_code")
+    bytes_received = resp.get("bytes_received")
+    if (
+        isinstance(status_code, int)
+        and not isinstance(status_code, bool)
+        and isinstance(bytes_received, int)
+        and not isinstance(bytes_received, bool)
+    ):
+        return resp
+    return _unwrap_checked_response(resp)
+
+
+def _recv_exact_socket(
+    sock: socket.socket, n: int, deadline: float | None = None
+) -> bytes:
     chunks = bytearray()
     while len(chunks) < n:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("timed out reading Wardline Unix socket frame")
+            sock.settimeout(remaining)
         chunk = sock.recv(n - len(chunks))
         if not chunk:
             raise EOFError("short read on Wardline Unix socket frame")
@@ -637,12 +922,17 @@ from .adapters import WardlineToolWrapper  # noqa: E402
 __all__ = [
     "ApprovalRequiredError",
     "DEFAULT_PIPE_NAME",
+    "DEFAULT_TIMEOUT_SECS",
     "DeniedError",
     "EXIT_APPROVAL_REQUIRED",
+    "EXIT_DENIED",
+    "EXIT_RUNTIME_ERROR",
     "MAX_IPC_FRAME_BYTES",
     "WardlineClient",
     "WardlineError",
     "WardlineToolWrapper",
     "decode_ipc_frame",
+    "default_pipe_name",
     "encode_ipc_frame",
+    "validate_pipe_name",
 ]

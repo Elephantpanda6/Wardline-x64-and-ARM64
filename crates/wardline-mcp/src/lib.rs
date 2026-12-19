@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod fs_safe;
 pub mod gateway;
 pub mod http;
 pub mod learn;
@@ -9,15 +10,17 @@ pub mod registry;
 pub mod tls;
 pub mod wrap;
 
-pub use gateway::{GatewayDecisionLog, GatewayServerConfig, McpGateway, UpstreamMcpBackend};
+pub use gateway::{
+    GatewayDecisionLog, GatewayServerConfig, McpGateway, UpstreamMcpBackend, MAX_GATEWAY_DECISIONS,
+};
 pub use http::{
     parse_http_request_slice, start_mcp_http_server, McpHttpConfig, McpHttpHandle,
     MCP_HTTP_PROTOCOL_VERSION,
 };
 pub use poisoning::{
-    canonical_tool_digest, has_high_severity_findings, scan_tool_definition, PinVerification,
-    PoisonFinding, PoisonSeverity, ToolPinEntry, ToolPinStore, MAX_PIN_LOCKFILE_BYTES,
-    MAX_TOOL_DESCRIPTION_BYTES,
+    canonical_tool_digest, has_high_severity_findings, scan_tool_definition,
+    try_canonical_tool_digest, PinVerification, PoisonFinding, PoisonSeverity, ToolPinEntry,
+    ToolPinStore, MAX_PIN_LOCKFILE_BYTES, MAX_TOOL_DESCRIPTION_BYTES,
 };
 
 use std::io::{BufRead, Write};
@@ -661,7 +664,10 @@ impl<T: GuardTransport> McpServer<T> {
         holder_seed: Option<[u8; 32]>,
     ) -> Self {
         self.operator_cert = Some(cert);
-        self.holder_authority = holder_seed.map(CertAuthority::from_seed);
+        self.holder_authority = holder_seed.map(|s| {
+            let zeroized = zeroize::Zeroizing::new(s);
+            CertAuthority::from_seed(*zeroized)
+        });
         self
     }
 

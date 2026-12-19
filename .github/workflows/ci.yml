@@ -17,8 +17,10 @@ jobs:
     name: Zig 8-Target (4-OS x 2-Arch) Engine Cross-Build
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
-      - uses: mlugg/setup-zig@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: 0.17.1
       - name: Cross-compile all 8 Win/Linux/macOS/FreeBSD (x64 + ARM64) engines
@@ -30,11 +32,13 @@ jobs:
     name: Windows 11 x64 Native Build & Test
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
-      - uses: mlugg/setup-zig@v2
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: 0.17.1
       - name: Build & test Zig engines
@@ -46,20 +50,31 @@ jobs:
           zig build test
           zig build hcs-runner
           .\zig-out\bin\wardline-hcs-runner.exe --check
-      - name: Cargo clippy (default + pure-Rust TLS)
+      - name: Cargo clippy (default + pure-Rust TLS + Rust SDK)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
           cargo clippy --workspace --all-targets -- -D warnings
           cargo clippy -p wardline-mcp --features tls --all-targets -- -D warnings
-      - name: Full workspace & TLS tests
+          cargo clippy --manifest-path clients/rust/wardline-client/Cargo.toml --all-targets -- -D warnings
+      - name: Full workspace, TLS & Rust SDK tests
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
           cargo test --workspace -- --test-threads=1
           cargo test -p wardline-mcp --features tls -- --test-threads=1
+          cargo test --manifest-path clients/rust/wardline-client/Cargo.toml
+      - name: SDK unit tests & installer smoke checks
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:PYTHONPATH = Join-Path (Get-Location) "clients\python"
+          python -m unittest discover -s clients/python/tests -v
+          node --experimental-strip-types --test clients/ts/tests/client.test.ts
+          & .\scripts\install.ps1 -DryRun
       - name: Build release binaries & verify 4-SDK live contract
         shell: pwsh
         run: |
@@ -72,12 +87,14 @@ jobs:
     name: Windows ARM64 Cross-Build & Clippy
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: aarch64-pc-windows-msvc,aarch64-pc-windows-gnullvm
           components: clippy
-      - uses: mlugg/setup-zig@v2
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: 0.17.1
       - name: Build Zig engines & run common Zig tests
@@ -105,11 +122,13 @@ jobs:
     name: Windows 11 ARM64 Native Test Suite
     runs-on: windows-11-arm
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
-      - uses: mlugg/setup-zig@v2
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: 0.17.1
       - name: Zig tests & engine build
@@ -121,15 +140,21 @@ jobs:
           zig build test
           zig build hcs-runner
           .\zig-out\bin\wardline-hcs-runner.exe --check
-      - name: Cargo clippy & full live workspace + TLS tests
+      - name: Cargo clippy & full live workspace + TLS + Rust SDK tests
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
           cargo clippy --workspace --all-targets -- -D warnings
           cargo clippy -p wardline-mcp --features tls --all-targets -- -D warnings
+          cargo clippy --manifest-path clients/rust/wardline-client/Cargo.toml --all-targets -- -D warnings
           cargo test --workspace -- --test-threads=1
           cargo test -p wardline-mcp --features tls -- --test-threads=1
+          cargo test --manifest-path clients/rust/wardline-client/Cargo.toml
+          $env:PYTHONPATH = Join-Path (Get-Location) "clients\python"
+          python -m unittest discover -s clients/python/tests -v
+          node --experimental-strip-types --test clients/ts/tests/client.test.ts
+          & .\scripts\install.ps1 -DryRun
           cargo build --release --bins
           python clients/contract_test_all.py --wardline-bin target/release/wardline.exe
 
@@ -137,31 +162,44 @@ jobs:
     name: Linux x64 Native Build, Fuzz Check & Test
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy, rustfmt
-      - uses: mlugg/setup-zig@v2
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: 0.17.1
       - name: Check Rust formatting
-        run: cargo fmt --all -- --check
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path clients/rust/wardline-client/Cargo.toml -- --check
       - name: Build & test Linux x64 Zig engine
         run: |
           zig build linux-x64
           zig build test
-      - name: Cargo clippy (default + pure-Rust TLS)
+      - name: Cargo clippy (default + pure-Rust TLS + Rust SDK)
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
           cargo clippy -p wardline-mcp --features tls --all-targets -- -D warnings
+          cargo clippy --manifest-path clients/rust/wardline-client/Cargo.toml --all-targets -- -D warnings
       - name: Enable unprivileged user namespaces for live Linux sandbox tests
         run: |
           sysctl kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || true
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-      - name: Full workspace & TLS tests
+      - name: Full workspace, TLS & Rust SDK tests
         run: |
           cargo test --workspace -- --test-threads=1
           cargo test -p wardline-mcp --features tls -- --test-threads=1
+          cargo test --manifest-path clients/rust/wardline-client/Cargo.toml
+      - name: SDK unit tests & installer smoke checks
+        run: |
+          set -euo pipefail
+          PYTHONPATH=clients/python python3 -m unittest discover -s clients/python/tests -v
+          node --experimental-strip-types --test clients/ts/tests/client.test.ts
+          bash scripts/install.sh --dry-run
+          bash -n scripts/install.sh images/build.sh images/fetch-kernel.sh
       - name: Check all 11 fuzz targets compile
         run: cargo check --manifest-path fuzz/Cargo.toml
       - name: Build release binaries & verify 4-SDK live contract
@@ -173,31 +211,44 @@ jobs:
     name: Linux ARM64 Native Build, Fuzz Check & Test
     runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy, rustfmt
-      - uses: mlugg/setup-zig@v2
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: 0.17.1
       - name: Check Rust formatting
-        run: cargo fmt --all -- --check
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path clients/rust/wardline-client/Cargo.toml -- --check
       - name: Build & test Linux ARM64 Zig engine
         run: |
           zig build linux-arm64
           zig build test
-      - name: Cargo clippy (default + pure-Rust TLS)
+      - name: Cargo clippy (default + pure-Rust TLS + Rust SDK)
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
           cargo clippy -p wardline-mcp --features tls --all-targets -- -D warnings
+          cargo clippy --manifest-path clients/rust/wardline-client/Cargo.toml --all-targets -- -D warnings
       - name: Enable unprivileged user namespaces for live Linux sandbox tests
         run: |
           sysctl kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || true
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-      - name: Full workspace & TLS tests
+      - name: Full workspace, TLS & Rust SDK tests
         run: |
           cargo test --workspace -- --test-threads=1
           cargo test -p wardline-mcp --features tls -- --test-threads=1
+          cargo test --manifest-path clients/rust/wardline-client/Cargo.toml
+      - name: SDK unit tests & installer smoke checks
+        run: |
+          set -euo pipefail
+          PYTHONPATH=clients/python python3 -m unittest discover -s clients/python/tests -v
+          node --experimental-strip-types --test clients/ts/tests/client.test.ts
+          bash scripts/install.sh --dry-run
+          bash -n scripts/install.sh images/build.sh images/fetch-kernel.sh
       - name: Check all 11 fuzz targets compile
         run: cargo check --manifest-path fuzz/Cargo.toml
       - name: Build release binaries & verify 4-SDK live contract
@@ -209,12 +260,14 @@ jobs:
     name: macOS Apple Silicon Native & x64 Cross-Clippy
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: x86_64-apple-darwin
           components: clippy
-      - uses: mlugg/setup-zig@v2
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: 0.17.1
       - name: Build macOS ARM64 & x64 Zig engines and cross-clippy x86_64-apple-darwin
@@ -224,10 +277,13 @@ jobs:
           cargo clippy --target x86_64-apple-darwin --workspace --all-targets -- -D warnings
           cargo clippy --workspace --all-targets -- -D warnings
           cargo clippy -p wardline-mcp --features tls --all-targets -- -D warnings
-      - name: Run native Apple Silicon workspace & TLS tests + release build
+          cargo clippy --manifest-path clients/rust/wardline-client/Cargo.toml --all-targets -- -D warnings
+      - name: Run native Apple Silicon workspace, TLS & Rust SDK tests + release build
         run: |
           cargo test --workspace -- --test-threads=1
           cargo test -p wardline-mcp --features tls -- --test-threads=1
+          cargo test --manifest-path clients/rust/wardline-client/Cargo.toml
+          bash scripts/install.sh --dry-run
           cargo build --release --bins
       - name: Build & probe native macOS Virtualization.framework L2 runner
         run: |
@@ -239,9 +295,11 @@ jobs:
     name: Linux x64 Release Performance & RSS Benchmarks
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: mlugg/setup-zig@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: 0.17.1
       - name: Build & test Linux x64 Zig engine
@@ -261,9 +319,11 @@ jobs:
     name: Linux ARM64 Release Performance & RSS Benchmarks
     runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: mlugg/setup-zig@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: 0.17.1
       - name: Build & test Linux ARM64 Zig engine
@@ -293,23 +353,38 @@ jobs:
             zig_target: linux-arm64
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: mlugg/setup-zig@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: 0.17.1
-      - name: Install gVisor runsc runtime
+      - name: Install gVisor runsc runtime (20261214.0)
         run: |
           set -euo pipefail
           command -v zstd >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq zstd)
-          ARCH=$(uname -m)
-          URL="https://storage.googleapis.com/gvisor/releases/release/latest/${ARCH}"
-          curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 "${URL}/gvisor.tar.zstd" -o /tmp/gvisor.tar.zstd
-          curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 "${URL}/gvisor.tar.zstd.sha512" -o /tmp/gvisor.tar.zstd.sha512
-          (cd /tmp && sha512sum -c gvisor.tar.zstd.sha512)
-          sudo tar --zstd -xf /tmp/gvisor.tar.zstd -C /usr/local/bin
-          sudo chmod a+rx /usr/local/bin/runsc
-          rm -f /tmp/gvisor.tar.zstd /tmp/gvisor.tar.zstd.sha512
+          ARCH="$(uname -m)"
+          VER="20261214.0"
+          case "${ARCH}" in
+            x86_64)  PINNED_SHA512="0017f87e94d855d103158a2d506933ba9ea047010d3edeaba5c8e93a6813a18c5fdb0e9e6c98b9605d8e8377244a121a9937eb0aec4154b4fa6d3c3bef6c51fb" ;;
+            aarch64) PINNED_SHA512="f0432ea1927fa0a5bddb76678280c3d442cd52df64d22d6f5d5c19ba7945ac9d94e79d3047c349949e1e9d5bbf445006f0e7706cde395f3998b37e6d483becf3" ;;
+            *) echo "Unsupported gVisor arch: ${ARCH}" >&2; exit 1 ;;
+          esac
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "${TMP_DIR}"' EXIT
+          URL="https://storage.googleapis.com/gvisor/releases/release/${VER}/${ARCH}"
+          curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 "${URL}/gvisor.tar.zstd" -o "${TMP_DIR}/gvisor.tar.zstd"
+          printf '%s  %s\n' "${PINNED_SHA512}" "gvisor.tar.zstd" | (cd "${TMP_DIR}" && sha512sum -c -)
+          mkdir -p "${TMP_DIR}/extract"
+          tar --zstd -xf "${TMP_DIR}/gvisor.tar.zstd" -C "${TMP_DIR}/extract" runsc gvisor-bin
+          test -f "${TMP_DIR}/extract/runsc" && test ! -L "${TMP_DIR}/extract/runsc"
+          sudo install -m 0755 "${TMP_DIR}/extract/runsc" /usr/local/bin/runsc
+          sudo install -d -m 0755 /usr/local/bin/gvisor-bin
+          for sidecar in "${TMP_DIR}"/extract/gvisor-bin/*; do
+            test -f "${sidecar}" && test ! -L "${sidecar}"
+            sudo install -m 0755 "${sidecar}" "/usr/local/bin/gvisor-bin/$(basename "${sidecar}")"
+          done
           runsc --version
       - name: Build Linux Zig engine
         run: zig build ${{ matrix.zig_target }}
@@ -340,9 +415,11 @@ jobs:
             zig_target: linux-arm64
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: mlugg/setup-zig@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: 0.17.1
       - name: Install Firecracker and Jailer v1.10.1

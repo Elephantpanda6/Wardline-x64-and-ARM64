@@ -214,8 +214,9 @@ fn integrate_generates_valid_json_for_all_five_agent_targets() {
         match target {
             "claude-code" => {
                 let hooks = v["config"]["hooks"]["PreToolUse"].as_array().unwrap();
-                assert_eq!(hooks.len(), 2);
-                assert!(cfg_text.contains("exit 2"));
+                assert_eq!(hooks.len(), 3);
+                assert!(cfg_text.contains("hook pre-tool-use"));
+                assert!(!cfg_text.contains("$CLAUDE_TOOL_INPUT_COMMAND"));
                 assert_eq!(v["config"]["mcpServers"]["wardline"]["command"], "wardline");
             }
             "cursor" => {
@@ -233,7 +234,7 @@ fn integrate_generates_valid_json_for_all_five_agent_targets() {
                 assert_eq!(v["config"]["mcpServers"]["wardline"]["command"], "wardline");
                 assert_eq!(
                     v["config"]["proxy"]["env"]["HTTP_PROXY"],
-                    "http://127.0.0.1:8787"
+                    "http://wardline:${WARDLINE_PROXY_TOKEN}@127.0.0.1:8787"
                 );
             }
             _ => unreachable!(),

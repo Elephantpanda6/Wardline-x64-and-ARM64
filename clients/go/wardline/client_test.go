@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -45,6 +47,147 @@ func TestIPCFrameAndCheckedResponse(t *testing.T) {
 	}
 }
 
+func TestCheckResponseFailsClosedOnUnknownOrMissingStatus(t *testing.T) {
+	if _, err := CheckResponse(nil); err == nil {
+		t.Fatal("expected nil GuardResponse to fail closed")
+	}
+
+	for _, status := range []string{"", "unknown", "OK", "pending"} {
+		resp, err := CheckResponse(&GuardResponse{Status: status})
+		if err == nil || resp != nil {
+			t.Fatalf("expected status %q to fail closed, got resp=%#v err=%v", status, resp, err)
+		}
+		if !strings.Contains(err.Error(), "unexpected or missing guard response status") {
+			t.Fatalf("unexpected error message for status %q: %v", status, err)
+		}
+	}
+
+	var deniedErr *DeniedError
+	if _, err := CheckResponse(&GuardResponse{
+		Status:      "denied",
+		Reason:      "blocked by policy",
+		Remediation: "allow host",
+	}); !errors.As(err, &deniedErr) {
+		t.Fatalf("expected *DeniedError, got %v", err)
+	}
+
+	if _, err := CheckResponse(&GuardResponse{
+		Status:  "error",
+		Code:    "invalid_request",
+		Message: "bad field",
+	}); err == nil || err.Error() != "invalid_request: bad field" {
+		t.Fatalf("expected formatted error response, got %v", err)
+	}
+}
+
+func TestValidatePipeNameRejectsUNCAndLocalFiles(t *testing.T) {
+	validWin := []string{
+		`\\.\pipe\wardline_guard`,
+		`\\.\pipe\wardline-test_1.0`,
+		`\\.\pipe\A.B_C-9`,
+	}
+	for _, p := range validWin {
+		if err := validateWindowsPipeName(p); err != nil {
+			t.Fatalf("expected valid Windows pipe %q, got error: %v", p, err)
+		}
+	}
+
+	invalidWin := []string{
+		"",
+		`\\.\pipe\`,
+		`\\evil.example\pipe\wardline_guard`,
+		`\\127.0.0.1\pipe\wardline_guard`,
+		`\\?\pipe\wardline_guard`,
+		`\\.\PIPE\wardline_guard`,
+		`\\.\pipe\sub\wardline_guard`,
+		`\\.\pipe\sub/wardline_guard`,
+		`\\.\pipe\..`,
+		`\\.\pipe\foo..bar`,
+		`\\.\pipe\.`,
+		`\\.\pipe\foo:bar`,
+		"\\\\.\\pipe\\foo\x00bar",
+		`\\.\pipe\has space`,
+		`C:\Windows\Temp\overwrite.txt`,
+		`relative_local_file.txt`,
+	}
+	for _, p := range invalidWin {
+		if err := validateWindowsPipeName(p); err == nil {
+			t.Fatalf("expected Windows pipe %q to be rejected", p)
+		}
+	}
+
+	validUnix := []string{
+		"/tmp/wardline-1000/guard.sock",
+		"/run/user/1000/wardline/guard.sock",
+	}
+	for _, p := range validUnix {
+		if err := validateUnixPipeName(p); err != nil {
+			t.Fatalf("expected valid Unix socket path %q, got error: %v", p, err)
+		}
+	}
+
+	invalidUnix := []string{
+		"",
+		"/tmp/bad\x00.sock",
+	}
+	for _, p := range invalidUnix {
+		if err := validateUnixPipeName(p); err == nil {
+			t.Fatalf("expected Unix socket path %q to be rejected", p)
+		}
+	}
+
+	// Ensure PipeRequest fails closed BEFORE opening/creating any local file.
+	tmpFile := filepath.Join(t.TempDir(), "must_not_exist.txt")
+	if runtime.GOOS == "windows" {
+		client := NewClient("wardline", tmpFile)
+		if _, err := client.Health(); err == nil {
+			t.Fatalf("expected local file path %q to be rejected on Windows", tmpFile)
+		}
+		if _, err := os.Stat(tmpFile); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected local file %q not to be created, stat err=%v", tmpFile, err)
+		}
+		uncClient := NewClient("wardline", `\\evil.example\pipe\wardline_guard`)
+		if _, err := uncClient.Health(); err == nil {
+			t.Fatal("expected remote UNC pipe path to be rejected on Windows")
+		}
+	}
+
+	emptyClient := &Client{WardlineBin: "wardline", PipeName: ""}
+	if _, err := emptyClient.Health(); err == nil {
+		t.Fatal("expected empty PipeName to be rejected")
+	}
+}
+
+func TestDefaultPipeNameAndTimeoutDefaults(t *testing.T) {
+	def := DefaultPipeName()
+	if def == "" {
+		t.Fatal("DefaultPipeName must not be empty")
+	}
+	if def == "/tmp/wardline_guard.sock" {
+		t.Fatalf("DefaultPipeName must not use shared world-writable path %q", def)
+	}
+	if err := ValidatePipeName(def); err != nil {
+		t.Fatalf("DefaultPipeName %q failed ValidatePipeName: %v", def, err)
+	}
+	if runtime.GOOS == "windows" && def != `\\.\pipe\wardline_guard` {
+		t.Fatalf("unexpected Windows DefaultPipeName: %q", def)
+	}
+
+	c := NewClient("", "")
+	if DefaultIPCTimeout != 30*time.Second || c.Timeout != DefaultIPCTimeout {
+		t.Fatalf("expected 30s default timeout, got %v", c.Timeout)
+	}
+	if got := (&Client{}).effectiveTimeout(); got != 30*time.Second {
+		t.Fatalf("expected zero-value Client effectiveTimeout=30s, got %v", got)
+	}
+	if got := (&Client{Timeout: -5 * time.Second}).effectiveTimeout(); got != 30*time.Second {
+		t.Fatalf("expected negative Timeout to fall back to 30s, got %v", got)
+	}
+	if got := (&Client{Timeout: 7 * time.Second}).effectiveTimeout(); got != 7*time.Second {
+		t.Fatalf("expected explicit Timeout 7s, got %v", got)
+	}
+}
+
 func TestWireProtocolPayloadsAndBusyDetection(t *testing.T) {
 	maxBytes := 256
 	ttl := uint64(60)
@@ -61,12 +204,22 @@ func TestWireProtocolPayloadsAndBusyDetection(t *testing.T) {
 		{"learn", buildLearnRequest(), map[string]any{"op": "capability_learn"}},
 		{
 			"fs_read",
-			buildFsReadRequest("notes.txt", &maxBytes),
+			buildFsReadRequest("notes.txt", &maxBytes, nil),
 			map[string]any{"op": "broker_file_read", "path": "notes.txt", "max_bytes": 256},
 		},
 		{
+			"fs_read_cert",
+			buildFsReadRequest("notes.txt", &maxBytes, cert),
+			map[string]any{
+				"op":         "broker_file_read",
+				"path":       "notes.txt",
+				"max_bytes":  256,
+				"cert_chain": cert,
+			},
+		},
+		{
 			"fs_read_opaque",
-			buildFsReadOpaqueRequest("secret.txt", nil, true),
+			buildFsReadOpaqueRequest("secret.txt", nil, true, nil, nil),
 			map[string]any{
 				"op":               "broker_file_read",
 				"path":             "secret.txt",
@@ -76,8 +229,21 @@ func TestWireProtocolPayloadsAndBusyDetection(t *testing.T) {
 			},
 		},
 		{
+			"fs_read_opaque_options",
+			buildFsReadOpaqueRequest("secret.txt", []string{"api.example.com"}, false, &maxBytes, cert),
+			map[string]any{
+				"op":               "broker_file_read",
+				"path":             "secret.txt",
+				"as_opaque_handle": true,
+				"allowed_hosts":    []string{"api.example.com"},
+				"allow_fs_write":   false,
+				"max_bytes":        256,
+				"cert_chain":       cert,
+			},
+		},
+		{
 			"fs_write",
-			buildFsWriteRequest("out.txt", []byte("foobar"), true, "t-1"),
+			buildFsWriteRequest("out.txt", []byte("foobar"), true, "t-1", nil),
 			map[string]any{
 				"op":                 "broker_file_write",
 				"path":               "out.txt",
@@ -86,21 +252,54 @@ func TestWireProtocolPayloadsAndBusyDetection(t *testing.T) {
 				"approval_ticket_id": "t-1",
 			},
 		},
+		{
+			"fs_write_cert",
+			buildFsWriteRequest("out.txt", []byte("foobar"), false, "t-1", cert),
+			map[string]any{
+				"op":                 "broker_file_write",
+				"path":               "out.txt",
+				"content_b64":        "Zm9vYmFy",
+				"append":             false,
+				"approval_ticket_id": "t-1",
+				"cert_chain":         cert,
+			},
+		},
 		{"provenance_status", buildProvenanceStatusRequest(), map[string]any{"op": "provenance_status"}},
 		{
 			"session_advance_phase",
-			buildSessionAdvancePhaseRequest("run"),
+			buildSessionAdvancePhaseRequest("run", nil),
 			map[string]any{"op": "session_advance_phase", "target_phase": "run"},
 		},
 		{
+			"session_advance_phase_cert",
+			buildSessionAdvancePhaseRequest("run", cert),
+			map[string]any{
+				"op":           "session_advance_phase",
+				"target_phase": "run",
+				"cert_chain":   cert,
+			},
+		},
+		{
 			"opaque_mint",
-			buildOpaqueMintRequest([]byte("secret"), []string{"api.github.com"}, false, &ttl),
+			buildOpaqueMintRequest([]byte("secret"), []string{"api.github.com"}, false, &ttl, nil),
 			map[string]any{
 				"op":             "opaque_mint",
 				"content_b64":    "c2VjcmV0",
 				"allowed_hosts":  []string{"api.github.com"},
 				"allow_fs_write": false,
 				"ttl_secs":       uint64(60),
+			},
+		},
+		{
+			"opaque_mint_cert",
+			buildOpaqueMintRequest([]byte("secret"), []string{"api.github.com"}, true, &ttl, cert),
+			map[string]any{
+				"op":             "opaque_mint",
+				"content_b64":    "c2VjcmV0",
+				"allowed_hosts":  []string{"api.github.com"},
+				"allow_fs_write": true,
+				"ttl_secs":       uint64(60),
+				"cert_chain":     cert,
 			},
 		},
 		{
@@ -111,14 +310,29 @@ func TestWireProtocolPayloadsAndBusyDetection(t *testing.T) {
 				"handle": "wl://cap/0123456789abcdef0123456789abcdef",
 			},
 		},
-		{"escrow_begin", buildEscrowBeginRequest("tx-go"), map[string]any{"op": "escrow_begin", "label": "tx-go"}},
+		{"escrow_begin", buildEscrowBeginRequest("tx-go", nil), map[string]any{"op": "escrow_begin", "label": "tx-go"}},
+		{
+			"escrow_begin_cert",
+			buildEscrowBeginRequest("tx-go", cert),
+			map[string]any{"op": "escrow_begin", "label": "tx-go", "cert_chain": cert},
+		},
 		{"escrow_status", buildEscrowStatusRequest(), map[string]any{"op": "escrow_status"}},
 		{
 			"escrow_commit",
-			buildEscrowCommitRequest("t-2"),
+			buildEscrowCommitRequest("t-2", nil),
 			map[string]any{"op": "escrow_commit", "approval_ticket_id": "t-2"},
 		},
-		{"escrow_rollback", buildEscrowRollbackRequest(), map[string]any{"op": "escrow_rollback"}},
+		{
+			"escrow_commit_cert",
+			buildEscrowCommitRequest("t-2", cert),
+			map[string]any{"op": "escrow_commit", "approval_ticket_id": "t-2", "cert_chain": cert},
+		},
+		{"escrow_rollback", buildEscrowRollbackRequest(nil), map[string]any{"op": "escrow_rollback"}},
+		{
+			"escrow_rollback_cert",
+			buildEscrowRollbackRequest(cert),
+			map[string]any{"op": "escrow_rollback", "cert_chain": cert},
+		},
 		{
 			"run_tool",
 			buildRunToolRequest(
@@ -163,7 +377,8 @@ func TestWireProtocolPayloadsAndBusyDetection(t *testing.T) {
 				"cert_chain":         cert,
 			},
 		},
-		{"policy_reload", buildPolicyReloadRequest(), map[string]any{"op": "policy_reload"}},
+		{"policy_reload", buildPolicyReloadRequest(nil), map[string]any{"op": "policy_reload"}},
+		{"policy_reload_cert", buildPolicyReloadRequest(cert), map[string]any{"op": "policy_reload", "cert_chain": cert}},
 		{"console_snapshot_bare", buildConsoleSnapshotRequest(nil), map[string]any{"op": "console_snapshot"}},
 		{"console_snapshot_cert", buildConsoleSnapshotRequest(cert), map[string]any{"op": "console_snapshot", "cert_chain": cert}},
 		{
@@ -242,7 +457,7 @@ func TestWireProtocolPayloadsAndBusyDetection(t *testing.T) {
 		}
 	}
 
-	baseReq := buildEscrowBeginRequest("tx-cert")
+	baseReq := buildEscrowBeginRequest("tx-cert", nil)
 	attached := withCertChain(baseReq, cert)
 	if _, mutated := baseReq["cert_chain"]; mutated {
 		t.Fatal("withCertChain must not mutate caller request map")

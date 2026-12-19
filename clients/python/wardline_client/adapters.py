@@ -173,12 +173,27 @@ class WardlineToolWrapper:
                         _unwrap_checked_response(res)
                 elif check_guard_state:
                     snap = self.client.console_snapshot(cert_chain=effective_cert)
-                    payload = snap.get("payload")
-                    if isinstance(payload, dict) and payload.get("panic_frozen"):
+                    payload = snap.get("payload") if isinstance(snap, dict) else None
+                    if not isinstance(payload, dict) or payload.get("panic_frozen") is not False:
+                        if isinstance(payload, dict) and payload.get("panic_frozen") is True:
+                            raise DeniedError(
+                                f"guard panic_frozen: tool '{name}' blocked",
+                                remediation="Resolve panic freeze before resuming agent tool execution.",
+                            )
                         raise DeniedError(
-                            f"guard panic_frozen: tool '{name}' blocked",
-                            remediation="Resolve panic freeze before resuming agent tool execution.",
+                            f"guard snapshot invalid or missing explicit panic_frozen=false: tool '{name}' blocked",
+                            remediation="Verify guard daemon console_snapshot response before resuming execution.",
                         )
+                    if "behavioral_status" in payload and payload["behavioral_status"] is not None:
+                        behavioral_status = payload["behavioral_status"]
+                        if (
+                            not isinstance(behavioral_status, dict)
+                            or behavioral_status.get("tripped") is not False
+                        ):
+                            raise DeniedError(
+                                f"behavioral guard lockdown/tripped: tool '{name}' blocked",
+                                remediation="Resolve behavioral anomaly lockdown before resuming agent tool execution.",
+                            )
 
             self._enforce_call(_run_preflight)
             return fn(*args, **kwargs)

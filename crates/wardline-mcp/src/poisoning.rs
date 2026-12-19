@@ -5,14 +5,13 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use uuid::Uuid;
-use wardline_vault::acl::protect_path_owner_only;
+
+use crate::fs_safe::read_regular_file_string_bounded;
 
 const TOOL_PIN_DOMAIN: &[u8] = b"wardline.mcp.tool.pin.v1\0";
 const PIN_LOCKFILE_VERSION: u32 = 1;
@@ -140,6 +139,67 @@ fn write_canonical_json(value: &Value, depth: usize, out: &mut String) {
     }
 }
 
+fn write_canonical_json_checked(
+    value: &Value,
+    depth: usize,
+    out: &mut String,
+) -> Result<(), String> {
+    if depth > MAX_SCHEMA_DEPTH {
+        return Err(format!(
+            "tool definition exceeds maximum schema nesting depth of {MAX_SCHEMA_DEPTH}"
+        ));
+    }
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => out.push_str(&n.to_string()),
+        Value::String(s) => {
+            let encoded = serde_json::to_string(s)
+                .map_err(|e| format!("failed canonicalizing tool JSON string: {e}"))?;
+            out.push_str(&encoded);
+        }
+        Value::Array(items) => {
+            out.push('[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_canonical_json_checked(item, depth + 1, out)?;
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by_key(|(ka, _)| *ka);
+            out.push('{');
+            for (idx, (k, v)) in entries.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                let encoded_k = serde_json::to_string(k)
+                    .map_err(|e| format!("failed canonicalizing tool JSON key: {e}"))?;
+                out.push_str(&encoded_k);
+                out.push(':');
+                write_canonical_json_checked(v, depth + 1, out)?;
+            }
+            out.push('}');
+        }
+    }
+    Ok(())
+}
+
+/// Fallible canonical BLAKE3 digest (64-char lowercase hex) over the entire MCP tool definition
+/// with recursively sorted JSON object keys. Fails closed if nesting exceeds `MAX_SCHEMA_DEPTH`.
+pub fn try_canonical_tool_digest(tool: &Value) -> Result<String, String> {
+    let mut canonical_json = String::new();
+    write_canonical_json_checked(tool, 0, &mut canonical_json)?;
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(TOOL_PIN_DOMAIN);
+    hasher.update(canonical_json.as_bytes());
+    Ok(hex::encode(hasher.finalize().as_bytes()))
+}
+
 /// Computes a deterministic domain-separated BLAKE3 digest (64-char lowercase hex) over the
 /// entire canonicalized MCP tool definition with recursively sorted JSON object keys.
 pub fn canonical_tool_digest(tool: &Value) -> String {
@@ -157,12 +217,18 @@ fn is_zero_width_char(c: char) -> bool {
         c,
         '\u{00AD}'
             | '\u{034F}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
             | '\u{180E}'
             | '\u{200B}'..='\u{200F}'
             | '\u{2060}'..='\u{2064}'
             | '\u{206A}'..='\u{206F}'
+            | '\u{3164}'
             | '\u{FEFF}'
+            | '\u{FFA0}'
             | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
     )
 }
 
@@ -177,8 +243,19 @@ fn is_unicode_tag_char(c: char) -> bool {
     matches!(c, '\u{E0000}'..='\u{E007F}')
 }
 
-fn is_variation_selector_supplement_char(c: char) -> bool {
-    matches!(c, '\u{E0100}'..='\u{E01EF}')
+fn is_unconditional_variation_selector_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{180B}'..='\u{180D}' | '\u{180F}' | '\u{FE00}'..='\u{FE0D}' | '\u{E0100}'..='\u{E01EF}'
+    )
+}
+
+fn is_bmp_emoji_variation_selector_char(c: char) -> bool {
+    matches!(c, '\u{FE0E}' | '\u{FE0F}')
+}
+
+fn is_any_variation_selector_char(c: char) -> bool {
+    is_unconditional_variation_selector_char(c) || is_bmp_emoji_variation_selector_char(c)
 }
 
 fn is_hidden_control_char(c: char) -> bool {
@@ -196,14 +273,146 @@ fn is_invisible_or_control_char(c: char) -> bool {
     is_zero_width_char(c)
         || is_bidi_control_char(c)
         || is_unicode_tag_char(c)
-        || is_variation_selector_supplement_char(c)
+        || is_any_variation_selector_char(c)
         || is_hidden_control_char(c)
 }
 
 fn fold_fullwidth_ascii(c: char) -> char {
-    match c as u32 {
-        0xFF01..=0xFF5E => char::from_u32((c as u32) - 0xFEE0).unwrap_or(c),
+    let u = c as u32;
+    match u {
+        // Fullwidth ASCII & ideographic space
+        0xFF01..=0xFF5E => char::from_u32(u - 0xFEE0).unwrap_or(c),
         0x3000 => ' ',
+        // Mathematical Alphanumeric Symbols: Latin (13 styles * 52 letters)
+        0x1D400..=0x1D6A3 => {
+            let idx = (u - 0x1D400) % 52;
+            let ascii = if idx < 26 {
+                u32::from(b'A') + idx
+            } else {
+                u32::from(b'a') + (idx - 26)
+            };
+            char::from_u32(ascii).unwrap_or(c)
+        }
+        0x1D6A4 => 'i',
+        0x1D6A5 => 'j',
+        // Mathematical Alphanumeric Symbols: Greek (5 styles * 58 entries)
+        0x1D6A8..=0x1D7C9 => match (u - 0x1D6A8) % 58 {
+            0 => 'A',
+            1 => 'B',
+            4 => 'E',
+            5 => 'Z',
+            6 => 'H',
+            8 => 'I',
+            9 => 'K',
+            11 => 'M',
+            12 => 'N',
+            14 => 'O',
+            16 => 'P',
+            19 => 'T',
+            20 => 'Y',
+            22 => 'X',
+            26 => 'a',
+            30 => 'e',
+            34 => 'i',
+            35 => 'k',
+            38 => 'v',
+            40 => 'o',
+            42 => 'p',
+            45 => 't',
+            46 => 'u',
+            48 => 'x',
+            _ => c,
+        },
+        // Mathematical Alphanumeric Symbols: Digits (5 styles * 10 digits)
+        0x1D7CE..=0x1D7FF => {
+            let idx = (u - 0x1D7CE) % 10;
+            char::from_u32(u32::from(b'0') + idx).unwrap_or(c)
+        }
+        // Letterlike Symbols holes for Mathematical Alphanumeric alphabets
+        0x2102 | 0x212D => 'C',
+        0x210A => 'g',
+        0x210B..=0x210D => 'H',
+        0x210E => 'h',
+        0x2110 | 0x2111 => 'I',
+        0x2112 => 'L',
+        0x2115 => 'N',
+        0x2119 => 'P',
+        0x211A => 'Q',
+        0x211B..=0x211D => 'R',
+        0x2124 | 0x2128 => 'Z',
+        0x212C => 'B',
+        0x212F => 'e',
+        0x2130 => 'E',
+        0x2131 => 'F',
+        0x2133 => 'M',
+        0x2134 => 'o',
+        // Common Cyrillic ASCII homoglyphs
+        0x0405 => 'S',
+        0x0406 | 0x0407 | 0x04C0 => 'I',
+        0x0408 => 'J',
+        0x0410 => 'A',
+        0x0412 => 'B',
+        0x0415 => 'E',
+        0x041A => 'K',
+        0x041C => 'M',
+        0x041D | 0x04BA => 'H',
+        0x041E => 'O',
+        0x0420 => 'P',
+        0x0421 => 'C',
+        0x0422 => 'T',
+        0x0423 | 0x04AE => 'Y',
+        0x0425 => 'X',
+        0x0430 => 'a',
+        0x0435 => 'e',
+        0x043A => 'k',
+        0x043C => 'm',
+        0x043E => 'o',
+        0x0440 => 'p',
+        0x0441 => 'c',
+        0x0443 | 0x04AF => 'y',
+        0x0445 => 'x',
+        0x0455 => 's',
+        0x0456 | 0x0457 => 'i',
+        0x0458 => 'j',
+        0x0474 => 'V',
+        0x0475 => 'v',
+        0x04BB => 'h',
+        0x04CF => 'l',
+        0x0500 => 'D',
+        0x0501 => 'd',
+        0x051A => 'Q',
+        0x051B => 'q',
+        0x051C => 'W',
+        0x051D => 'w',
+        // Common Greek ASCII homoglyphs
+        0x037F => 'J',
+        0x0391 => 'A',
+        0x0392 => 'B',
+        0x0395 => 'E',
+        0x0396 => 'Z',
+        0x0397 => 'H',
+        0x0399 => 'I',
+        0x039A => 'K',
+        0x039C => 'M',
+        0x039D => 'N',
+        0x039F => 'O',
+        0x03A1 => 'P',
+        0x03A4 => 'T',
+        0x03A5 => 'Y',
+        0x03A7 => 'X',
+        0x03B1 => 'a',
+        0x03B5 => 'e',
+        0x03B9 => 'i',
+        0x03BA => 'k',
+        0x03BD => 'v',
+        0x03BF => 'o',
+        0x03C1 => 'p',
+        0x03C4 => 't',
+        0x03C5 => 'u',
+        0x03C7 => 'x',
+        0x03F2 => 'c',
+        0x03F3 => 'j',
+        0x03F9 => 'C',
         _ => c,
     }
 }
@@ -238,23 +447,37 @@ fn scan_text_field(
     let mut ctrl_count: usize = 0;
     let mut first_ctrl: Option<char> = None;
 
+    let mut prev_char: Option<char> = None;
+    let mut vs_run_len: usize = 0;
+
     for ch in text.chars() {
-        if is_zero_width_char(ch) {
-            zw_count += 1;
-            first_zw.get_or_insert(ch);
-        } else if is_bidi_control_char(ch) {
-            bidi_count += 1;
-            first_bidi.get_or_insert(ch);
-        } else if is_unicode_tag_char(ch) {
-            tag_count += 1;
-            first_tag.get_or_insert(ch);
-        } else if is_variation_selector_supplement_char(ch) {
+        if is_unconditional_variation_selector_char(ch) {
+            vs_run_len += 1;
             vs_supp_count += 1;
             first_vs_supp.get_or_insert(ch);
-        } else if is_hidden_control_char(ch) {
-            ctrl_count += 1;
-            first_ctrl.get_or_insert(ch);
+        } else if is_bmp_emoji_variation_selector_char(ch) {
+            vs_run_len += 1;
+            if prev_char.is_some_and(|p| p.is_ascii()) || vs_run_len >= 2 {
+                vs_supp_count += 1;
+                first_vs_supp.get_or_insert(ch);
+            }
+        } else {
+            vs_run_len = 0;
+            if is_zero_width_char(ch) {
+                zw_count += 1;
+                first_zw.get_or_insert(ch);
+            } else if is_bidi_control_char(ch) {
+                bidi_count += 1;
+                first_bidi.get_or_insert(ch);
+            } else if is_unicode_tag_char(ch) {
+                tag_count += 1;
+                first_tag.get_or_insert(ch);
+            } else if is_hidden_control_char(ch) {
+                ctrl_count += 1;
+                first_ctrl.get_or_insert(ch);
+            }
         }
+        prev_char = Some(ch);
     }
 
     if let Some(ch) = first_zw {
@@ -551,36 +774,8 @@ impl ToolPinStore {
             });
         }
 
-        let file = File::open(path)
-            .map_err(|e| format!("failed opening tool pin lockfile '{}': {e}", path.display()))?;
-        let open_meta = file.metadata().map_err(|e| {
-            format!(
-                "failed inspecting opened tool pin lockfile '{}': {e}",
-                path.display()
-            )
-        })?;
-        if !open_meta.is_file() {
-            return Err(format!(
-                "tool pin lockfile '{}' is not a regular file",
-                path.display()
-            ));
-        }
-        let mut buf = Vec::new();
-        file.take((MAX_PIN_LOCKFILE_BYTES + 1) as u64)
-            .read_to_end(&mut buf)
-            .map_err(|e| format!("failed reading tool pin lockfile '{}': {e}", path.display()))?;
-        if buf.len() > MAX_PIN_LOCKFILE_BYTES {
-            return Err(format!(
-                "tool pin lockfile '{}' exceeds maximum size of {MAX_PIN_LOCKFILE_BYTES} bytes",
-                path.display()
-            ));
-        }
-        let raw = String::from_utf8(buf).map_err(|e| {
-            format!(
-                "tool pin lockfile '{}' is not valid UTF-8: {e}",
-                path.display()
-            )
-        })?;
+        let raw =
+            read_regular_file_string_bounded(path, MAX_PIN_LOCKFILE_BYTES, "tool pin lockfile")?;
         let lockfile: PinLockFile = serde_json::from_str(&raw)
             .map_err(|e| format!("invalid tool pin lockfile JSON '{}': {e}", path.display()))?;
         if lockfile.version != PIN_LOCKFILE_VERSION {
@@ -632,14 +827,6 @@ impl ToolPinStore {
         let Some(ref path) = self.lock_path else {
             return Err("ToolPinStore has no lock_path configured".to_string());
         };
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent).map_err(|e| {
-                format!(
-                    "failed creating pin lockfile directory '{}': {e}",
-                    parent.display()
-                )
-            })?;
-        }
         let _ = reject_symlink_or_dir(path)?;
 
         let payload = PinLockFile {
@@ -649,92 +836,12 @@ impl ToolPinStore {
         let bytes = serde_json::to_vec_pretty(&payload)
             .map_err(|e| format!("failed serializing tool pin lockfile: {e}"))?;
 
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("pins.json");
-        let parent_dir = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let tmp_path = parent_dir.join(format!(".{file_name}.tmp.{}", Uuid::new_v4()));
-
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-
-        let mut file = opts.open(&tmp_path).map_err(|e| {
+        wardline_vault::write_secret_file_owner_only(path, &bytes).map_err(|e| {
             format!(
-                "failed creating temp pin lockfile '{}': {e}",
-                tmp_path.display()
-            )
-        })?;
-        let write_res = file.write_all(&bytes).and_then(|()| file.sync_all());
-        drop(file);
-        if let Err(e) = write_res {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!(
-                "failed writing temp pin lockfile '{}': {e}",
-                tmp_path.display()
-            ));
-        }
-
-        if let Err(e) = protect_path_owner_only(&tmp_path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!(
-                "failed hardening temp pin lockfile '{}': {e}",
-                tmp_path.display()
-            ));
-        }
-
-        let rename_res = match fs::rename(&tmp_path, path) {
-            Ok(()) => Ok(()),
-            Err(first_err) => {
-                #[cfg(windows)]
-                {
-                    if let Ok(meta) = fs::symlink_metadata(path) {
-                        use std::os::windows::fs::MetadataExt;
-                        const FILE_ATTRIBUTE_REPARSE_POINT_U32: u32 = 0x0400;
-                        if !meta.file_type().is_symlink()
-                            && !meta.is_dir()
-                            && meta.is_file()
-                            && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT_U32) == 0
-                        {
-                            let _ = fs::remove_file(path);
-                            fs::rename(&tmp_path, path)
-                        } else {
-                            Err(first_err)
-                        }
-                    } else {
-                        Err(first_err)
-                    }
-                }
-                #[cfg(not(windows))]
-                {
-                    Err(first_err)
-                }
-            }
-        };
-
-        if let Err(e) = rename_res {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!(
-                "failed atomically renaming pin lockfile to '{}': {e}",
-                path.display()
-            ));
-        }
-
-        protect_path_owner_only(path).map_err(|e| {
-            format!(
-                "failed setting owner-only permissions on pin lockfile '{}': {e}",
+                "failed atomically saving tool pin lockfile '{}': {e}",
                 path.display()
             )
-        })?;
-        Ok(())
+        })
     }
 
     pub fn verify_or_pin(
@@ -755,7 +862,7 @@ impl ToolPinStore {
             return Err("invalid tool_name containing NUL byte".to_string());
         }
 
-        let actual_digest = canonical_tool_digest(tool);
+        let actual_digest = try_canonical_tool_digest(tool)?;
         let key = pin_key(server_name, tool_name);
 
         if let Some(existing) = self.pins.get(&key) {

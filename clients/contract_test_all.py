@@ -105,15 +105,35 @@ enabled = true
     )
 
 
+def _read_log_file(log_path: Path | None) -> str:
+    if log_path is None or not log_path.exists():
+        return ""
+    return log_path.read_text(encoding="utf-8", errors="replace")
+
+
+def _dump_guard_logs(stdout_log: Path, stderr_log: Path) -> None:
+    stdout_text = _read_log_file(stdout_log)
+    stderr_text = _read_log_file(stderr_log)
+    if stdout_text:
+        print(f"=== guard-serve stdout ({stdout_log.name}) ===\n{stdout_text}", file=sys.stderr)
+    if stderr_text:
+        print(f"=== guard-serve stderr ({stderr_log.name}) ===\n{stderr_text}", file=sys.stderr)
+
+
 def wait_for_guard_ready(
-    client: WardlineClient, proc: subprocess.Popen[str], timeout_secs: float = 15.0
+    client: WardlineClient,
+    proc: subprocess.Popen[str],
+    timeout_secs: float = 15.0,
+    stdout_log: Path | None = None,
+    stderr_log: Path | None = None,
 ) -> None:
     deadline = time.monotonic() + timeout_secs
     last_err: Exception | None = None
     while time.monotonic() < deadline:
         rc = proc.poll()
         if rc is not None:
-            stdout, stderr = proc.communicate()
+            stdout = _read_log_file(stdout_log)
+            stderr = _read_log_file(stderr_log)
             raise RuntimeError(
                 f"wardline guard-serve exited prematurely (code={rc})\n"
                 f"stdout:\n{stdout}\nstderr:\n{stderr}"
@@ -125,7 +145,10 @@ def wait_for_guard_ready(
         except Exception as exc:  # noqa: BLE001 - polling until pipe opens
             last_err = exc
         time.sleep(0.15)
-    raise TimeoutError(f"Timed out waiting for guard-serve health(): {last_err}")
+    raise TimeoutError(
+        f"Timed out waiting for guard-serve health(): {last_err}\n"
+        f"stdout:\n{_read_log_file(stdout_log)}\nstderr:\n{_read_log_file(stderr_log)}"
+    )
 
 
 def verify_python_sdk(client: WardlineClient, workspace: Path) -> None:
@@ -341,11 +364,11 @@ console.log("  TS live checks passed.");
 
 
 def verify_go_sdk(pipe_name: str) -> None:
-    print("[4/4] Verifying Go SDK (go test -run TestLiveContractPipe)...")
+    print("[4/4] Verifying Go SDK (go test -v ./...)...")
     env = os.environ.copy()
     env["WARDLINE_LIVE_TEST_PIPE"] = pipe_name
     subprocess.run(
-        ["go", "test", "-v", "-run", "TestLiveContractPipe", "./..."],
+        ["go", "test", "-v", "./..."],
         cwd=str(GO_MODULE_DIR),
         env=env,
         check=True,
@@ -376,40 +399,54 @@ def main() -> int:
         policy_path = tmp_path / "wardline.toml"
         write_contract_policy(policy_path, state_dir / "audit.wlog")
         pipe_name = make_unique_pipe(tmp_path)
+        stdout_log = tmp_path / "guard_serve.stdout.log"
+        stderr_log = tmp_path / "guard_serve.stderr.log"
 
-        proc = subprocess.Popen(
-            [
-                str(wardline_bin),
-                "guard-serve",
-                "--policy",
-                str(policy_path),
-                "--base-dir",
-                str(workspace),
-                "--state-dir",
-                str(state_dir),
-                "--pipe",
-                pipe_name,
-            ],
-            cwd=str(workspace),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
         try:
-            client = WardlineClient(wardline_bin=str(wardline_bin), pipe_name=pipe_name)
-            wait_for_guard_ready(client, proc)
-            verify_python_sdk(client, workspace)
-            verify_rust_sdk(pipe_name)
-            verify_ts_sdk(wardline_bin, pipe_name)
-            verify_go_sdk(pipe_name)
-        finally:
-            if proc.poll() is None:
-                proc.terminate()
+            with (
+                stdout_log.open("w", encoding="utf-8") as stdout_fh,
+                stderr_log.open("w", encoding="utf-8") as stderr_fh,
+            ):
+                proc = subprocess.Popen(
+                    [
+                        str(wardline_bin),
+                        "guard-serve",
+                        "--policy",
+                        str(policy_path),
+                        "--base-dir",
+                        str(workspace),
+                        "--state-dir",
+                        str(state_dir),
+                        "--pipe",
+                        pipe_name,
+                    ],
+                    cwd=str(workspace),
+                    stdout=stdout_fh,
+                    stderr=stderr_fh,
+                    text=True,
+                )
                 try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=5)
+                    client = WardlineClient(wardline_bin=str(wardline_bin), pipe_name=pipe_name)
+                    wait_for_guard_ready(
+                        client, proc, stdout_log=stdout_log, stderr_log=stderr_log
+                    )
+                    verify_python_sdk(client, workspace)
+                    verify_rust_sdk(pipe_name)
+                    verify_ts_sdk(wardline_bin, pipe_name)
+                    verify_go_sdk(pipe_name)
+                finally:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=5)
+                    stdout_fh.flush()
+                    stderr_fh.flush()
+        except BaseException:
+            _dump_guard_logs(stdout_log, stderr_log)
+            raise
 
     print("ALL 4 SDK LIVE CONTRACTS PASSED.")
     return 0

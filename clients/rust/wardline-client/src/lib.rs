@@ -3,7 +3,7 @@
 use std::io::{Read, Write};
 use std::process::Command;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -12,8 +12,12 @@ use uuid::Uuid;
 
 pub const MAX_IPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const EXIT_APPROVAL_REQUIRED: i32 = 3;
+pub const DEFAULT_IPC_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(any(windows, test))]
 const WIN_ERROR_PIPE_BUSY: i32 = 231;
 const PIPE_BUSY_MAX_RETRIES: usize = 40;
+#[cfg(any(windows, test))]
+const WINDOWS_PIPE_PREFIX: &str = "\\\\.\\pipe\\";
 
 fn pipe_busy_backoff(attempt: usize) -> Duration {
     match attempt {
@@ -25,8 +29,247 @@ fn pipe_busy_backoff(attempt: usize) -> Duration {
 
 #[cfg(windows)]
 pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\wardline_guard";
+
 #[cfg(unix)]
-pub const DEFAULT_PIPE_NAME: &str = "/tmp/wardline_guard.sock";
+fn current_unix_uid() -> std::io::Result<u32> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    #[cfg(target_os = "linux")]
+    if let Ok(meta) = std::fs::metadata("/proc/self") {
+        return Ok(meta.uid());
+    }
+
+    let probe_path = std::env::temp_dir().join(format!(
+        ".wardline-uid-probe-{}-{}",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    ));
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&probe_path)?;
+    let meta_res = file.metadata();
+    drop(file);
+    let _ = std::fs::remove_file(&probe_path);
+    Ok(meta_res?.uid())
+}
+
+#[cfg(any(unix, test))]
+fn default_unix_pipe_name_from(xdg_runtime_dir: Option<&str>, uid: Option<u32>) -> String {
+    if let Some(raw) = xdg_runtime_dir {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !trimmed.contains('\0') && trimmed.starts_with('/') {
+            let base = trimmed.trim_end_matches('/');
+            if base.is_empty() {
+                return "/wardline/guard.sock".to_string();
+            }
+            return format!("{base}/wardline/guard.sock");
+        }
+    }
+    if let Some(id) = uid {
+        return format!("/tmp/wardline-{id}/guard.sock");
+    }
+    if let Ok(uid_str) = std::env::var("UID") {
+        let trimmed = uid_str.trim();
+        if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            return format!("/tmp/wardline-{trimmed}/guard.sock");
+        }
+    }
+    format!("/tmp/wardline-pid-{}/guard.sock", std::process::id())
+}
+
+/// Returns the platform-appropriate default local IPC endpoint.
+///
+/// On Windows, returns `\\.\pipe\wardline_guard`.
+/// On Unix, returns `$XDG_RUNTIME_DIR/wardline/guard.sock` when `XDG_RUNTIME_DIR`
+/// is set, non-empty, and absolute, or `/tmp/wardline-<euid>/guard.sock` otherwise.
+pub fn default_pipe_name() -> String {
+    #[cfg(windows)]
+    {
+        DEFAULT_PIPE_NAME.to_string()
+    }
+    #[cfg(unix)]
+    {
+        let xdg = std::env::var("XDG_RUNTIME_DIR").ok();
+        default_unix_pipe_name_from(xdg.as_deref(), current_unix_uid().ok())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        String::new()
+    }
+}
+
+#[cfg(any(windows, test))]
+fn validate_windows_pipe_name(name: &str) -> Result<(), ClientError> {
+    let Some(leaf) = name.strip_prefix(WINDOWS_PIPE_PREFIX) else {
+        return Err(ClientError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid Windows named pipe '{name}': must start with '{WINDOWS_PIPE_PREFIX}'"),
+        )));
+    };
+    if leaf.is_empty() {
+        return Err(ClientError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid Windows named pipe '{name}': missing pipe name"),
+        )));
+    }
+    if leaf == "." || leaf.contains("..") {
+        return Err(ClientError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid Windows named pipe '{name}': relative traversal not allowed"),
+        )));
+    }
+    if !leaf
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(ClientError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "invalid Windows named pipe '{name}': pipe component must match [A-Za-z0-9._-]+"
+            ),
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(any(unix, test))]
+fn validate_unix_pipe_name(name: &str) -> Result<(), ClientError> {
+    if name.is_empty() {
+        return Err(ClientError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid Unix socket path: empty path",
+        )));
+    }
+    if name.contains('\0') {
+        return Err(ClientError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid Unix socket path: contains NUL byte",
+        )));
+    }
+    Ok(())
+}
+
+/// Validates the local IPC endpoint path before attempting to open or connect.
+///
+/// On Windows, requires exact `\\.\pipe\` prefix followed by a single non-empty
+/// `[A-Za-z0-9._-]+` component (blocking remote UNC/SMB paths, `\\?\`, traversal,
+/// and arbitrary local file paths). On Unix, rejects empty paths and embedded NUL bytes.
+pub fn validate_pipe_name(name: &str) -> Result<(), ClientError> {
+    #[cfg(windows)]
+    {
+        validate_windows_pipe_name(name)
+    }
+    #[cfg(unix)]
+    {
+        validate_unix_pipe_name(name)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = name;
+        Err(ClientError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "unsupported IPC platform",
+        )))
+    }
+}
+
+#[cfg(unix)]
+fn verify_unix_socket_path(pipe_name: &str) -> Result<(), ClientError> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+
+    let meta = std::fs::symlink_metadata(pipe_name)?;
+    if meta.file_type().is_symlink() {
+        return Err(ClientError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("refusing symlink at unix socket path '{pipe_name}'"),
+        )));
+    }
+    if !meta.file_type().is_socket() {
+        return Err(ClientError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("refusing non-socket path '{pipe_name}'"),
+        )));
+    }
+    let mode = meta.permissions().mode();
+    if (mode & 0o077) != 0 {
+        return Err(ClientError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing insecure unix socket permissions {:04o} on '{pipe_name}' (must be owner-only)",
+                mode & 0o777
+            ),
+        )));
+    }
+    let expected_uid = current_unix_uid()?;
+    if meta.uid() != expected_uid {
+        return Err(ClientError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "unix socket '{pipe_name}' owned by uid {} (expected {expected_uid})",
+                meta.uid()
+            ),
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn is_win_pipe_busy(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(WIN_ERROR_PIPE_BUSY) || err.kind() == std::io::ErrorKind::WouldBlock
+}
+
+#[cfg(any(unix, test))]
+fn is_unix_connect_retryable(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+    )
+}
+
+fn connect_with_retry<T, F, P>(
+    timeout: Duration,
+    mut connect: F,
+    is_retryable: P,
+    timeout_msg: &str,
+) -> Result<T, ClientError>
+where
+    F: FnMut() -> std::io::Result<T>,
+    P: Fn(&std::io::Error) -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    let mut last_err = None;
+    for attempt in 0..=PIPE_BUSY_MAX_RETRIES {
+        match connect() {
+            Ok(conn) => return Ok(conn),
+            Err(err) => {
+                if is_retryable(&err) && attempt < PIPE_BUSY_MAX_RETRIES {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(ClientError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            timeout_msg,
+                        )));
+                    }
+                    let sleep_for =
+                        pipe_busy_backoff(attempt).min(deadline.saturating_duration_since(now));
+                    last_err = Some(err);
+                    thread::sleep(sleep_for);
+                    continue;
+                }
+                return Err(ClientError::Io(err));
+            }
+        }
+    }
+    Err(ClientError::Io(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::TimedOut, timeout_msg)
+    })))
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
 
 /// Encodes arbitrary bytes using standard RFC 4648 base64 with `=` padding.
 pub fn encode_base64(input: &[u8]) -> String {
@@ -61,9 +304,63 @@ pub fn encode_base64(input: &[u8]) -> String {
 pub enum GuardRequest {
     Health,
     CapabilityLearn,
+    BrokerFileRead {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<usize>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        as_opaque_handle: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allowed_hosts: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_fs_write: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cert_chain: Option<Value>,
+    },
+    BrokerFileWrite {
+        path: String,
+        content_b64: String,
+        #[serde(default)]
+        append: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval_ticket_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cert_chain: Option<Value>,
+    },
     ProvenanceStatus,
     SessionAdvancePhase {
         target_phase: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cert_chain: Option<Value>,
+    },
+    OpaqueMint {
+        content_b64: String,
+        #[serde(default)]
+        allowed_hosts: Vec<String>,
+        #[serde(default)]
+        allow_fs_write: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl_secs: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cert_chain: Option<Value>,
+    },
+    OpaqueInspect {
+        handle: String,
+    },
+    EscrowBegin {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cert_chain: Option<Value>,
+    },
+    EscrowStatus,
+    EscrowCommit {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval_ticket_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cert_chain: Option<Value>,
+    },
+    EscrowRollback {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cert_chain: Option<Value>,
     },
@@ -278,8 +575,8 @@ pub(crate) fn build_http_fetch_request(
     with_cert_chain(req, cert_chain)
 }
 
-pub(crate) fn build_policy_reload_request() -> Value {
-    serde_json::json!({ "op": "policy_reload" })
+pub(crate) fn build_policy_reload_request(cert_chain: Option<&Value>) -> Value {
+    with_cert_chain(serde_json::json!({ "op": "policy_reload" }), cert_chain)
 }
 
 pub(crate) fn build_console_snapshot_request(cert_chain: Option<&Value>) -> Value {
@@ -385,7 +682,11 @@ pub(crate) fn build_scoped_request(
     }))
 }
 
-pub(crate) fn build_fs_read_request(path: &str, max_bytes: Option<usize>) -> Value {
+pub(crate) fn build_fs_read_request(
+    path: &str,
+    max_bytes: Option<usize>,
+    cert_chain: Option<&Value>,
+) -> Value {
     let mut req = serde_json::json!({
         "op": "broker_file_read",
         "path": path,
@@ -393,21 +694,27 @@ pub(crate) fn build_fs_read_request(path: &str, max_bytes: Option<usize>) -> Val
     if let Some(m) = max_bytes {
         req["max_bytes"] = Value::from(m);
     }
-    req
+    with_cert_chain(req, cert_chain)
 }
 
 pub(crate) fn build_fs_read_opaque_request(
     path: &str,
     allowed_hosts: &[&str],
     allow_fs_write: bool,
+    max_bytes: Option<usize>,
+    cert_chain: Option<&Value>,
 ) -> Value {
-    serde_json::json!({
+    let mut req = serde_json::json!({
         "op": "broker_file_read",
         "path": path,
         "as_opaque_handle": true,
         "allowed_hosts": allowed_hosts,
         "allow_fs_write": allow_fs_write,
-    })
+    });
+    if let Some(m) = max_bytes {
+        req["max_bytes"] = Value::from(m);
+    }
+    with_cert_chain(req, cert_chain)
 }
 
 pub(crate) fn build_fs_write_request(
@@ -415,6 +722,7 @@ pub(crate) fn build_fs_write_request(
     content: &[u8],
     append: bool,
     approval_ticket_id: Option<Uuid>,
+    cert_chain: Option<&Value>,
 ) -> Value {
     let mut req = serde_json::json!({
         "op": "broker_file_write",
@@ -425,18 +733,24 @@ pub(crate) fn build_fs_write_request(
     if let Some(t) = approval_ticket_id {
         req["approval_ticket_id"] = Value::String(t.to_string());
     }
-    req
+    with_cert_chain(req, cert_chain)
 }
 
 pub(crate) fn build_provenance_status_request() -> Value {
     serde_json::json!({ "op": "provenance_status" })
 }
 
-pub(crate) fn build_session_advance_phase_request(target_phase: &str) -> Value {
-    serde_json::json!({
-        "op": "session_advance_phase",
-        "target_phase": target_phase,
-    })
+pub(crate) fn build_session_advance_phase_request(
+    target_phase: &str,
+    cert_chain: Option<&Value>,
+) -> Value {
+    with_cert_chain(
+        serde_json::json!({
+            "op": "session_advance_phase",
+            "target_phase": target_phase,
+        }),
+        cert_chain,
+    )
 }
 
 pub(crate) fn build_opaque_mint_request(
@@ -444,6 +758,7 @@ pub(crate) fn build_opaque_mint_request(
     allowed_hosts: &[&str],
     allow_fs_write: bool,
     ttl_secs: Option<u64>,
+    cert_chain: Option<&Value>,
 ) -> Value {
     let mut req = serde_json::json!({
         "op": "opaque_mint",
@@ -454,7 +769,7 @@ pub(crate) fn build_opaque_mint_request(
     if let Some(ttl) = ttl_secs {
         req["ttl_secs"] = Value::from(ttl);
     }
-    req
+    with_cert_chain(req, cert_chain)
 }
 
 pub(crate) fn build_opaque_inspect_request(handle: &str) -> Value {
@@ -464,41 +779,69 @@ pub(crate) fn build_opaque_inspect_request(handle: &str) -> Value {
     })
 }
 
-pub(crate) fn build_escrow_begin_request(label: Option<&str>) -> Value {
+pub(crate) fn build_escrow_begin_request(label: Option<&str>, cert_chain: Option<&Value>) -> Value {
     let mut req = serde_json::json!({ "op": "escrow_begin" });
     if let Some(l) = label {
         req["label"] = Value::String(l.to_string());
     }
-    req
+    with_cert_chain(req, cert_chain)
 }
 
 pub(crate) fn build_escrow_status_request() -> Value {
     serde_json::json!({ "op": "escrow_status" })
 }
 
-pub(crate) fn build_escrow_commit_request(approval_ticket_id: Option<Uuid>) -> Value {
+pub(crate) fn build_escrow_commit_request(
+    approval_ticket_id: Option<Uuid>,
+    cert_chain: Option<&Value>,
+) -> Value {
     let mut req = serde_json::json!({ "op": "escrow_commit" });
     if let Some(t) = approval_ticket_id {
         req["approval_ticket_id"] = Value::String(t.to_string());
     }
-    req
+    with_cert_chain(req, cert_chain)
 }
 
-pub(crate) fn build_escrow_rollback_request() -> Value {
-    serde_json::json!({ "op": "escrow_rollback" })
+pub(crate) fn build_escrow_rollback_request(cert_chain: Option<&Value>) -> Value {
+    with_cert_chain(serde_json::json!({ "op": "escrow_rollback" }), cert_chain)
+}
+
+pub(crate) fn parse_json_cli_output(
+    success: bool,
+    code: Option<i32>,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Result<Value, ClientError> {
+    if success {
+        if stdout.is_empty() {
+            return Ok(serde_json::json!({}));
+        }
+        return serde_json::from_slice::<Value>(stdout).map_err(ClientError::Json);
+    }
+    if code == Some(EXIT_APPROVAL_REQUIRED) && !stdout.is_empty() {
+        if let Ok(parsed) = serde_json::from_slice::<Value>(stdout) {
+            return Ok(parsed);
+        }
+    }
+    Err(ClientError::CliExit {
+        code: code.unwrap_or(-1),
+        stderr: String::from_utf8_lossy(stderr).into_owned(),
+    })
 }
 
 #[derive(Debug, Clone)]
 pub struct WardlineClient {
     pub wardline_bin: String,
     pub pipe_name: String,
+    pub timeout: Duration,
 }
 
 impl Default for WardlineClient {
     fn default() -> Self {
         Self {
             wardline_bin: "wardline".to_string(),
-            pipe_name: DEFAULT_PIPE_NAME.to_string(),
+            pipe_name: default_pipe_name(),
+            timeout: DEFAULT_IPC_TIMEOUT,
         }
     }
 }
@@ -508,47 +851,71 @@ impl WardlineClient {
         Self {
             wardline_bin: wardline_bin.into(),
             pipe_name: pipe_name.into(),
+            timeout: DEFAULT_IPC_TIMEOUT,
+        }
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = if timeout.is_zero() {
+            DEFAULT_IPC_TIMEOUT
+        } else {
+            timeout
+        };
+        self
+    }
+
+    fn effective_timeout(&self) -> Duration {
+        if self.timeout.is_zero() {
+            DEFAULT_IPC_TIMEOUT
+        } else {
+            self.timeout
         }
     }
 
     pub fn pipe_request(&self, req: &Value) -> Result<GuardResponse, ClientError> {
+        validate_pipe_name(&self.pipe_name)?;
         let frame = encode_ipc_frame(req)?;
+        let timeout = self.effective_timeout();
         #[cfg(unix)]
         {
-            if !self.pipe_name.starts_with(r"\\") {
-                let mut stream = std::os::unix::net::UnixStream::connect(&self.pipe_name)?;
-                stream.write_all(&frame)?;
-                stream.flush()?;
-                return read_ipc_frame(&mut stream);
-            }
+            verify_unix_socket_path(&self.pipe_name)?;
+            let mut stream = connect_with_retry(
+                timeout,
+                || std::os::unix::net::UnixStream::connect(&self.pipe_name),
+                is_unix_connect_retryable,
+                "unix socket busy after retries",
+            )?;
+            stream.set_read_timeout(Some(timeout))?;
+            stream.set_write_timeout(Some(timeout))?;
+            stream.write_all(&frame)?;
+            stream.flush()?;
+            read_ipc_frame(&mut stream)
         }
-        let mut last_err = None;
-        for attempt in 0..=PIPE_BUSY_MAX_RETRIES {
-            match std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&self.pipe_name)
-            {
-                Ok(mut fh) => {
-                    fh.write_all(&frame)?;
-                    fh.flush()?;
-                    return read_ipc_frame(&mut fh);
-                }
-                Err(err) => {
-                    let is_busy = err.raw_os_error() == Some(WIN_ERROR_PIPE_BUSY)
-                        || err.kind() == std::io::ErrorKind::WouldBlock;
-                    if is_busy && attempt < PIPE_BUSY_MAX_RETRIES {
-                        last_err = Some(err);
-                        thread::sleep(pipe_busy_backoff(attempt));
-                        continue;
-                    }
-                    return Err(ClientError::Io(err));
-                }
-            }
+        #[cfg(windows)]
+        {
+            let mut fh = connect_with_retry(
+                timeout,
+                || {
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&self.pipe_name)
+                },
+                is_win_pipe_busy,
+                "pipe busy",
+            )?;
+            fh.write_all(&frame)?;
+            fh.flush()?;
+            read_ipc_frame(&mut fh)
         }
-        Err(ClientError::Io(last_err.unwrap_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::TimedOut, "pipe busy")
-        })))
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (frame, timeout);
+            Err(ClientError::Io(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "unsupported IPC platform",
+            )))
+        }
     }
 
     pub fn with_cert_chain(req: Value, cert_chain: Option<&Value>) -> Value {
@@ -566,20 +933,12 @@ impl WardlineClient {
 
     pub fn run_json_cli(&self, args: &[&str]) -> Result<Value, ClientError> {
         let output = Command::new(&self.wardline_bin).args(args).output()?;
-        if !output.stdout.is_empty() {
-            if let Ok(parsed) = serde_json::from_slice::<Value>(&output.stdout) {
-                if output.status.success() || output.status.code() == Some(EXIT_APPROVAL_REQUIRED) {
-                    return Ok(parsed);
-                }
-            }
-        }
-        if output.status.success() {
-            return Ok(serde_json::json!({}));
-        }
-        Err(ClientError::CliExit {
-            code: output.status.code().unwrap_or(-1),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        })
+        parse_json_cli_output(
+            output.status.success(),
+            output.status.code(),
+            &output.stdout,
+            &output.stderr,
+        )
     }
 
     pub fn doctor(&self) -> Result<Value, ClientError> {
@@ -599,7 +958,16 @@ impl WardlineClient {
     }
 
     pub fn fs_read(&self, path: &str, max_bytes: Option<usize>) -> Result<Value, ClientError> {
-        unwrap_checked(self.pipe_request(&build_fs_read_request(path, max_bytes))?)
+        self.fs_read_with_cert(path, max_bytes, None)
+    }
+
+    pub fn fs_read_with_cert(
+        &self,
+        path: &str,
+        max_bytes: Option<usize>,
+        cert_chain: Option<&Value>,
+    ) -> Result<Value, ClientError> {
+        unwrap_checked(self.pipe_request(&build_fs_read_request(path, max_bytes, cert_chain))?)
     }
 
     pub fn fs_read_opaque(
@@ -608,10 +976,23 @@ impl WardlineClient {
         allowed_hosts: &[&str],
         allow_fs_write: bool,
     ) -> Result<Value, ClientError> {
+        self.fs_read_opaque_with_options(path, allowed_hosts, allow_fs_write, None, None)
+    }
+
+    pub fn fs_read_opaque_with_options(
+        &self,
+        path: &str,
+        allowed_hosts: &[&str],
+        allow_fs_write: bool,
+        max_bytes: Option<usize>,
+        cert_chain: Option<&Value>,
+    ) -> Result<Value, ClientError> {
         unwrap_checked(self.pipe_request(&build_fs_read_opaque_request(
             path,
             allowed_hosts,
             allow_fs_write,
+            max_bytes,
+            cert_chain,
         ))?)
     }
 
@@ -622,11 +1003,23 @@ impl WardlineClient {
         append: bool,
         approval_ticket_id: Option<Uuid>,
     ) -> Result<Value, ClientError> {
+        self.fs_write_with_cert(path, content, append, approval_ticket_id, None)
+    }
+
+    pub fn fs_write_with_cert(
+        &self,
+        path: &str,
+        content: impl AsRef<[u8]>,
+        append: bool,
+        approval_ticket_id: Option<Uuid>,
+        cert_chain: Option<&Value>,
+    ) -> Result<Value, ClientError> {
         unwrap_checked(self.pipe_request(&build_fs_write_request(
             path,
             content.as_ref(),
             append,
             approval_ticket_id,
+            cert_chain,
         ))?)
     }
 
@@ -639,7 +1032,18 @@ impl WardlineClient {
     }
 
     pub fn session_advance_phase(&self, target_phase: &str) -> Result<Value, ClientError> {
-        unwrap_checked(self.pipe_request(&build_session_advance_phase_request(target_phase))?)
+        self.session_advance_phase_with_cert(target_phase, None)
+    }
+
+    pub fn session_advance_phase_with_cert(
+        &self,
+        target_phase: &str,
+        cert_chain: Option<&Value>,
+    ) -> Result<Value, ClientError> {
+        unwrap_checked(self.pipe_request(&build_session_advance_phase_request(
+            target_phase,
+            cert_chain,
+        ))?)
     }
 
     pub fn opaque_mint(
@@ -649,11 +1053,23 @@ impl WardlineClient {
         allow_fs_write: bool,
         ttl_secs: Option<u64>,
     ) -> Result<Value, ClientError> {
+        self.opaque_mint_with_cert(bytes, allowed_hosts, allow_fs_write, ttl_secs, None)
+    }
+
+    pub fn opaque_mint_with_cert(
+        &self,
+        bytes: &[u8],
+        allowed_hosts: &[&str],
+        allow_fs_write: bool,
+        ttl_secs: Option<u64>,
+        cert_chain: Option<&Value>,
+    ) -> Result<Value, ClientError> {
         unwrap_checked(self.pipe_request(&build_opaque_mint_request(
             bytes,
             allowed_hosts,
             allow_fs_write,
             ttl_secs,
+            cert_chain,
         ))?)
     }
 
@@ -662,7 +1078,15 @@ impl WardlineClient {
     }
 
     pub fn escrow_begin(&self, label: Option<&str>) -> Result<Value, ClientError> {
-        unwrap_checked(self.pipe_request(&build_escrow_begin_request(label))?)
+        self.escrow_begin_with_cert(label, None)
+    }
+
+    pub fn escrow_begin_with_cert(
+        &self,
+        label: Option<&str>,
+        cert_chain: Option<&Value>,
+    ) -> Result<Value, ClientError> {
+        unwrap_checked(self.pipe_request(&build_escrow_begin_request(label, cert_chain))?)
     }
 
     pub fn escrow_status(&self) -> Result<Value, ClientError> {
@@ -670,11 +1094,28 @@ impl WardlineClient {
     }
 
     pub fn escrow_commit(&self, approval_ticket_id: Option<Uuid>) -> Result<Value, ClientError> {
-        unwrap_checked(self.pipe_request(&build_escrow_commit_request(approval_ticket_id))?)
+        self.escrow_commit_with_cert(approval_ticket_id, None)
+    }
+
+    pub fn escrow_commit_with_cert(
+        &self,
+        approval_ticket_id: Option<Uuid>,
+        cert_chain: Option<&Value>,
+    ) -> Result<Value, ClientError> {
+        unwrap_checked(
+            self.pipe_request(&build_escrow_commit_request(approval_ticket_id, cert_chain))?,
+        )
     }
 
     pub fn escrow_rollback(&self) -> Result<Value, ClientError> {
-        unwrap_checked(self.pipe_request(&build_escrow_rollback_request())?)
+        self.escrow_rollback_with_cert(None)
+    }
+
+    pub fn escrow_rollback_with_cert(
+        &self,
+        cert_chain: Option<&Value>,
+    ) -> Result<Value, ClientError> {
+        unwrap_checked(self.pipe_request(&build_escrow_rollback_request(cert_chain))?)
     }
 
     pub fn run_tool_ipc(
@@ -721,7 +1162,14 @@ impl WardlineClient {
     }
 
     pub fn policy_reload(&self) -> Result<Value, ClientError> {
-        unwrap_checked(self.pipe_request(&build_policy_reload_request())?)
+        self.policy_reload_with_cert(None)
+    }
+
+    pub fn policy_reload_with_cert(
+        &self,
+        cert_chain: Option<&Value>,
+    ) -> Result<Value, ClientError> {
+        unwrap_checked(self.pipe_request(&build_policy_reload_request(cert_chain))?)
     }
 
     pub fn console_snapshot(&self, cert_chain: Option<&Value>) -> Result<Value, ClientError> {
@@ -856,7 +1304,7 @@ mod tests {
             serde_json::json!({"op": "capability_learn"})
         );
         assert_eq!(
-            build_fs_read_request("notes.txt", Some(128)),
+            build_fs_read_request("notes.txt", Some(128), None),
             serde_json::json!({
                 "op": "broker_file_read",
                 "path": "notes.txt",
@@ -864,7 +1312,7 @@ mod tests {
             })
         );
         assert_eq!(
-            build_fs_read_opaque_request("secret.txt", &["api.example.com"], true),
+            build_fs_read_opaque_request("secret.txt", &["api.example.com"], true, None, None),
             serde_json::json!({
                 "op": "broker_file_read",
                 "path": "secret.txt",
@@ -876,7 +1324,7 @@ mod tests {
 
         let tid = Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap();
         assert_eq!(
-            build_fs_write_request("out.txt", b"foobar", true, Some(tid)),
+            build_fs_write_request("out.txt", b"foobar", true, Some(tid), None),
             serde_json::json!({
                 "op": "broker_file_write",
                 "path": "out.txt",
@@ -891,11 +1339,11 @@ mod tests {
             serde_json::json!({"op": "provenance_status"})
         );
         assert_eq!(
-            build_session_advance_phase_request("run"),
+            build_session_advance_phase_request("run", None),
             serde_json::json!({"op": "session_advance_phase", "target_phase": "run"})
         );
         assert_eq!(
-            build_opaque_mint_request(b"secret", &["api.github.com"], false, Some(60)),
+            build_opaque_mint_request(b"secret", &["api.github.com"], false, Some(60), None),
             serde_json::json!({
                 "op": "opaque_mint",
                 "content_b64": "c2VjcmV0",
@@ -912,7 +1360,7 @@ mod tests {
             })
         );
         assert_eq!(
-            build_escrow_begin_request(Some("tx-1")),
+            build_escrow_begin_request(Some("tx-1"), None),
             serde_json::json!({"op": "escrow_begin", "label": "tx-1"})
         );
         assert_eq!(
@@ -920,14 +1368,14 @@ mod tests {
             serde_json::json!({"op": "escrow_status"})
         );
         assert_eq!(
-            build_escrow_commit_request(Some(tid)),
+            build_escrow_commit_request(Some(tid), None),
             serde_json::json!({
                 "op": "escrow_commit",
                 "approval_ticket_id": "11111111-1111-1111-1111-111111111111"
             })
         );
         assert_eq!(
-            build_escrow_rollback_request(),
+            build_escrow_rollback_request(None),
             serde_json::json!({"op": "escrow_rollback"})
         );
 
@@ -975,8 +1423,12 @@ mod tests {
             })
         );
         assert_eq!(
-            build_policy_reload_request(),
+            build_policy_reload_request(None),
             serde_json::json!({"op": "policy_reload"})
+        );
+        assert_eq!(
+            build_policy_reload_request(Some(&cert)),
+            serde_json::json!({"op": "policy_reload", "cert_chain": {"nodes": []}})
         );
         assert_eq!(
             build_console_snapshot_request(None),
@@ -1034,11 +1486,14 @@ mod tests {
             Err(ClientError::GuardError { .. })
         ));
         assert_eq!(
-            with_cert_chain(build_escrow_begin_request(Some("tx-2")), None),
+            with_cert_chain(build_escrow_begin_request(Some("tx-2"), None), None),
             serde_json::json!({"op": "escrow_begin", "label": "tx-2"})
         );
         assert_eq!(
-            WardlineClient::with_cert_chain(build_escrow_begin_request(Some("tx-2")), Some(&cert)),
+            WardlineClient::with_cert_chain(
+                build_escrow_begin_request(Some("tx-2"), None),
+                Some(&cert)
+            ),
             serde_json::json!({
                 "op": "escrow_begin",
                 "label": "tx-2",
@@ -1144,6 +1599,539 @@ mod tests {
             build_scoped_request("agent-2", scoped_val),
             Err(ClientError::GuardError { .. })
         ));
+    }
+
+    #[test]
+    fn default_endpoint_and_timeout_defaults() {
+        let def = default_pipe_name();
+        assert!(!def.is_empty(), "default_pipe_name must not be empty");
+        assert_ne!(
+            def, "/tmp/wardline_guard.sock",
+            "default_pipe_name must not use shared world-writable path"
+        );
+        validate_pipe_name(&def).expect("default_pipe_name must pass validate_pipe_name");
+        #[cfg(windows)]
+        assert_eq!(def, DEFAULT_PIPE_NAME);
+
+        assert_eq!(
+            default_unix_pipe_name_from(Some("/run/user/1000"), Some(1000)),
+            "/run/user/1000/wardline/guard.sock"
+        );
+        assert_eq!(
+            default_unix_pipe_name_from(Some("/run/user/1000/"), Some(1000)),
+            "/run/user/1000/wardline/guard.sock"
+        );
+        assert_eq!(
+            default_unix_pipe_name_from(Some("relative/dir"), Some(1000)),
+            "/tmp/wardline-1000/guard.sock"
+        );
+        assert_eq!(
+            default_unix_pipe_name_from(Some(""), Some(1000)),
+            "/tmp/wardline-1000/guard.sock"
+        );
+        assert_eq!(
+            default_unix_pipe_name_from(Some("   "), Some(1000)),
+            "/tmp/wardline-1000/guard.sock"
+        );
+        assert_eq!(
+            default_unix_pipe_name_from(Some("/run/user\0bad"), Some(1000)),
+            "/tmp/wardline-1000/guard.sock"
+        );
+        assert_eq!(
+            default_unix_pipe_name_from(None, Some(1000)),
+            "/tmp/wardline-1000/guard.sock"
+        );
+
+        let client = WardlineClient::default();
+        assert_eq!(client.timeout, Duration::from_secs(30));
+        assert_eq!(
+            WardlineClient::new("wardline", "p").timeout,
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            client.clone().with_timeout(Duration::from_secs(7)).timeout,
+            Duration::from_secs(7)
+        );
+        assert_eq!(
+            client.with_timeout(Duration::ZERO).timeout,
+            DEFAULT_IPC_TIMEOUT
+        );
+    }
+
+    #[test]
+    fn validate_pipe_name_rejects_unc_and_local_files() {
+        for ok in [
+            r"\\.\pipe\wardline_guard",
+            r"\\.\pipe\wardline-test_1.0",
+            r"\\.\pipe\A.B_C-9",
+        ] {
+            validate_windows_pipe_name(ok)
+                .unwrap_or_else(|e| panic!("expected valid Windows pipe '{ok}': {e}"));
+        }
+
+        for bad in [
+            "",
+            "\\\\.\\pipe\\",
+            r"\\evil.example\pipe\wardline_guard",
+            r"\\127.0.0.1\pipe\wardline_guard",
+            r"\\?\pipe\wardline_guard",
+            r"\\.\PIPE\wardline_guard",
+            r"\\.\pipe\sub\wardline_guard",
+            r"\\.\pipe\sub/wardline_guard",
+            r"\\.\pipe\..",
+            r"\\.\pipe\foo..bar",
+            r"\\.\pipe\.",
+            r"\\.\pipe\foo:bar",
+            "\\\\.\\pipe\\foo\0bar",
+            r"\\.\pipe\has space",
+            r"C:\Windows\Temp\overwrite.txt",
+            "relative_local_file.txt",
+        ] {
+            let Err(err) = validate_windows_pipe_name(bad) else {
+                panic!("expected Windows pipe '{bad}' to be rejected");
+            };
+            assert!(
+                matches!(err, ClientError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::InvalidInput),
+                "expected InvalidInput for '{bad}', got {err:?}"
+            );
+        }
+
+        for ok in [
+            "/tmp/wardline-1000/guard.sock",
+            "/run/user/1000/wardline/guard.sock",
+        ] {
+            validate_unix_pipe_name(ok)
+                .unwrap_or_else(|e| panic!("expected valid Unix socket path '{ok}': {e}"));
+        }
+        for bad in ["", "/tmp/bad\0.sock"] {
+            let Err(err) = validate_unix_pipe_name(bad) else {
+                panic!("expected Unix socket path '{bad}' to be rejected");
+            };
+            assert!(
+                matches!(err, ClientError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::InvalidInput),
+                "expected InvalidInput for '{bad}', got {err:?}"
+            );
+        }
+
+        // Empty pipe name is rejected before any I/O on all OSes.
+        let empty_err = WardlineClient::new("wardline", "")
+            .health()
+            .expect_err("expected empty pipe_name to be rejected");
+        assert!(matches!(
+            empty_err,
+            ClientError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::InvalidInput
+        ));
+
+        #[cfg(windows)]
+        {
+            let probe = std::env::temp_dir().join(format!(
+                "wardline_must_not_create_{}.txt",
+                Uuid::new_v4().simple()
+            ));
+            let err = WardlineClient::new("wardline", probe.to_string_lossy().into_owned())
+                .health()
+                .expect_err("expected local file path to be rejected on Windows");
+            assert!(matches!(
+                err,
+                ClientError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::InvalidInput
+            ));
+            assert!(!probe.exists(), "rejected path must not be created");
+
+            let unc_err = WardlineClient::new("wardline", r"\\evil.example\pipe\wardline_guard")
+                .health()
+                .expect_err("expected UNC path to be rejected on Windows");
+            assert!(matches!(
+                unc_err,
+                ClientError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::InvalidInput
+            ));
+        }
+    }
+
+    #[test]
+    fn cert_chain_and_max_bytes_protocol_parity() {
+        let cert = serde_json::json!({"nodes": [{"id": "n1"}]});
+        let tid = Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap();
+
+        assert_eq!(
+            build_policy_reload_request(Some(&cert)),
+            serde_json::json!({"op": "policy_reload", "cert_chain": cert})
+        );
+        assert_eq!(
+            build_escrow_rollback_request(Some(&cert)),
+            serde_json::json!({"op": "escrow_rollback", "cert_chain": cert})
+        );
+        assert_eq!(
+            build_session_advance_phase_request("run", Some(&cert)),
+            serde_json::json!({
+                "op": "session_advance_phase",
+                "target_phase": "run",
+                "cert_chain": cert
+            })
+        );
+        assert_eq!(
+            build_fs_read_request("notes.txt", Some(128), Some(&cert)),
+            serde_json::json!({
+                "op": "broker_file_read",
+                "path": "notes.txt",
+                "max_bytes": 128,
+                "cert_chain": cert
+            })
+        );
+        assert_eq!(
+            build_fs_read_opaque_request(
+                "secret.txt",
+                &["api.example.com"],
+                false,
+                Some(256),
+                Some(&cert),
+            ),
+            serde_json::json!({
+                "op": "broker_file_read",
+                "path": "secret.txt",
+                "as_opaque_handle": true,
+                "allowed_hosts": ["api.example.com"],
+                "allow_fs_write": false,
+                "max_bytes": 256,
+                "cert_chain": cert
+            })
+        );
+        assert_eq!(
+            build_fs_write_request("out.txt", b"foobar", false, Some(tid), Some(&cert)),
+            serde_json::json!({
+                "op": "broker_file_write",
+                "path": "out.txt",
+                "content_b64": "Zm9vYmFy",
+                "append": false,
+                "approval_ticket_id": "11111111-1111-1111-1111-111111111111",
+                "cert_chain": cert
+            })
+        );
+        assert_eq!(
+            build_opaque_mint_request(b"secret", &["api.github.com"], true, Some(60), Some(&cert)),
+            serde_json::json!({
+                "op": "opaque_mint",
+                "content_b64": "c2VjcmV0",
+                "allowed_hosts": ["api.github.com"],
+                "allow_fs_write": true,
+                "ttl_secs": 60,
+                "cert_chain": cert
+            })
+        );
+        assert_eq!(
+            build_escrow_begin_request(Some("tx-1"), Some(&cert)),
+            serde_json::json!({
+                "op": "escrow_begin",
+                "label": "tx-1",
+                "cert_chain": cert
+            })
+        );
+        assert_eq!(
+            build_escrow_commit_request(Some(tid), Some(&cert)),
+            serde_json::json!({
+                "op": "escrow_commit",
+                "approval_ticket_id": "11111111-1111-1111-1111-111111111111",
+                "cert_chain": cert
+            })
+        );
+
+        let rollback_bare = GuardRequest::EscrowRollback { cert_chain: None };
+        assert_eq!(
+            serde_json::to_value(&rollback_bare).unwrap(),
+            serde_json::json!({"op": "escrow_rollback"})
+        );
+        let rollback_cert = GuardRequest::EscrowRollback {
+            cert_chain: Some(cert.clone()),
+        };
+        let rollback_val = serde_json::to_value(&rollback_cert).unwrap();
+        assert_eq!(rollback_val, build_escrow_rollback_request(Some(&cert)));
+        assert_eq!(
+            serde_json::from_value::<GuardRequest>(rollback_val).unwrap(),
+            rollback_cert
+        );
+
+        let read_req = GuardRequest::BrokerFileRead {
+            path: "secret.txt".to_string(),
+            max_bytes: Some(256),
+            as_opaque_handle: true,
+            allowed_hosts: vec!["api.example.com".to_string()],
+            allow_fs_write: Some(false),
+            cert_chain: Some(cert.clone()),
+        };
+        let read_val = serde_json::to_value(&read_req).unwrap();
+        assert_eq!(
+            read_val,
+            build_fs_read_opaque_request(
+                "secret.txt",
+                &["api.example.com"],
+                false,
+                Some(256),
+                Some(&cert),
+            )
+        );
+        assert_eq!(
+            serde_json::from_value::<GuardRequest>(read_val).unwrap(),
+            read_req
+        );
+    }
+
+    #[test]
+    fn run_json_cli_fails_closed_on_corrupt_stdout() {
+        assert!(matches!(
+            parse_json_cli_output(true, Some(0), b"not-json", b""),
+            Err(ClientError::Json(_))
+        ));
+        assert!(matches!(
+            parse_json_cli_output(true, Some(0), b"{\"truncated\":", b""),
+            Err(ClientError::Json(_))
+        ));
+        assert!(matches!(
+            parse_json_cli_output(true, Some(0), b"   \n", b""),
+            Err(ClientError::Json(_))
+        ));
+        assert_eq!(
+            parse_json_cli_output(true, Some(0), b"", b"").unwrap(),
+            serde_json::json!({})
+        );
+        assert_eq!(
+            parse_json_cli_output(true, Some(0), b"{\"ok\":true}", b"").unwrap(),
+            serde_json::json!({"ok": true})
+        );
+        assert_eq!(
+            parse_json_cli_output(
+                false,
+                Some(EXIT_APPROVAL_REQUIRED),
+                b"{\"ticket_id\":\"t1\"}",
+                b""
+            )
+            .unwrap(),
+            serde_json::json!({"ticket_id": "t1"})
+        );
+        assert!(matches!(
+            parse_json_cli_output(false, Some(EXIT_APPROVAL_REQUIRED), b"corrupt", b"need ok"),
+            Err(ClientError::CliExit {
+                code: EXIT_APPROVAL_REQUIRED,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_json_cli_output(false, Some(1), b"{\"ok\":true}", b"failed"),
+            Err(ClientError::CliExit { code: 1, .. })
+        ));
+
+        #[cfg(windows)]
+        let live_err = WardlineClient::new("cmd", DEFAULT_PIPE_NAME)
+            .run_json_cli(&["/C", "echo", "not-valid-json"])
+            .expect_err("expected corrupt stdout on exit 0 to fail with Json error");
+        #[cfg(unix)]
+        let live_err = WardlineClient::new("sh", default_pipe_name())
+            .run_json_cli(&["-c", "printf 'not-valid-json'"])
+            .expect_err("expected corrupt stdout on exit 0 to fail with Json error");
+        #[cfg(any(windows, unix))]
+        assert!(
+            matches!(live_err, ClientError::Json(_)),
+            "expected ClientError::Json, got {live_err:?}"
+        );
+    }
+
+    #[test]
+    fn connect_retry_handles_would_block_and_interrupted() {
+        assert!(is_unix_connect_retryable(&std::io::Error::from(
+            std::io::ErrorKind::WouldBlock
+        )));
+        assert!(is_unix_connect_retryable(&std::io::Error::from(
+            std::io::ErrorKind::Interrupted
+        )));
+        assert!(!is_unix_connect_retryable(&std::io::Error::from(
+            std::io::ErrorKind::ConnectionRefused
+        )));
+        assert!(!is_unix_connect_retryable(&std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        )));
+
+        assert!(is_win_pipe_busy(&std::io::Error::from_raw_os_error(
+            WIN_ERROR_PIPE_BUSY
+        )));
+        assert!(is_win_pipe_busy(&std::io::Error::from(
+            std::io::ErrorKind::WouldBlock
+        )));
+        assert!(!is_win_pipe_busy(&std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        )));
+
+        let mut attempts = 0usize;
+        let conn = connect_with_retry(
+            Duration::from_secs(2),
+            || {
+                attempts += 1;
+                match attempts {
+                    1 | 2 => Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+                    3 => Err(std::io::Error::from(std::io::ErrorKind::Interrupted)),
+                    _ => Ok("connected"),
+                }
+            },
+            is_unix_connect_retryable,
+            "unix socket busy after retries",
+        )
+        .expect("retry loop should recover from WouldBlock/Interrupted");
+        assert_eq!(conn, "connected");
+        assert_eq!(attempts, 4);
+
+        let mut refused_attempts = 0usize;
+        let refused = connect_with_retry::<(), _, _>(
+            Duration::from_secs(2),
+            || {
+                refused_attempts += 1;
+                Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
+            },
+            is_unix_connect_retryable,
+            "unix socket busy after retries",
+        )
+        .expect_err("ConnectionRefused must fail immediately without retry");
+        assert_eq!(refused_attempts, 1);
+        assert!(matches!(
+            refused,
+            ClientError::Io(ref e) if e.kind() == std::io::ErrorKind::ConnectionRefused
+        ));
+
+        let timed_out = connect_with_retry::<(), _, _>(
+            Duration::from_millis(60),
+            || Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+            is_unix_connect_retryable,
+            "unix socket busy after retries",
+        )
+        .expect_err("continuous WouldBlock must time out");
+        assert!(matches!(
+            timed_out,
+            ClientError::Io(ref e) if e.kind() == std::io::ErrorKind::TimedOut
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_verification_and_timeout_roundtrip() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        use std::os::unix::net::UnixListener;
+
+        struct CleanupDir(std::path::PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let short_id = (Uuid::new_v4().as_u128() & 0xffff_ffff) as u32;
+        let dir = std::path::PathBuf::from("/tmp")
+            .join(format!("wl-rs-{}-{short_id:08x}", std::process::id()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .expect("create short unix test dir");
+        let _cleanup = CleanupDir(dir.clone());
+
+        let sock_path = dir.join("guard.sock");
+        let sock_str = sock_path.to_string_lossy().into_owned();
+        let listener = UnixListener::bind(&sock_path).expect("bind unix socket");
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod 0600");
+
+        // 1. Valid 0o600 socket owned by current EUID succeeds.
+        let srv_listener = listener.try_clone().expect("clone listener");
+        let srv = thread::spawn(move || {
+            let (mut stream, _) = srv_listener.accept().expect("accept");
+            let mut hdr = [0u8; 4];
+            stream.read_exact(&mut hdr).expect("read hdr");
+            let len = u32::from_le_bytes(hdr) as usize;
+            let mut body = vec![0u8; len];
+            stream.read_exact(&mut body).expect("read body");
+            let resp = encode_ipc_frame(&GuardResponse::Ok {
+                payload: serde_json::json!({"pong": true}),
+            })
+            .expect("encode resp");
+            stream.write_all(&resp).expect("write resp");
+            stream.flush().expect("flush resp");
+        });
+
+        let client = WardlineClient::new("wardline", &sock_str);
+        let pong = client.health().expect("health against valid 0600 socket");
+        assert_eq!(pong, serde_json::json!({"pong": true}));
+        srv.join().expect("server thread");
+
+        // 2. Group/world-accessible socket (0o644) must fail closed.
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod 0644");
+        let wide_err = client
+            .health()
+            .expect_err("expected 0644 socket to be rejected");
+        assert!(matches!(
+            wide_err,
+            ClientError::Io(ref e) if e.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
+            .expect("restore chmod 0600");
+
+        // 3. Symlink to a valid socket must fail closed.
+        let sym_path = dir.join("link.sock");
+        std::os::unix::fs::symlink(&sock_path, &sym_path).expect("symlink");
+        let sym_err = WardlineClient::new("wardline", sym_path.to_string_lossy().into_owned())
+            .health()
+            .expect_err("expected symlink socket to be rejected");
+        assert!(matches!(
+            sym_err,
+            ClientError::Io(ref e) if e.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+
+        // 4. Regular file at socket path must fail closed without altering content.
+        let reg_path = dir.join("regular.txt");
+        std::fs::write(&reg_path, b"precious").expect("write regular file");
+        let reg_err = WardlineClient::new("wardline", reg_path.to_string_lossy().into_owned())
+            .health()
+            .expect_err("expected regular file to be rejected");
+        assert!(matches!(
+            reg_err,
+            ClientError::Io(ref e) if e.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+        assert_eq!(std::fs::read(&reg_path).unwrap(), b"precious");
+
+        // 5. Windows-style \\ path on Unix must never fall through to OpenOptions::open.
+        let win_style = r"\\.\pipe\wardline_must_not_open";
+        let win_err = WardlineClient::new("wardline", win_style)
+            .health()
+            .expect_err("expected Windows pipe path to fail on Unix");
+        assert!(matches!(win_err, ClientError::Io(_)));
+        assert!(!std::path::Path::new(win_style).exists());
+
+        // 6. Configured timeout bounds stalled reads on UnixStream.
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let stall_listener = listener.try_clone().expect("clone stall listener");
+        let stall_srv = thread::spawn(move || {
+            if let Ok((_conn, _)) = stall_listener.accept() {
+                let _ = stop_rx.recv_timeout(Duration::from_secs(5));
+            }
+        });
+        let timeout_client =
+            WardlineClient::new("wardline", &sock_str).with_timeout(Duration::from_millis(120));
+        let started = Instant::now();
+        let timeout_err = timeout_client
+            .health()
+            .expect_err("expected stalled server to time out");
+        let _ = stop_tx.send(());
+        stall_srv.join().expect("stall server thread");
+        assert!(
+            matches!(
+                timeout_err,
+                ClientError::Io(ref e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    )
+            ),
+            "expected WouldBlock/TimedOut error, got {timeout_err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timeout took too long: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

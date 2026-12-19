@@ -73,6 +73,12 @@ pub struct IntegrateArgs {
     /// Optional path to write the generated JSON configuration (defaults to stdout preview without mutating host configs).
     #[arg(long)]
     pub write: Option<PathBuf>,
+    /// Overwrite an existing configuration file at --write (mutually exclusive with --merge).
+    #[arg(long, default_value_t = false, conflicts_with = "merge")]
+    pub force: bool,
+    /// Deep-merge Wardline entries into an existing JSON config at --write without clobbering unrelated settings.
+    #[arg(long, default_value_t = false, conflicts_with = "force")]
+    pub merge: bool,
     /// Emit structured JSON output including metadata, setup commands, and validated config JSON.
     #[arg(long, default_value_t = false)]
     pub json: bool,
@@ -92,6 +98,8 @@ pub struct IntegrationBundle {
     pub notes: Vec<String>,
 }
 
+const MAX_MERGE_CONFIG_BYTES: u64 = 16 * 1024 * 1024;
+
 fn validate_clean_field(label: &str, value: &str) -> Result<()> {
     if value.trim().is_empty() {
         bail!("{label} must not be empty");
@@ -102,16 +110,69 @@ fn validate_clean_field(label: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-fn shell_quote(raw: &str) -> String {
+fn is_windows_style_path(raw: &str) -> bool {
+    raw.contains('\\')
+        || (raw.len() >= 2 && raw.as_bytes()[0].is_ascii_alphabetic() && raw.as_bytes()[1] == b':')
+}
+
+fn shell_quote_windows(raw: &str) -> Result<String> {
+    if raw.contains(['\0', '\r', '\n']) {
+        bail!("Windows shell argument must not contain NUL or newline characters");
+    }
+    if let Some(bad) = raw
+        .chars()
+        .find(|c| matches!(c, '&' | '|' | '<' | '>' | '^' | '%' | '!' | '"' | '$' | '`'))
+    {
+        bail!("refusing to quote Windows shell argument containing unsafe metacharacter '{bad}'");
+    }
+    if raw.ends_with('\\') {
+        bail!("refusing to double-quote Windows shell argument ending with a trailing backslash");
+    }
+    if raw.is_empty() {
+        return Ok("\"\"".to_string());
+    }
+    Ok(format!("\"{raw}\""))
+}
+
+#[cfg(any(not(windows), test))]
+fn shell_quote_posix(raw: &str) -> Result<String> {
+    if raw.contains(['\0', '\r', '\n']) {
+        bail!("POSIX shell argument must not contain NUL or newline characters");
+    }
     if !raw.is_empty()
         && raw.bytes().all(|b| {
             b.is_ascii_alphanumeric()
                 || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'@' | b'=' | b'+')
         })
     {
-        return raw.to_string();
+        return Ok(raw.to_string());
     }
-    format!("'{}'", raw.replace('\'', r"'\''"))
+    Ok(format!("'{}'", raw.replace('\'', r"'\''")))
+}
+
+fn shell_quote(raw: &str) -> Result<String> {
+    if raw.contains(['\0', '\r', '\n']) {
+        bail!("shell argument must not contain NUL or newline characters");
+    }
+    if !raw.is_empty()
+        && raw.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'@' | b'=' | b'+')
+        })
+    {
+        return Ok(raw.to_string());
+    }
+    if is_windows_style_path(raw) {
+        return shell_quote_windows(raw);
+    }
+    #[cfg(windows)]
+    {
+        shell_quote_windows(raw)
+    }
+    #[cfg(not(windows))]
+    {
+        shell_quote_posix(raw)
+    }
 }
 
 /// Constructs and validates the drop-in JSON integration payload for `target`.
@@ -126,18 +187,15 @@ pub fn build_integration_bundle(
     validate_clean_field("pipe", pipe)?;
     validate_clean_field("wardline_bin", wardline_bin)?;
 
-    let bin_q = shell_quote(wardline_bin);
-    let pol_q = shell_quote(&policy_str);
-    let pipe_q = shell_quote(pipe);
+    let bin_q = shell_quote(wardline_bin)?;
+    let pol_q = shell_quote(&policy_str)?;
+    let pipe_q = shell_quote(pipe)?;
 
     let (raw_config, setup_commands, notes) = match target {
         IntegrateTarget::ClaudeCode => {
-            let bash_hook = format!(
-                "{bin_q} run --policy {pol_q} --dry-run -- \"$CLAUDE_TOOL_INPUT_COMMAND\" || exit 2"
-            );
-            let net_hook = format!(
-                "{bin_q} check-net --policy {pol_q} -- \"$CLAUDE_TOOL_INPUT_URL\" || exit 2"
-            );
+            let bash_hook = format!("{bin_q} hook pre-tool-use --policy {pol_q} --tool bash");
+            let write_hook = format!("{bin_q} hook pre-tool-use --policy {pol_q} --tool write");
+            let net_hook = format!("{bin_q} hook pre-tool-use --policy {pol_q} --tool webfetch");
             let cfg = json!({
                 "hooks": {
                     "PreToolUse": [
@@ -147,6 +205,15 @@ pub fn build_integration_bundle(
                                 {
                                     "type": "command",
                                     "command": bash_hook
+                                }
+                            ]
+                        },
+                        {
+                            "matcher": "Write|Edit",
+                            "hooks": [
+                                {
+                                    "type": "command",
+                                    "command": write_hook
                                 }
                             ]
                         },
@@ -173,9 +240,9 @@ pub fn build_integration_bundle(
                 format!("{bin_q} console --pipe {pipe_q}"),
             ];
             let notes = vec![
-                "PreToolUse hooks fail closed with exit code 2 whenever Wardline denies an executable or destination URL.".to_string(),
-                "When Wardline returns exit code 3 (approval required), grant the ticket via `wardline approve grant --ticket <uuid>`.".to_string(),
-                "Merge `hooks` into `.claude/settings.json` and `mcpServers` into `.mcp.json` or Claude Code settings.".to_string(),
+                "PreToolUse hooks invoke `wardline hook pre-tool-use` directly without shell variable interpolation; Wardline reads `CLAUDE_TOOL_INPUT_*` in Rust and exits with code 2 on policy denial.".to_string(),
+                "Enforces Bash (`--tool bash`), Write/Edit (`--tool write`), and WebFetch (`--tool webfetch`) actions before execution.".to_string(),
+                "Use `--merge` when writing to an existing `.claude/settings.json` so unrelated settings and custom hooks are preserved.".to_string(),
             ];
             (cfg, cmds, notes)
         }
@@ -284,21 +351,31 @@ pub fn build_integration_bundle(
                 },
                 "proxy": {
                     "command": wardline_bin,
-                    "args": ["proxy", "--policy", &policy_str, "--bind", "127.0.0.1:8787"],
+                    "args": [
+                        "proxy",
+                        "--policy",
+                        &policy_str,
+                        "--bind",
+                        "127.0.0.1:8787",
+                        "--token-env",
+                        "WARDLINE_PROXY_TOKEN"
+                    ],
                     "env": {
-                        "HTTP_PROXY": "http://127.0.0.1:8787",
-                        "HTTPS_PROXY": "http://127.0.0.1:8787",
+                        "HTTP_PROXY": "http://wardline:${WARDLINE_PROXY_TOKEN}@127.0.0.1:8787",
+                        "HTTPS_PROXY": "http://wardline:${WARDLINE_PROXY_TOKEN}@127.0.0.1:8787",
                         "NO_PROXY": "localhost,127.0.0.1"
                     }
                 }
             });
             let cmds = vec![
                 format!("{bin_q} guard-serve --policy {pol_q} --pipe {pipe_q}"),
-                format!("{bin_q} proxy --policy {pol_q} --bind 127.0.0.1:8787"),
+                format!(
+                    "{bin_q} proxy --policy {pol_q} --bind 127.0.0.1:8787 --token-env WARDLINE_PROXY_TOKEN"
+                ),
             ];
             let notes = vec![
-                "Pairs the zero-secret Wardline MCP bridge with the transparent `wardline proxy` for SSRF-pinned HTTPS egress and secret scrubbing.".to_string(),
-                "Export the bearer-authenticated `HTTP_PROXY` and `HTTPS_PROXY` URLs printed by `wardline proxy` in the Codex CLI shell.".to_string(),
+                "Pairs the zero-secret Wardline MCP bridge with the authenticated `wardline proxy` for SSRF-pinned HTTPS egress and secret scrubbing.".to_string(),
+                "Export a high-entropy `WARDLINE_PROXY_TOKEN` environment variable before starting `wardline proxy --token-env WARDLINE_PROXY_TOKEN` and Codex so proxy requests authenticate instead of failing with HTTP 407.".to_string(),
             ];
             (cfg, cmds, notes)
         }
@@ -329,32 +406,229 @@ pub fn build_integration_bundle(
     Ok((bundle, pretty_config))
 }
 
-fn write_config_safely(path: &Path, json_text: &str) -> Result<()> {
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            bail!(
-                "refusing to write integration config to symlink '{}'",
-                path.display()
-            );
+fn read_existing_json_file_no_follow(path: &Path) -> Result<Value> {
+    use std::io::Read as _;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(crate::init::unix_open_nofollow_cloexec_flags());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+
+    let file = opts
+        .open(path)
+        .with_context(|| format!("opening existing integration config '{}'", path.display()))?;
+    let meta = file.metadata().with_context(|| {
+        format!(
+            "inspecting existing integration config '{}'",
+            path.display()
+        )
+    })?;
+    if crate::init::is_reparse_or_symlink(&meta) {
+        bail!(
+            "refusing to read integration config from symlink or reparse point '{}'",
+            path.display()
+        );
+    }
+    if !meta.is_file() {
+        bail!(
+            "integration config target '{}' is not a regular file",
+            path.display()
+        );
+    }
+    if meta.len() > MAX_MERGE_CONFIG_BYTES {
+        bail!(
+            "existing integration config '{}' exceeds maximum supported size ({} bytes)",
+            path.display(),
+            MAX_MERGE_CONFIG_BYTES
+        );
+    }
+    let mut raw = String::new();
+    file.take(MAX_MERGE_CONFIG_BYTES + 1)
+        .read_to_string(&mut raw)
+        .with_context(|| format!("reading existing integration config '{}'", path.display()))?;
+    if raw.len() as u64 > MAX_MERGE_CONFIG_BYTES {
+        bail!(
+            "existing integration config '{}' exceeds maximum supported size ({} bytes)",
+            path.display(),
+            MAX_MERGE_CONFIG_BYTES
+        );
+    }
+    let parsed: Value = serde_json::from_str(&raw).with_context(|| {
+        format!(
+            "existing integration config '{}' contains malformed JSON (refusing to overwrite; fix JSON or pass --force)",
+            path.display()
+        )
+    })?;
+    if !parsed.is_object() {
+        bail!(
+            "existing integration config '{}' root must be a JSON object (refusing to merge)",
+            path.display()
+        );
+    }
+    Ok(parsed)
+}
+
+fn is_wardline_pre_tool_use_entry(entry: &Value) -> bool {
+    let Some(hooks) = entry.get("hooks").and_then(Value::as_array) else {
+        return false;
+    };
+    !hooks.is_empty()
+        && hooks.iter().all(|h| {
+            h.get("type").and_then(Value::as_str) == Some("command")
+                && h.get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(|cmd| cmd.contains(" hook pre-tool-use "))
+        })
+}
+
+fn merge_named_server_entry(
+    root: &mut serde_json::Map<String, Value>,
+    section_key: &str,
+    entry_key: &str,
+    generated: &Value,
+) -> Result<()> {
+    let Some(gen_entry) = generated
+        .get(section_key)
+        .and_then(Value::as_object)
+        .and_then(|m| m.get(entry_key))
+    else {
+        bail!("internal error: generated config missing '{section_key}.{entry_key}'");
+    };
+    let section = root
+        .entry(section_key.to_string())
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    let Some(section_obj) = section.as_object_mut() else {
+        bail!("existing config field '{section_key}' must be a JSON object");
+    };
+    section_obj.insert(entry_key.to_string(), gen_entry.clone());
+    Ok(())
+}
+
+fn merge_integration_config(
+    target: IntegrateTarget,
+    existing: Value,
+    generated: &Value,
+) -> Result<Value> {
+    let mut root = match existing {
+        Value::Object(map) => map,
+        _ => bail!("existing integration config root must be a JSON object"),
+    };
+
+    match target {
+        IntegrateTarget::ClaudeCode => {
+            let gen_pre_tool_use = generated
+                .get("hooks")
+                .and_then(|h| h.get("PreToolUse"))
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "internal error: generated Claude Code config missing hooks.PreToolUse"
+                    )
+                })?;
+
+            let hooks_val = root
+                .entry("hooks".to_string())
+                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+            let Some(hooks_obj) = hooks_val.as_object_mut() else {
+                bail!("existing config field 'hooks' must be a JSON object");
+            };
+            let pre_val = hooks_obj
+                .entry("PreToolUse".to_string())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            let Some(pre_arr) = pre_val.as_array_mut() else {
+                bail!("existing config field 'hooks.PreToolUse' must be a JSON array");
+            };
+            pre_arr.retain(|entry| !is_wardline_pre_tool_use_entry(entry));
+            pre_arr.extend(gen_pre_tool_use.iter().cloned());
+
+            merge_named_server_entry(&mut root, "mcpServers", "wardline", generated)?;
         }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            const FILE_ATTRIBUTE_REPARSE_POINT_U32: u32 = 0x0400;
-            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT_U32) != 0 {
+        IntegrateTarget::Cursor | IntegrateTarget::Windsurf => {
+            merge_named_server_entry(&mut root, "mcpServers", "wardline", generated)?;
+        }
+        IntegrateTarget::Vscode => {
+            merge_named_server_entry(&mut root, "servers", "wardline", generated)?;
+        }
+        IntegrateTarget::Codex => {
+            merge_named_server_entry(&mut root, "mcpServers", "wardline", generated)?;
+            if let Some(gen_proxy) = generated.get("proxy") {
+                root.insert("proxy".to_string(), gen_proxy.clone());
+            }
+        }
+    }
+
+    Ok(Value::Object(root))
+}
+
+fn write_config_safely(
+    path: &Path,
+    target: IntegrateTarget,
+    generated: &Value,
+    pretty_generated: &str,
+    force: bool,
+    merge: bool,
+) -> Result<(Value, String)> {
+    if force && merge {
+        bail!("--force and --merge are mutually exclusive");
+    }
+
+    crate::init::check_no_symlink_ancestors(path)?;
+
+    let existing = match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if crate::init::is_reparse_or_symlink(&meta) {
                 bail!(
-                    "refusing to write integration config to reparse point '{}'",
+                    "refusing to write integration config to symlink or reparse point '{}'",
                     path.display()
                 );
             }
+            if meta.is_dir() {
+                bail!(
+                    "integration config target '{}' is a directory",
+                    path.display()
+                );
+            }
+            if !meta.is_file() {
+                bail!(
+                    "integration config target '{}' is not a regular file",
+                    path.display()
+                );
+            }
+            true
         }
-        if meta.is_dir() {
-            bail!(
-                "integration config target '{}' is a directory",
-                path.display()
-            );
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!("inspecting integration config target '{}'", path.display())
+            });
         }
+    };
+
+    if existing && !force && !merge {
+        bail!(
+            "integration config '{}' already exists; pass --merge to merge Wardline entries or --force to overwrite",
+            path.display()
+        );
     }
+
+    let (final_val, final_pretty) = if existing && merge {
+        let existing_val = read_existing_json_file_no_follow(path)?;
+        let merged = merge_integration_config(target, existing_val, generated)?;
+        let merged_pretty =
+            serde_json::to_string_pretty(&merged).context("serializing merged integration JSON")?;
+        (merged, merged_pretty)
+    } else {
+        (generated.clone(), pretty_generated.to_string())
+    };
 
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -362,9 +636,12 @@ fn write_config_safely(path: &Path, json_text: &str) -> Result<()> {
                 .with_context(|| format!("creating parent directory '{}'", parent.display()))?;
         }
     }
-    std::fs::write(path, format!("{json_text}\n"))
-        .with_context(|| format!("writing integration config '{}'", path.display()))?;
-    Ok(())
+    crate::init::check_no_symlink_ancestors(path)?;
+
+    let payload = format!("{final_pretty}\n");
+    wardline_vault::write_secret_file_owner_only(path, payload.as_bytes())
+        .with_context(|| format!("atomically writing integration config '{}'", path.display()))?;
+    Ok((final_val, final_pretty))
 }
 
 /// Runs `wardline integrate`: generates, validates, and prints (or optionally writes) a drop-in
@@ -375,11 +652,20 @@ pub fn run_integrate(args: IntegrateArgs) -> Result<()> {
         .or(args.agent)
         .ok_or_else(|| anyhow::anyhow!("must specify an integration target (e.g. claude-code, cursor, vscode, windsurf, codex)"))?;
 
-    let (mut bundle, pretty_config) =
+    let (mut bundle, mut pretty_config) =
         build_integration_bundle(target, &args.policy, &args.pipe, &args.wardline_bin)?;
 
     if let Some(dest) = args.write {
-        write_config_safely(&dest, &pretty_config)?;
+        let (saved_val, saved_pretty) = write_config_safely(
+            &dest,
+            target,
+            &bundle.config,
+            &pretty_config,
+            args.force,
+            args.merge,
+        )?;
+        bundle.config = saved_val;
+        pretty_config = saved_pretty;
         bundle.written_path = Some(dest);
     }
 
@@ -440,7 +726,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_code_integration_contains_pre_tool_use_fail_closed_exit_2() {
+    fn claude_code_integration_uses_hardened_pre_tool_use_hooks_without_shell_interpolation() {
         let (bundle, raw) = build_integration_bundle(
             IntegrateTarget::ClaudeCode,
             Path::new("C:\\policies\\prod.toml"),
@@ -449,10 +735,31 @@ mod tests {
         )
         .unwrap();
         let hooks = bundle.config["hooks"]["PreToolUse"].as_array().unwrap();
-        assert_eq!(hooks.len(), 2);
-        assert!(raw.contains("exit 2"));
-        assert!(raw.contains("--dry-run"));
-        assert!(raw.contains("check-net"));
+        assert_eq!(hooks.len(), 3);
+
+        let bash_cmd = hooks[0]["hooks"][0]["command"].as_str().unwrap();
+        let write_cmd = hooks[1]["hooks"][0]["command"].as_str().unwrap();
+        let net_cmd = hooks[2]["hooks"][0]["command"].as_str().unwrap();
+
+        assert_eq!(hooks[0]["matcher"], "Bash");
+        assert_eq!(hooks[1]["matcher"], "Write|Edit");
+        assert_eq!(hooks[2]["matcher"], "WebFetch");
+
+        assert_eq!(
+            bash_cmd,
+            r#"wardline hook pre-tool-use --policy "C:\policies\prod.toml" --tool bash"#
+        );
+        assert_eq!(
+            write_cmd,
+            r#"wardline hook pre-tool-use --policy "C:\policies\prod.toml" --tool write"#
+        );
+        assert_eq!(
+            net_cmd,
+            r#"wardline hook pre-tool-use --policy "C:\policies\prod.toml" --tool webfetch"#
+        );
+        assert!(!raw.contains("CLAUDE_TOOL_INPUT"));
+        assert!(!raw.contains("--dry-run"));
+        assert!(!raw.contains("check-net"));
         assert_eq!(
             bundle.config["mcpServers"]["wardline"]["command"],
             "wardline"
@@ -479,8 +786,19 @@ mod tests {
         .unwrap();
         assert_eq!(
             codex.config["proxy"]["env"]["HTTP_PROXY"],
-            "http://127.0.0.1:8787"
+            "http://wardline:${WARDLINE_PROXY_TOKEN}@127.0.0.1:8787"
         );
+        assert_eq!(
+            codex.config["proxy"]["env"]["HTTPS_PROXY"],
+            "http://wardline:${WARDLINE_PROXY_TOKEN}@127.0.0.1:8787"
+        );
+        let proxy_args = codex.config["proxy"]["args"].as_array().unwrap();
+        assert!(proxy_args.iter().any(|a| a == "--token-env"));
+        assert!(proxy_args.iter().any(|a| a == "WARDLINE_PROXY_TOKEN"));
+        assert!(codex
+            .setup_commands
+            .iter()
+            .any(|c| c.contains("--token-env WARDLINE_PROXY_TOKEN")));
         assert_eq!(
             codex.config["mcpServers"]["wardline"]["command"],
             "wardline"
@@ -488,62 +806,392 @@ mod tests {
     }
 
     #[test]
-    fn f1_shell_quote_uses_posix_single_quotes_and_excludes_backslash() {
+    fn s5b_h5_shell_quote_is_cross_os_safe_and_rejects_cmd_metachars() {
         assert_eq!(
-            shell_quote("schemas/wardline.v1.toml"),
+            shell_quote("schemas/wardline.v1.toml").unwrap(),
             "schemas/wardline.v1.toml"
         );
         assert_eq!(
-            shell_quote("user@host:8080/a+b=1_2-3.toml"),
+            shell_quote("user@host:8080/a+b=1_2-3.toml").unwrap(),
             "user@host:8080/a+b=1_2-3.toml"
         );
-        assert_eq!(shell_quote(""), "''");
+
+        // Windows / backslash paths use double quotes instead of literal POSIX single quotes.
         assert_eq!(
-            shell_quote(r"C:\policies\prod.toml"),
-            r"'C:\policies\prod.toml'"
+            shell_quote(r"C:\policies\prod.toml").unwrap(),
+            r#""C:\policies\prod.toml""#
         );
-        assert_eq!(shell_quote("/tmp/$(id)/p.toml"), "'/tmp/$(id)/p.toml'");
         assert_eq!(
-            shell_quote("/tmp/`whoami`/p.toml"),
+            shell_quote(r"C:\Program Files\Wardline\wardline.exe").unwrap(),
+            r#""C:\Program Files\Wardline\wardline.exe""#
+        );
+        assert_eq!(
+            shell_quote_windows(r"\\.\pipe\wardline_guard").unwrap(),
+            r#""\\.\pipe\wardline_guard""#
+        );
+
+        // Windows cmd.exe metacharacters, control chars, and trailing backslash are rejected.
+        for bad in [
+            "a\nb",
+            "a\rb",
+            "a\0b",
+            r"C:\policies\a&calc.toml",
+            r"C:\policies\a|b.toml",
+            r"C:\policies\a<b.toml",
+            r"C:\policies\a>b.toml",
+            r"C:\policies\a^b.toml",
+            r"C:\policies\%TEMP%\p.toml",
+            r"C:\policies\!VAR!\p.toml",
+            r#"C:\policies\a"b.toml"#,
+            r"C:\policies\trailing\",
+        ] {
+            assert!(
+                shell_quote_windows(bad).is_err(),
+                "shell_quote_windows must reject {bad:?}"
+            );
+            assert!(
+                shell_quote(bad).is_err(),
+                "shell_quote must reject unsafe Windows/control path {bad:?}"
+            );
+        }
+
+        // POSIX single-quoting safely neutralizes shell expansions and single quotes.
+        assert_eq!(shell_quote_posix("").unwrap(), "''");
+        assert_eq!(
+            shell_quote_posix("/tmp/$(id)/p.toml").unwrap(),
+            "'/tmp/$(id)/p.toml'"
+        );
+        assert_eq!(
+            shell_quote_posix("/tmp/`whoami`/p.toml").unwrap(),
             "'/tmp/`whoami`/p.toml'"
         );
-        assert_eq!(shell_quote("/tmp/it's/p.toml"), r"'/tmp/it'\''s/p.toml'");
         assert_eq!(
-            shell_quote("/tmp/$HOME/my \"policy\" *.toml"),
-            "'/tmp/$HOME/my \"policy\" *.toml'"
+            shell_quote_posix("/tmp/it's/p.toml").unwrap(),
+            r"'/tmp/it'\''s/p.toml'"
         );
+        assert!(shell_quote_posix("/tmp/bad\nline").is_err());
+
+        // On Unix hosts, build_integration_bundle single-quotes POSIX paths with metachars.
+        #[cfg(not(windows))]
+        {
+            let (bundle, _) = build_integration_bundle(
+                IntegrateTarget::ClaudeCode,
+                Path::new("/tmp/$(id)/p.toml"),
+                DEFAULT_PIPE_NAME,
+                "wardline",
+            )
+            .unwrap();
+            let hooks = bundle.config["hooks"]["PreToolUse"].as_array().unwrap();
+            let bash_cmd = hooks[0]["hooks"][0]["command"].as_str().unwrap();
+            assert_eq!(
+                bash_cmd,
+                "wardline hook pre-tool-use --policy '/tmp/$(id)/p.toml' --tool bash"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn create_test_dir_link(target: &Path, link: &Path) -> bool {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+
+    #[cfg(windows)]
+    fn create_test_dir_link(target: &Path, link: &Path) -> bool {
+        if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+            return true;
+        }
+        std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &link.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
+            .output()
+            .is_ok_and(|o| o.status.success())
     }
 
     #[test]
-    fn f1_claude_code_hooks_single_quote_policy_and_separate_url_with_double_dash() {
-        let (bundle, _) = build_integration_bundle(
-            IntegrateTarget::ClaudeCode,
-            Path::new("/tmp/$(id)/p.toml"),
+    fn s5b_h3_write_config_safely_blocks_symlink_ancestors_and_writes_atomically() {
+        let root = std::env::temp_dir().join(format!(
+            "wardline_integrate_s5b_h3_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let real_dir = root.join("real");
+        std::fs::create_dir_all(&real_dir).unwrap();
+
+        let (bundle, pretty) = build_integration_bundle(
+            IntegrateTarget::Cursor,
+            Path::new("policy.toml"),
             DEFAULT_PIPE_NAME,
             "wardline",
         )
         .unwrap();
 
-        let hooks = bundle.config["hooks"]["PreToolUse"].as_array().unwrap();
-        let bash_cmd = hooks[0]["hooks"][0]["command"].as_str().unwrap();
-        let net_cmd = hooks[1]["hooks"][0]["command"].as_str().unwrap();
+        // Symlink/junction ancestor must be rejected before creating any child directories.
+        let link_dir = root.join("link_dir");
+        assert!(create_test_dir_link(&real_dir, &link_dir));
+        let through_link = link_dir.join("sub").join("mcp.json");
+        let err = write_config_safely(
+            &through_link,
+            IntegrateTarget::Cursor,
+            &bundle.config,
+            &pretty,
+            true,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("symlink/reparse"));
+        assert!(!real_dir.join("sub").exists());
 
-        assert!(
-            bash_cmd.contains("--policy '/tmp/$(id)/p.toml'"),
-            "bash hook must single-quote policy path: {bash_cmd}"
-        );
-        assert!(
-            !bash_cmd.contains("--policy \"/tmp/$(id)/p.toml\""),
-            "bash hook must not double-quote policy path: {bash_cmd}"
+        // Leaf directory fails closed even with --force.
+        let dir_target = real_dir.join("dir_target");
+        std::fs::create_dir_all(&dir_target).unwrap();
+        assert!(write_config_safely(
+            &dir_target,
+            IntegrateTarget::Cursor,
+            &bundle.config,
+            &pretty,
+            true,
+            false,
+        )
+        .is_err());
+
+        // Leaf symlink fails closed even with --force or --merge on Unix.
+        #[cfg(unix)]
+        {
+            let victim = real_dir.join("victim.json");
+            std::fs::write(&victim, "{\"keep\":true}\n").unwrap();
+            let link = real_dir.join("leaf_link.json");
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            assert!(write_config_safely(
+                &link,
+                IntegrateTarget::Cursor,
+                &bundle.config,
+                &pretty,
+                true,
+                false,
+            )
+            .is_err());
+            assert!(write_config_safely(
+                &link,
+                IntegrateTarget::Cursor,
+                &bundle.config,
+                &pretty,
+                false,
+                true,
+            )
+            .is_err());
+            assert_eq!(
+                std::fs::read_to_string(&victim).unwrap(),
+                "{\"keep\":true}\n"
+            );
+        }
+
+        // Fresh atomic write succeeds, leaves no sibling temp files, and sets owner-only perms.
+        let dest = real_dir.join("fresh").join("mcp.json");
+        write_config_safely(
+            &dest,
+            IntegrateTarget::Cursor,
+            &bundle.config,
+            &pretty,
+            false,
+            false,
+        )
+        .unwrap();
+        wardline_vault::verify_owner_only_file(&dest).unwrap();
+        let entries: Vec<_> = std::fs::read_dir(dest.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(entries.len(), 1);
+
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&link_dir);
+        #[cfg(windows)]
+        let _ = std::fs::remove_dir(&link_dir);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn s5b_h4_write_protects_existing_files_and_merge_preserves_unrelated_config() {
+        let root = std::env::temp_dir().join(format!(
+            "wardline_integrate_s5b_h4_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1. Existing file rejected by default without --force or --merge.
+        let cursor_path = root.join("cursor_mcp.json");
+        let orig_cursor = r#"{
+  "theme": "dark",
+  "mcpServers": {
+    "github": { "command": "gh-mcp", "args": [] }
+  }
+}
+"#;
+        std::fs::write(&cursor_path, orig_cursor).unwrap();
+        let (cursor_bundle, cursor_pretty) = build_integration_bundle(
+            IntegrateTarget::Cursor,
+            Path::new("policy.toml"),
+            DEFAULT_PIPE_NAME,
+            "wardline",
+        )
+        .unwrap();
+        let err = write_config_safely(
+            &cursor_path,
+            IntegrateTarget::Cursor,
+            &cursor_bundle.config,
+            &cursor_pretty,
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("--merge"));
+        assert!(err.to_string().contains("--force"));
+        assert_eq!(std::fs::read_to_string(&cursor_path).unwrap(), orig_cursor);
+
+        // Mutually exclusive --force + --merge rejected.
+        assert!(write_config_safely(
+            &cursor_path,
+            IntegrateTarget::Cursor,
+            &cursor_bundle.config,
+            &cursor_pretty,
+            true,
+            true,
+        )
+        .is_err());
+
+        // 2. --merge preserves unrelated keys and existing mcpServers while adding wardline.
+        let (merged_cursor, _) = write_config_safely(
+            &cursor_path,
+            IntegrateTarget::Cursor,
+            &cursor_bundle.config,
+            &cursor_pretty,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(merged_cursor["theme"], "dark");
+        assert_eq!(merged_cursor["mcpServers"]["github"]["command"], "gh-mcp");
+        assert_eq!(
+            merged_cursor["mcpServers"]["wardline"]["command"],
+            "wardline"
         );
 
-        assert!(
-            net_cmd.contains("--policy '/tmp/$(id)/p.toml' -- \"$CLAUDE_TOOL_INPUT_URL\""),
-            "net hook must single-quote policy path and include `--` before URL: {net_cmd}"
+        // 3. --merge on malformed JSON fails closed without touching disk.
+        let broken_path = root.join("broken.json");
+        std::fs::write(&broken_path, "{ not valid json").unwrap();
+        assert!(write_config_safely(
+            &broken_path,
+            IntegrateTarget::Cursor,
+            &cursor_bundle.config,
+            &cursor_pretty,
+            false,
+            true,
+        )
+        .is_err());
+        assert_eq!(
+            std::fs::read_to_string(&broken_path).unwrap(),
+            "{ not valid json"
         );
-        assert!(
-            !net_cmd.contains("--policy \"/tmp/$(id)/p.toml\""),
-            "net hook must not double-quote policy path: {net_cmd}"
+
+        // 4. --merge on VS Code preserves servers.existing and adds servers.wardline.
+        let vscode_path = root.join("vscode_mcp.json");
+        std::fs::write(
+            &vscode_path,
+            r#"{"servers":{"existing":{"type":"stdio","command":"tool"}}}"#,
+        )
+        .unwrap();
+        let (vs_bundle, vs_pretty) = build_integration_bundle(
+            IntegrateTarget::Vscode,
+            Path::new("policy.toml"),
+            DEFAULT_PIPE_NAME,
+            "wardline",
+        )
+        .unwrap();
+        let (merged_vs, _) = write_config_safely(
+            &vscode_path,
+            IntegrateTarget::Vscode,
+            &vs_bundle.config,
+            &vs_pretty,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(merged_vs["servers"]["existing"]["command"], "tool");
+        assert_eq!(merged_vs["servers"]["wardline"]["type"], "stdio");
+
+        // 5. --merge on Claude Code preserves permissions, PostToolUse, custom PreToolUse, and
+        // is idempotent when invoked twice.
+        let claude_path = root.join("claude_settings.json");
+        std::fs::write(
+            &claude_path,
+            r#"{
+  "permissions": { "allow": ["Read"] },
+  "hooks": {
+    "PostToolUse": [{ "matcher": "Bash", "hooks": [{ "type": "command", "command": "audit-post" }] }],
+    "PreToolUse": [{ "matcher": "Bash", "hooks": [{ "type": "command", "command": "custom-lint" }] }]
+  },
+  "mcpServers": {
+    "custom": { "command": "custom-mcp", "args": [] }
+  }
+}"#,
+        )
+        .unwrap();
+        let (cc_bundle, cc_pretty) = build_integration_bundle(
+            IntegrateTarget::ClaudeCode,
+            Path::new("policy.toml"),
+            DEFAULT_PIPE_NAME,
+            "wardline",
+        )
+        .unwrap();
+        let (merged_cc_1, _) = write_config_safely(
+            &claude_path,
+            IntegrateTarget::ClaudeCode,
+            &cc_bundle.config,
+            &cc_pretty,
+            false,
+            true,
+        )
+        .unwrap();
+        let (merged_cc_2, _) = write_config_safely(
+            &claude_path,
+            IntegrateTarget::ClaudeCode,
+            &cc_bundle.config,
+            &cc_pretty,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(merged_cc_1, merged_cc_2, "--merge must be idempotent");
+        assert_eq!(merged_cc_2["permissions"]["allow"][0], "Read");
+        assert_eq!(
+            merged_cc_2["hooks"]["PostToolUse"][0]["hooks"][0]["command"],
+            "audit-post"
         );
+        let pre = merged_cc_2["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre.len(), 4, "1 custom hook + 3 Wardline hooks");
+        assert_eq!(pre[0]["hooks"][0]["command"], "custom-lint");
+        assert_eq!(merged_cc_2["mcpServers"]["custom"]["command"], "custom-mcp");
+        assert_eq!(merged_cc_2["mcpServers"]["wardline"]["command"], "wardline");
+
+        // 6. --force replaces existing file cleanly.
+        write_config_safely(
+            &cursor_path,
+            IntegrateTarget::Cursor,
+            &cursor_bundle.config,
+            &cursor_pretty,
+            true,
+            false,
+        )
+        .unwrap();
+        let overwritten: Value =
+            serde_json::from_str(&std::fs::read_to_string(&cursor_path).unwrap()).unwrap();
+        assert!(overwritten.get("theme").is_none());
+        assert_eq!(overwritten["mcpServers"]["wardline"]["command"], "wardline");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

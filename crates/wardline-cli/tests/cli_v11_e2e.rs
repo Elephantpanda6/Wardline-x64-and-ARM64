@@ -9,8 +9,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 use uuid::Uuid;
 use wardline_cert::CertAuthority;
+use wardline_core::capability::CapabilityScope;
+use wardline_core::IsolationLevel;
 use wardline_log::{verify_and_read_log_frames, AuditEvent, WalWriter, WAL_MAGIC};
 use wardline_mcp::ToolPinStore;
+use wardline_vault::protect_path_owner_only;
 
 const WARDLINE_BIN: &str = env!("CARGO_BIN_EXE_wardline");
 
@@ -47,6 +50,23 @@ fn run_cli(args: &[&str]) -> Output {
         .args(args)
         .output()
         .expect("spawn wardline binary")
+}
+
+fn run_cli_with_env(args: &[&str], envs: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(WARDLINE_BIN);
+    cmd.args(args);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("spawn wardline binary with env")
+}
+
+fn run_cli_in_dir(dir: &Path, args: &[&str]) -> Output {
+    Command::new(WARDLINE_BIN)
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("spawn wardline binary in dir")
 }
 
 fn stdout_str(out: &Output) -> String {
@@ -302,6 +322,7 @@ fn policy_sign_verify_sig_roundtrip_tamper_rejection_and_run_policy_pubkey_gate(
     let pubkey_hex = hex::encode(authority.public_key_bytes());
     let seed_file = tmp.path().join("policy_signer.seed");
     fs::write(&seed_file, format!("{}\n", hex::encode(seed))).unwrap();
+    protect_path_owner_only(&seed_file).expect("protect policy signer seed owner-only");
 
     let pol_s = policy_path.to_string_lossy().into_owned();
     let unsigned_s = unsigned_policy_path.to_string_lossy().into_owned();
@@ -528,6 +549,7 @@ fn audit_bundle_create_verify_roundtrip_and_tamper_rejection() {
     let authority = CertAuthority::from_seed(seed);
     let pubkey_hex = hex::encode(authority.public_key_bytes());
     fs::write(&seed_path, format!("{}\n", hex::encode(seed))).unwrap();
+    protect_path_owner_only(&seed_path).expect("protect bundle signer seed owner-only");
 
     let writer = WalWriter::new(&log_path, None, 16).expect("create wal");
     let now = unix_now_ms();
@@ -1180,5 +1202,1027 @@ egress_mode = "blocked"
         stderr_str(&unresolved_out).contains("existing executable file"),
         "unexpected stderr: {}",
         stderr_str(&unresolved_out)
+    );
+}
+
+#[test]
+fn s5b_h5_hook_pre_tool_use_enforces_bash_write_webfetch_and_metacharacters() {
+    let tmp = TempDirGuard::new("hook_pre_tool_use");
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(ws.join("out")).unwrap();
+    fs::create_dir_all(ws.join(".wardline")).unwrap();
+    fs::create_dir_all(ws.join("secrets")).unwrap();
+
+    let policy_path = tmp.path().join("hook_policy.toml");
+    fs::write(
+        &policy_path,
+        r#"version = 1
+name = "hook-pre-tool-use"
+
+[operator_forbid]
+paths = ["secrets"]
+
+[execution]
+isolation = "L1"
+deny_lolbins = true
+deny_scripts = true
+allow_inline_shell = false
+allow_binaries = ["wardline"]
+
+[filesystem]
+workspace_read = ["."]
+workspace_write = ["out"]
+denied_prefixes = [".wardline"]
+
+[network]
+egress_mode = "proxy_only"
+allowed_destinations = ["https://api.github.com/repos/**"]
+
+[approvals]
+require_on_write = false
+require_on_network_post = true
+
+[[approvals.require_for]]
+action = "fs_write"
+paths = ["out/prod"]
+reason = "production writes require approval"
+"#,
+    )
+    .unwrap();
+
+    let pol_s = policy_path.to_string_lossy().into_owned();
+    let ws_s = ws.to_string_lossy().into_owned();
+    let quoted_bin = format!("\"{WARDLINE_BIN}\" --version");
+
+    // 1. Bash tool: clean allowlisted command allowed via --command and CLAUDE_TOOL_INPUT_COMMAND.
+    let bash_ok = run_cli(&[
+        "hook",
+        "pre-tool-use",
+        "--policy",
+        &pol_s,
+        "--base-dir",
+        &ws_s,
+        "--tool",
+        "bash",
+        "--command",
+        &quoted_bin,
+    ]);
+    assert_eq!(exit_code(&bash_ok), 0, "stderr={}", stderr_str(&bash_ok));
+
+    let bash_env_ok = run_cli_with_env(
+        &[
+            "hook",
+            "pre-tool-use",
+            "--policy",
+            &pol_s,
+            "--base-dir",
+            &ws_s,
+            "--tool",
+            "bash",
+        ],
+        &[("CLAUDE_TOOL_INPUT_COMMAND", &quoted_bin)],
+    );
+    assert_eq!(
+        exit_code(&bash_env_ok),
+        0,
+        "stderr={}",
+        stderr_str(&bash_env_ok)
+    );
+
+    // 2. Bash tool: shell chaining / redirection / command substitution / LOLBin / empty MUST exit 2.
+    for blocked_cmd in [
+        format!("{quoted_bin}; powershell.exe"),
+        format!("{quoted_bin} && id"),
+        format!("{quoted_bin} | cat"),
+        format!("{quoted_bin} > out/pwn.txt"),
+        format!("{quoted_bin} $(whoami)"),
+        "powershell.exe -Command whoami".to_string(),
+        "   ".to_string(),
+    ] {
+        let out = run_cli(&[
+            "hook",
+            "pre-tool-use",
+            "--policy",
+            &pol_s,
+            "--base-dir",
+            &ws_s,
+            "--tool",
+            "bash",
+            "--command",
+            &blocked_cmd,
+        ]);
+        assert_eq!(
+            exit_code(&out),
+            2,
+            "expected exit 2 for bash command {blocked_cmd:?}; stdout={} stderr={}",
+            stdout_str(&out),
+            stderr_str(&out)
+        );
+    }
+
+    // Missing both --command and env var MUST fail closed with exit 2.
+    let bash_missing = Command::new(WARDLINE_BIN)
+        .env_remove("CLAUDE_TOOL_INPUT_COMMAND")
+        .args([
+            "hook",
+            "pre-tool-use",
+            "--policy",
+            &pol_s,
+            "--base-dir",
+            &ws_s,
+            "--tool",
+            "bash",
+        ])
+        .output()
+        .expect("spawn hook bash missing");
+    assert_eq!(exit_code(&bash_missing), 2);
+
+    // 3. Write/Edit tool: allows out/ok.txt, denies .wardline, operator_forbid secrets, and RequireApproval out/prod.
+    let write_ok = run_cli(&[
+        "hook",
+        "pre-tool-use",
+        "--policy",
+        &pol_s,
+        "--base-dir",
+        &ws_s,
+        "--tool",
+        "write",
+        "--path",
+        "out/ok.txt",
+    ]);
+    assert_eq!(exit_code(&write_ok), 0, "stderr={}", stderr_str(&write_ok));
+
+    let edit_env_ok = run_cli_with_env(
+        &[
+            "hook",
+            "pre-tool-use",
+            "--policy",
+            &pol_s,
+            "--base-dir",
+            &ws_s,
+            "--tool",
+            "edit",
+        ],
+        &[("CLAUDE_TOOL_INPUT_FILE_PATH", "out/edited.txt")],
+    );
+    assert_eq!(
+        exit_code(&edit_env_ok),
+        0,
+        "stderr={}",
+        stderr_str(&edit_env_ok)
+    );
+
+    for blocked_path in [
+        ".wardline/audit.wlog",
+        "secrets/key.pem",
+        "out/prod/deploy.yaml",
+        "readonly.txt",
+    ] {
+        let out = run_cli(&[
+            "hook",
+            "pre-tool-use",
+            "--policy",
+            &pol_s,
+            "--base-dir",
+            &ws_s,
+            "--tool",
+            "write",
+            "--path",
+            blocked_path,
+        ]);
+        assert_eq!(
+            exit_code(&out),
+            2,
+            "expected exit 2 for write path {blocked_path:?}; stderr={}",
+            stderr_str(&out)
+        );
+    }
+
+    // 4. WebFetch tool: allows whitelisted URL, denies SSRF metadata URL (exit 2).
+    let net_ok = run_cli_with_env(
+        &[
+            "hook",
+            "pre-tool-use",
+            "--policy",
+            &pol_s,
+            "--base-dir",
+            &ws_s,
+            "--tool",
+            "webfetch",
+        ],
+        &[("CLAUDE_TOOL_INPUT_URL", "https://api.github.com/repos/a/b")],
+    );
+    assert_eq!(exit_code(&net_ok), 0, "stderr={}", stderr_str(&net_ok));
+
+    let net_deny = run_cli(&[
+        "hook",
+        "pre-tool-use",
+        "--policy",
+        &pol_s,
+        "--base-dir",
+        &ws_s,
+        "--tool",
+        "webfetch",
+        "--url",
+        "http://169.254.169.254/latest/meta-data/",
+    ]);
+    assert_eq!(exit_code(&net_deny), 2);
+}
+
+#[test]
+fn s5c_h1_control_file_firewall_rejects_state_dir_proxy_and_gateway_in_workspace() {
+    let tmp = TempDirGuard::new("cf_h1_e2e");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+
+    let outside_pol = tmp.path().join("outside.toml");
+    let inside_pol = ws.join("inside.toml");
+    let pol_toml = r#"version = 1
+name = "cf-h1-e2e"
+[execution]
+isolation = "L0"
+[filesystem]
+workspace_read = ["."]
+workspace_write = ["."]
+[network]
+egress_mode = "proxy_only"
+allowed_destinations = ["https://api.github.com/**"]
+"#;
+    fs::write(&outside_pol, pol_toml).unwrap();
+    fs::write(&inside_pol, pol_toml).unwrap();
+
+    let outside_s = outside_pol.to_string_lossy().into_owned();
+    let inside_s = inside_pol.to_string_lossy().into_owned();
+    let ws_s = ws.to_string_lossy().into_owned();
+    let inside_state_s = ws
+        .join("nested")
+        .join("state")
+        .to_string_lossy()
+        .into_owned();
+    let inside_pins_s = ws.join("pins.json").to_string_lossy().into_owned();
+
+    // `wardline run` rejects explicit --state-dir inside workspace_write.
+    let run_sd = run_cli(&[
+        "run",
+        "--policy",
+        &outside_s,
+        "--base-dir",
+        &ws_s,
+        "--state-dir",
+        &inside_state_s,
+        "--dry-run",
+        WARDLINE_BIN,
+    ]);
+    assert_eq!(exit_code(&run_sd), 1);
+    assert!(
+        stderr_str(&run_sd).contains("state-dir"),
+        "stderr={}",
+        stderr_str(&run_sd)
+    );
+
+    // `wardline proxy` rejects policy inside workspace_write by default, and allows with override.
+    let proxy_block = run_cli_in_dir(
+        &ws,
+        &[
+            "proxy",
+            "--policy",
+            &inside_s,
+            "--bind",
+            "127.0.0.1:0",
+            "--once-check",
+        ],
+    );
+    assert_eq!(exit_code(&proxy_block), 1);
+    assert!(
+        stderr_str(&proxy_block).contains("--allow-workspace-control-files"),
+        "stderr={}",
+        stderr_str(&proxy_block)
+    );
+
+    let proxy_allow = run_cli_in_dir(
+        &ws,
+        &[
+            "proxy",
+            "--policy",
+            &inside_s,
+            "--bind",
+            "127.0.0.1:0",
+            "--allow-workspace-control-files",
+            "--once-check",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        exit_code(&proxy_allow),
+        0,
+        "stderr={}",
+        stderr_str(&proxy_allow)
+    );
+
+    // `wardline mcp gateway` rejects pins lockfile inside workspace_write.
+    let gw_block = run_cli_in_dir(
+        &ws,
+        &[
+            "mcp",
+            "gateway",
+            "--policy",
+            &outside_s,
+            "--pins",
+            &inside_pins_s,
+        ],
+    );
+    assert_eq!(exit_code(&gw_block), 1);
+    assert!(
+        stderr_str(&gw_block).contains("pins"),
+        "stderr={}",
+        stderr_str(&gw_block)
+    );
+}
+
+#[test]
+fn s5c_h2_guard_serve_rejects_require_holder_pop_without_root_pubkey() {
+    let tmp = TempDirGuard::new("guard_pop");
+    let pol = tmp.path().join("p.toml");
+    fs::write(&pol, sample_strict_policy_toml()).unwrap();
+    let pol_s = pol.to_string_lossy().into_owned();
+
+    let out = run_cli(&["guard-serve", "--policy", &pol_s, "--require-holder-pop"]);
+    assert_eq!(exit_code(&out), 1);
+    assert!(
+        stderr_str(&out).contains("--root-pubkey"),
+        "stderr={}",
+        stderr_str(&out)
+    );
+}
+
+#[test]
+fn s5c_h3_mcp_gateway_rejects_working_dir_escape_and_disallowed_workspace_binary() {
+    let tmp = TempDirGuard::new("gw_h3");
+    let ws = tmp.path().join("ws");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(ws.join(".wardline")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    let pol = tmp.path().join("gw_strict.toml");
+    fs::write(
+        &pol,
+        r#"version = 1
+name = "gw-h3-strict"
+[execution]
+isolation = "L0"
+deny_lolbins = true
+deny_scripts = true
+allow_workspace_binaries = false
+allow_binaries = ["wardline"]
+[filesystem]
+workspace_read = ["."]
+workspace_write = ["out"]
+denied_prefixes = [".wardline"]
+[network]
+egress_mode = "blocked"
+"#,
+    )
+    .unwrap();
+
+    let pins = tmp.path().join("pins.json");
+    let pol_s = pol.to_string_lossy().into_owned();
+    let pins_s = pins.to_string_lossy().into_owned();
+
+    // 1. working_dir outside workspace_read is denied.
+    let cfg_escape = tmp.path().join("gw_escape.json");
+    fs::write(
+        &cfg_escape,
+        serde_json::to_vec_pretty(&json!({
+            "servers": [{
+                "name": "esc",
+                "command": WARDLINE_BIN,
+                "args": ["--version"],
+                "working_dir": outside.to_string_lossy(),
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let out_esc = run_cli_in_dir(
+        &ws,
+        &[
+            "mcp",
+            "gateway",
+            "--policy",
+            &pol_s,
+            "--pins",
+            &pins_s,
+            "--config",
+            &cfg_escape.to_string_lossy(),
+        ],
+    );
+    assert_ne!(exit_code(&out_esc), 0);
+    assert!(
+        stderr_str(&out_esc).contains("working_dir"),
+        "stderr={}",
+        stderr_str(&out_esc)
+    );
+
+    // 2. working_dir inside denied_prefixes (.wardline) is denied.
+    let cfg_denied_wd = tmp.path().join("gw_denied_wd.json");
+    fs::write(
+        &cfg_denied_wd,
+        serde_json::to_vec_pretty(&json!({
+            "servers": [{
+                "name": "dwd",
+                "command": WARDLINE_BIN,
+                "args": ["--version"],
+                "working_dir": ".wardline",
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let out_dwd = run_cli_in_dir(
+        &ws,
+        &[
+            "mcp",
+            "gateway",
+            "--policy",
+            &pol_s,
+            "--pins",
+            &pins_s,
+            "--config",
+            &cfg_denied_wd.to_string_lossy(),
+        ],
+    );
+    assert_ne!(exit_code(&out_dwd), 0);
+    assert!(
+        stderr_str(&out_dwd).contains("working_dir"),
+        "stderr={}",
+        stderr_str(&out_dwd)
+    );
+
+    // 3. Non-system executable rejected when allow_workspace_binaries = false.
+    let cfg_ws_bin = tmp.path().join("gw_ws_bin.json");
+    fs::write(
+        &cfg_ws_bin,
+        serde_json::to_vec_pretty(&json!({
+            "servers": [{
+                "name": "wsbin",
+                "command": WARDLINE_BIN,
+                "args": ["--version"],
+                "working_dir": ".",
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let out_ws_bin = run_cli_in_dir(
+        &ws,
+        &[
+            "mcp",
+            "gateway",
+            "--policy",
+            &pol_s,
+            "--pins",
+            &pins_s,
+            "--config",
+            &cfg_ws_bin.to_string_lossy(),
+        ],
+    );
+    assert_ne!(exit_code(&out_ws_bin), 0);
+    assert!(
+        stderr_str(&out_ws_bin).contains("allow_workspace_binaries"),
+        "stderr={}",
+        stderr_str(&out_ws_bin)
+    );
+}
+
+#[test]
+fn s5c_h4_audit_bundle_verify_fails_closed_without_pubkey_and_warns_when_unpinned() {
+    let tmp = TempDirGuard::new("bundle_unpinned");
+    let log_path = tmp.path().join("incident.wlog");
+    let bundle_path = tmp.path().join("bundle.json");
+    let seed_path = tmp.path().join("signer.seed");
+
+    let seed = [0x66u8; 32];
+    fs::write(&seed_path, format!("{}\n", hex::encode(seed))).unwrap();
+    protect_path_owner_only(&seed_path).expect("protect signer seed");
+
+    let writer = WalWriter::new(&log_path, None, 16).unwrap();
+    writer
+        .append(unix_now_ms(), AuditEvent::Checkpoint)
+        .unwrap();
+
+    let log_s = log_path.to_string_lossy().into_owned();
+    let bundle_s = bundle_path.to_string_lossy().into_owned();
+    let seed_s = seed_path.to_string_lossy().into_owned();
+
+    let create_out = run_cli(&[
+        "audit",
+        "bundle",
+        "create",
+        "--log",
+        &log_s,
+        "--out",
+        &bundle_s,
+        "--signing-key-file",
+        &seed_s,
+    ]);
+    assert_eq!(
+        exit_code(&create_out),
+        0,
+        "stderr={}",
+        stderr_str(&create_out)
+    );
+
+    // Without --pubkey-hex or --allow-unpinned-signer -> fail closed (exit 1) in text & JSON modes.
+    let fail_txt = run_cli(&["audit", "bundle", "verify", "--bundle", &bundle_s]);
+    assert_eq!(exit_code(&fail_txt), 1);
+    assert!(
+        stderr_str(&fail_txt).contains("--allow-unpinned-signer"),
+        "stderr={}",
+        stderr_str(&fail_txt)
+    );
+
+    let fail_json = run_cli(&["audit", "bundle", "verify", "--bundle", &bundle_s, "--json"]);
+    assert_eq!(exit_code(&fail_json), 1);
+    let fail_v = parse_stdout_json(&fail_json);
+    assert_eq!(fail_v["valid"], false);
+
+    // Explicit --allow-unpinned-signer succeeds with stderr warning and signer_pinned=false.
+    let ok_json = run_cli(&[
+        "audit",
+        "bundle",
+        "verify",
+        "--bundle",
+        &bundle_s,
+        "--allow-unpinned-signer",
+        "--json",
+    ]);
+    assert_eq!(exit_code(&ok_json), 0, "stderr={}", stderr_str(&ok_json));
+    assert!(
+        stderr_str(&ok_json).contains("WARNING:"),
+        "stderr={}",
+        stderr_str(&ok_json)
+    );
+    let ok_v = parse_stdout_json(&ok_json);
+    assert_eq!(ok_v["valid"], true);
+    assert_eq!(ok_v["signer_pinned"], false);
+
+    let ok_txt = run_cli(&[
+        "audit",
+        "bundle",
+        "verify",
+        "--bundle",
+        &bundle_s,
+        "--allow-unpinned-signer",
+    ]);
+    assert_eq!(exit_code(&ok_txt), 0, "stderr={}", stderr_str(&ok_txt));
+    assert!(stdout_str(&ok_txt).contains("signer_pinned=false"));
+    assert!(stderr_str(&ok_txt).contains("WARNING:"));
+}
+
+#[test]
+fn s5c_h7_secret_file_and_env_flags_and_raw_arg_warning() {
+    let tmp = TempDirGuard::new("secret_flags");
+    let pol_path = tmp.path().join("proxy.toml");
+    fs::write(
+        &pol_path,
+        "version = 1\nname = \"tok-test\"\n[execution]\nisolation = \"L0\"\n[network]\negress_mode = \"proxy_only\"\nallowed_destinations = [\"https://api.github.com/**\"]\n",
+    )
+    .unwrap();
+    let pol_s = pol_path.to_string_lossy().into_owned();
+
+    // 1. Proxy --token-file (owner-only)
+    let tok_file = tmp.path().join("proxy.tok");
+    fs::write(&tok_file, "file-bound-proxy-token-42\n").unwrap();
+    protect_path_owner_only(&tok_file).expect("protect token file");
+    let out_tok_file = run_cli(&[
+        "proxy",
+        "--policy",
+        &pol_s,
+        "--bind",
+        "127.0.0.1:0",
+        "--token-file",
+        &tok_file.to_string_lossy(),
+        "--once-check",
+        "--json",
+    ]);
+    assert_eq!(
+        exit_code(&out_tok_file),
+        0,
+        "stderr={}",
+        stderr_str(&out_tok_file)
+    );
+    assert_eq!(
+        parse_stdout_json(&out_tok_file)["bearer_token"],
+        "file-bound-proxy-token-42"
+    );
+
+    // 2. Proxy --token-env
+    let out_tok_env = run_cli_with_env(
+        &[
+            "proxy",
+            "--policy",
+            &pol_s,
+            "--bind",
+            "127.0.0.1:0",
+            "--token-env",
+            "WARDLINE_E2E_PROXY_TOKEN",
+            "--once-check",
+            "--json",
+        ],
+        &[("WARDLINE_E2E_PROXY_TOKEN", "env-bound-proxy-token-99")],
+    );
+    assert_eq!(
+        exit_code(&out_tok_env),
+        0,
+        "stderr={}",
+        stderr_str(&out_tok_env)
+    );
+    assert_eq!(
+        parse_stdout_json(&out_tok_env)["bearer_token"],
+        "env-bound-proxy-token-99"
+    );
+
+    // 3. Raw --token emits security warning on stderr.
+    let out_tok_raw = run_cli(&[
+        "proxy",
+        "--policy",
+        &pol_s,
+        "--bind",
+        "127.0.0.1:0",
+        "--token",
+        "raw-cli-token-warn",
+        "--once-check",
+        "--json",
+    ]);
+    assert_eq!(exit_code(&out_tok_raw), 0);
+    assert!(
+        stderr_str(&out_tok_raw).contains("warning: --token"),
+        "stderr={}",
+        stderr_str(&out_tok_raw)
+    );
+
+    // 4. Audit checkpoint --seal-key-file & --seal-key-env
+    let seal_seed = [0x77u8; 32];
+    let seal_hex = hex::encode(seal_seed);
+    let seal_pub = hex::encode(CertAuthority::from_seed(seal_seed).public_key_bytes());
+    let seal_file = tmp.path().join("seal.key");
+    fs::write(&seal_file, format!("{seal_hex}\n")).unwrap();
+    protect_path_owner_only(&seal_file).expect("protect seal key");
+
+    let log1 = tmp.path().join("cp1.wlog");
+    let cp1 = run_cli(&[
+        "audit",
+        "checkpoint",
+        "--log",
+        &log1.to_string_lossy(),
+        "--seal-key-file",
+        &seal_file.to_string_lossy(),
+        "--json",
+    ]);
+    assert_eq!(exit_code(&cp1), 0, "stderr={}", stderr_str(&cp1));
+    assert_eq!(parse_stdout_json(&cp1)["signed"], true);
+
+    let ver1 = run_cli(&[
+        "audit",
+        "verify",
+        "--log",
+        &log1.to_string_lossy(),
+        "--seal-pubkey",
+        &seal_pub,
+        "--json",
+    ]);
+    assert_eq!(exit_code(&ver1), 0, "stderr={}", stderr_str(&ver1));
+
+    let log2 = tmp.path().join("cp2.wlog");
+    let cp2 = run_cli_with_env(
+        &[
+            "audit",
+            "checkpoint",
+            "--log",
+            &log2.to_string_lossy(),
+            "--seal-key-env",
+            "WARDLINE_E2E_SEAL_HEX",
+            "--json",
+        ],
+        &[("WARDLINE_E2E_SEAL_HEX", &seal_hex)],
+    );
+    assert_eq!(exit_code(&cp2), 0, "stderr={}", stderr_str(&cp2));
+    assert_eq!(parse_stdout_json(&cp2)["signed"], true);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let insecure_tok = tmp.path().join("world.tok");
+        fs::write(&insecure_tok, "bad-perms-token\n").unwrap();
+        fs::set_permissions(&insecure_tok, fs::Permissions::from_mode(0o644)).unwrap();
+        let bad_out = run_cli(&[
+            "proxy",
+            "--policy",
+            &pol_s,
+            "--bind",
+            "127.0.0.1:0",
+            "--token-file",
+            &insecure_tok.to_string_lossy(),
+            "--once-check",
+        ]);
+        assert_eq!(exit_code(&bad_out), 1);
+    }
+}
+
+#[test]
+fn s5c_h8_run_and_mcp_wrap_reject_isolation_downgrade_and_pipe_local_flags() {
+    let tmp = TempDirGuard::new("iso_downgrade");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let l1_pol = tmp.path().join("l1.toml");
+    fs::write(&l1_pol, sample_strict_policy_toml()).unwrap();
+    let uniso_pol = tmp.path().join("uniso.toml");
+    fs::write(
+        &uniso_pol,
+        "version = 1\nname = \"uniso\"\n[execution]\nisolation = \"unisolated\"\nallow_binaries = [\"wardline\"]\n[filesystem]\nworkspace_read = [\".\"]\n",
+    )
+    .unwrap();
+
+    let l1_s = l1_pol.to_string_lossy().into_owned();
+    let uniso_s = uniso_pol.to_string_lossy().into_owned();
+    let ws_s = ws.to_string_lossy().into_owned();
+
+    // `wardline run`: downgrading policy L1 -> CLI l0 fails closed.
+    let run_down = run_cli(&[
+        "run",
+        "--policy",
+        &l1_s,
+        "--base-dir",
+        &ws_s,
+        "--isolation",
+        "l0",
+        "--dry-run",
+        WARDLINE_BIN,
+    ]);
+    assert_eq!(exit_code(&run_down), 1);
+    assert!(
+        stderr_str(&run_down).contains("downgrade isolation"),
+        "stderr={}",
+        stderr_str(&run_down)
+    );
+
+    // `wardline run --pipe`: combining local-only flags fails closed.
+    let run_pipe_iso = run_cli(&[
+        "run",
+        "--pipe",
+        "fake_pipe",
+        "--isolation",
+        "l1",
+        WARDLINE_BIN,
+    ]);
+    assert_eq!(exit_code(&run_pipe_iso), 1);
+    assert!(
+        stderr_str(&run_pipe_iso).contains("cannot be combined with --pipe"),
+        "stderr={}",
+        stderr_str(&run_pipe_iso)
+    );
+
+    let run_pipe_sd = run_cli(&[
+        "run",
+        "--pipe",
+        "fake_pipe",
+        "--state-dir",
+        &ws_s,
+        WARDLINE_BIN,
+    ]);
+    assert_eq!(exit_code(&run_pipe_sd), 1);
+    assert!(
+        stderr_str(&run_pipe_sd).contains("cannot be combined with --pipe"),
+        "stderr={}",
+        stderr_str(&run_pipe_sd)
+    );
+
+    // `wardline mcp wrap`: downgrading policy L1 -> CLI l0 fails closed.
+    let wrap_down = run_cli(&[
+        "mcp",
+        "wrap",
+        "--name",
+        "demo",
+        "--policy",
+        &l1_s,
+        "--working-dir",
+        &ws_s,
+        "--isolation",
+        "l0",
+        "--",
+        WARDLINE_BIN,
+    ]);
+    assert_eq!(exit_code(&wrap_down), 1);
+    assert!(
+        stderr_str(&wrap_down).contains("downgrade isolation"),
+        "stderr={}",
+        stderr_str(&wrap_down)
+    );
+
+    // `wardline mcp wrap`: unisolated without --unsafe-no-isolation fails closed.
+    let wrap_uniso = run_cli(&[
+        "mcp",
+        "wrap",
+        "--name",
+        "demo",
+        "--policy",
+        &uniso_s,
+        "--working-dir",
+        &ws_s,
+        "--isolation",
+        "unisolated",
+        "--",
+        WARDLINE_BIN,
+    ]);
+    assert_eq!(exit_code(&wrap_uniso), 1);
+    assert!(
+        stderr_str(&wrap_uniso).contains("--unsafe-no-isolation"),
+        "stderr={}",
+        stderr_str(&wrap_uniso)
+    );
+}
+
+#[test]
+fn s5c_m1_m2_m3_m5_l1_cli_regressions() {
+    let tmp = TempDirGuard::new("m1_m5_l1");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(ws.join("out")).unwrap();
+
+    // S5C-M1 & S5C-M5: CBOR WardCert inspect/verify + fail-closed missing explicit --crl-db.
+    let root_seed = [0x81u8; 32];
+    let root_auth = CertAuthority::from_seed(root_seed);
+    let holder_auth = CertAuthority::from_seed([0x82u8; 32]);
+    let root_pk_hex = hex::encode(root_auth.public_key_bytes());
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(1_750_000_000);
+    let chain = root_auth
+        .issue_root(
+            "cbor-agent",
+            holder_auth.public_key_bytes(),
+            now,
+            now + 3600,
+            IsolationLevel::L1,
+            None,
+            2,
+            vec![CapabilityScope::FsRead { root: ".".into() }],
+        )
+        .unwrap();
+    let cbor_cert = tmp.path().join("cert.cbor");
+    let mut cbor_bytes = Vec::new();
+    ciborium::into_writer(&chain, &mut cbor_bytes).unwrap();
+    fs::write(&cbor_cert, &cbor_bytes).unwrap();
+
+    let insp_cbor = run_cli(&[
+        "cert",
+        "inspect",
+        "--cert",
+        &cbor_cert.to_string_lossy(),
+        "--json",
+    ]);
+    assert_eq!(
+        exit_code(&insp_cbor),
+        0,
+        "stderr={}",
+        stderr_str(&insp_cbor)
+    );
+    assert_eq!(
+        parse_stdout_json(&insp_cbor)["nodes"][0]["claim"]["subject"],
+        "cbor-agent"
+    );
+
+    let ver_cbor = run_cli(&[
+        "cert",
+        "verify",
+        "--root-pubkey",
+        &root_pk_hex,
+        "--cert",
+        &cbor_cert.to_string_lossy(),
+        "--state-dir",
+        &tmp.path().join("state").to_string_lossy(),
+        "--json",
+    ]);
+    assert_eq!(exit_code(&ver_cbor), 0, "stderr={}", stderr_str(&ver_cbor));
+
+    // Missing explicit --crl-db fails closed and MUST NOT create an empty file.
+    let missing_crl = tmp.path().join("does_not_exist.redb");
+    let ver_missing_crl = run_cli(&[
+        "cert",
+        "verify",
+        "--root-pubkey",
+        &root_pk_hex,
+        "--cert",
+        &cbor_cert.to_string_lossy(),
+        "--crl-db",
+        &missing_crl.to_string_lossy(),
+    ]);
+    assert_eq!(exit_code(&ver_missing_crl), 1);
+    assert!(!missing_crl.exists(), "must not create missing --crl-db");
+
+    // S5C-L1: --ttl-secs overflow rejected cleanly instead of panicking/wrapping.
+    let root_seed_file = tmp.path().join("root.seed");
+    fs::write(&root_seed_file, format!("{}\n", hex::encode(root_seed))).unwrap();
+    let ovf_out = run_cli(&[
+        "cert",
+        "issue",
+        "--seed-file",
+        &root_seed_file.to_string_lossy(),
+        "--holder-pubkey",
+        &hex::encode(holder_auth.public_key_bytes()),
+        "--subject",
+        "ovf-agent",
+        "--ttl-secs",
+        "18446744073709551615",
+        "--scope",
+        "fs-read:.",
+        "--out",
+        &tmp.path().join("ovf.json").to_string_lossy(),
+    ]);
+    assert_eq!(exit_code(&ovf_out), 1);
+    assert!(
+        stderr_str(&ovf_out).contains("overflow"),
+        "stderr={}",
+        stderr_str(&ovf_out)
+    );
+
+    // S5C-M2: policy eval-fs anchors relative denied_prefixes, operator_forbid.paths, and non-glob approvals.
+    let eval_pol = tmp.path().join("eval_anchor.toml");
+    fs::write(
+        &eval_pol,
+        r#"version = 1
+name = "eval-anchor"
+[execution]
+isolation = "L0"
+[operator_forbid]
+paths = ["secrets"]
+[filesystem]
+workspace_read = ["."]
+workspace_write = ["out"]
+denied_prefixes = [".wardline"]
+[approvals]
+require_on_write = false
+[[approvals.require_for]]
+action = "fs_write"
+paths = ["out/prod"]
+"#,
+    )
+    .unwrap();
+    let eval_pol_s = eval_pol.to_string_lossy().into_owned();
+    let ws_s = ws.to_string_lossy().into_owned();
+
+    let denied_pref_out = run_cli(&[
+        "policy",
+        "eval-fs",
+        "--policy",
+        &eval_pol_s,
+        "--base-dir",
+        &ws_s,
+        ".wardline/audit.wlog",
+    ]);
+    assert_eq!(exit_code(&denied_pref_out), 0);
+    assert_eq!(parse_stdout_json(&denied_pref_out)["decision"], "deny");
+
+    let forbid_out = run_cli(&[
+        "policy",
+        "eval-fs",
+        "--policy",
+        &eval_pol_s,
+        "--base-dir",
+        &ws_s,
+        "secrets/key.pem",
+    ]);
+    assert_eq!(exit_code(&forbid_out), 0);
+    assert_eq!(parse_stdout_json(&forbid_out)["decision"], "deny");
+
+    let appr_out = run_cli(&[
+        "policy",
+        "eval-fs",
+        "--policy",
+        &eval_pol_s,
+        "--base-dir",
+        &ws_s,
+        "--write",
+        "out/prod/app.yaml",
+    ]);
+    assert_eq!(exit_code(&appr_out), 0);
+    assert_eq!(parse_stdout_json(&appr_out)["decision"], "require_approval");
+
+    // S5C-M3: mcp servers check --name unknown fails closed (exit 1).
+    let reg_path = tmp.path().join("servers.json");
+    let chk_unknown = run_cli(&[
+        "mcp",
+        "servers",
+        "check",
+        "--registry",
+        &reg_path.to_string_lossy(),
+        "--name",
+        "unknown-server",
+    ]);
+    assert_eq!(exit_code(&chk_unknown), 1);
+    assert!(
+        stderr_str(&chk_unknown).contains("unknown-server"),
+        "stderr={}",
+        stderr_str(&chk_unknown)
     );
 }

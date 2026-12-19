@@ -118,7 +118,7 @@ fn clean_canonical(path: &Path) -> PathBuf {
 }
 
 #[cfg(windows)]
-fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
+pub(crate) fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_REPARSE_POINT_U32: u32 = 0x0400;
     meta.file_type().is_symlink()
@@ -126,8 +126,39 @@ fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
 }
 
 #[cfg(not(windows))]
-fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
+pub(crate) fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
     meta.file_type().is_symlink()
+}
+
+#[cfg(unix)]
+pub(crate) const fn unix_open_nofollow_cloexec_flags() -> i32 {
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        // O_NOFOLLOW (0o100000) | O_CLOEXEC (0o2000000)
+        0o100000 | 0o2000000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "aarch64", target_arch = "arm"))
+    ))]
+    {
+        // O_NOFOLLOW (0o400000) | O_CLOEXEC (0o2000000)
+        0o400000 | 0o2000000
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // O_NOFOLLOW (0x0100) | O_CLOEXEC (0x1000000)
+        0x0100 | 0x1000000
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        // O_NOFOLLOW (0x0100) | O_CLOEXEC (0x100000)
+        0x0100 | 0x100000
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+    {
+        0
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -170,7 +201,7 @@ fn scan_path_ancestors_no_symlinks(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn check_no_symlink_ancestors(path: &Path) -> Result<()> {
+pub(crate) fn check_no_symlink_ancestors(path: &Path) -> Result<()> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -255,14 +286,17 @@ fn sanitize_slug(raw: &str) -> String {
     }
 }
 
-fn default_external_policy_path(ws_canon: &Path, workspace_slug: &str) -> PathBuf {
+fn default_external_policy_path(ws_canon: &Path, workspace_slug: &str) -> Result<PathBuf> {
     let file_name = format!("{workspace_slug}.wardline.v1.toml");
     if let Some(parent) = ws_canon.parent() {
         if !parent.as_os_str().is_empty() && parent != ws_canon {
-            return parent.join(file_name);
+            return Ok(parent.join(file_name));
         }
     }
-    std::env::temp_dir().join(file_name)
+    bail!(
+        "cannot infer an external policy path for workspace '{}' with no parent directory; pass --out <path> explicitly",
+        ws_canon.display()
+    );
 }
 
 fn toml_string(raw: &str) -> String {
@@ -518,6 +552,14 @@ fn render_init_policy_toml(
     let denied_prefixes: Vec<String> = [
         ".wardline",
         ".git/hooks",
+        ".git/config",
+        ".git/info",
+        ".gitmodules",
+        ".cursor/mcp.json",
+        ".vscode/mcp.json",
+        ".mcp.json",
+        ".claude/settings.json",
+        ".claude/settings.local.json",
         "/etc/shadow",
         r"C:\Windows\System32\config",
     ]
@@ -715,21 +757,34 @@ fn shell_quote(raw: &str) -> String {
 
 fn write_policy_file_safely(path: &Path, content: &str, force: bool) -> Result<()> {
     check_no_symlink_ancestors(path)?;
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if is_reparse_or_symlink(&meta) {
-            bail!(
-                "refusing to write policy to symlink or reparse point '{}'",
-                path.display()
-            );
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_reparse_or_symlink(&meta) {
+                bail!(
+                    "refusing to write policy to symlink or reparse point '{}'",
+                    path.display()
+                );
+            }
+            if meta.is_dir() {
+                bail!("policy output path '{}' is a directory", path.display());
+            }
+            if !meta.is_file() {
+                bail!(
+                    "policy output path '{}' is not a regular file",
+                    path.display()
+                );
+            }
+            if !force {
+                bail!(
+                    "policy file '{}' already exists; pass --force to overwrite",
+                    path.display()
+                );
+            }
         }
-        if meta.is_dir() {
-            bail!("policy output path '{}' is a directory", path.display());
-        }
-        if !force {
-            bail!(
-                "policy file '{}' already exists; pass --force to overwrite",
-                path.display()
-            );
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("inspecting policy output path '{}'", path.display()));
         }
     }
 
@@ -739,8 +794,52 @@ fn write_policy_file_safely(path: &Path, content: &str, force: bool) -> Result<(
                 .with_context(|| format!("creating parent directory '{}'", parent.display()))?;
         }
     }
-    std::fs::write(path, content)
-        .with_context(|| format!("writing policy manifest '{}'", path.display()))?;
+    check_no_symlink_ancestors(path)?;
+
+    if force {
+        wardline_vault::write_secret_file_owner_only(path, content.as_bytes())
+            .with_context(|| format!("atomically writing policy manifest '{}'", path.display()))?;
+        return Ok(());
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600)
+            .custom_flags(unix_open_nofollow_cloexec_flags());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+
+    let mut file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            bail!(
+                "policy file '{}' already exists; pass --force to overwrite",
+                path.display()
+            );
+        }
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("creating policy manifest '{}'", path.display()));
+        }
+    };
+    if let Err(e) =
+        std::io::Write::write_all(&mut file, content.as_bytes()).and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(e).with_context(|| format!("writing policy manifest '{}'", path.display()));
+    }
+    drop(file);
+    wardline_vault::protect_path_owner_only(path)
+        .with_context(|| format!("protecting policy manifest '{}'", path.display()))?;
     Ok(())
 }
 
@@ -800,7 +899,7 @@ pub fn run_init(args: InitArgs) -> Result<()> {
 
     let out_path = match args.out {
         Some(p) => p,
-        None => default_external_policy_path(&ws_canon, &ws_slug),
+        None => default_external_policy_path(&ws_canon, &ws_slug)?,
     };
 
     let mut warnings = Vec::new();
@@ -1132,5 +1231,122 @@ mod tests {
         assert!(clean_cmds
             .iter()
             .any(|c| c == "wardline guard-serve --policy policies/wardline.toml"));
+    }
+
+    #[test]
+    fn s5b_m3_write_policy_safely_is_atomic_owner_only_and_rejects_tmp_root_fallback() {
+        let root = std::env::temp_dir().join(format!("wardline_init_s5b_m3_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let policy_path = root.join("nested").join("policy.v1.toml");
+
+        write_policy_file_safely(&policy_path, "version = 1\nname = \"v1\"\n", false).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&policy_path).unwrap(),
+            "version = 1\nname = \"v1\"\n"
+        );
+        wardline_vault::verify_owner_only_file(&policy_path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(&policy_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Refuses overwrite when force == false.
+        let err = write_policy_file_safely(&policy_path, "version = 1\nname = \"v2\"\n", false)
+            .unwrap_err();
+        assert!(err.to_string().contains("--force"));
+        assert_eq!(
+            std::fs::read_to_string(&policy_path).unwrap(),
+            "version = 1\nname = \"v1\"\n"
+        );
+
+        // Atomic overwrite when force == true preserves owner-only permissions and leaves no temp files.
+        write_policy_file_safely(&policy_path, "version = 1\nname = \"v2\"\n", true).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&policy_path).unwrap(),
+            "version = 1\nname = \"v2\"\n"
+        );
+        wardline_vault::verify_owner_only_file(&policy_path).unwrap();
+        let entries: Vec<_> = std::fs::read_dir(policy_path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(entries.len(), 1);
+
+        // Leaf directory fails closed even with force == true.
+        let dir_target = root.join("is_a_dir");
+        std::fs::create_dir_all(&dir_target).unwrap();
+        assert!(write_policy_file_safely(&dir_target, "x", true).is_err());
+
+        // Leaf symlink fails closed even with force == true.
+        #[cfg(unix)]
+        {
+            let victim = root.join("victim.toml");
+            std::fs::write(&victim, "original").unwrap();
+            let link = root.join("link.toml");
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            assert!(write_policy_file_safely(&link, "clobbered", true).is_err());
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "original");
+        }
+
+        // Root workspace with no parent must bail asking for --out instead of using shared /tmp.
+        #[cfg(unix)]
+        let root_ws = Path::new("/");
+        #[cfg(windows)]
+        let root_ws = Path::new(r"C:\");
+        let root_err = default_external_policy_path(root_ws, "root").unwrap_err();
+        assert!(
+            root_err.to_string().contains("--out"),
+            "expected --out guidance on root workspace, got: {root_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn s5b_m4_default_denied_prefixes_protect_git_and_agent_configs_across_profiles() {
+        let scan = WorkspaceScan {
+            allow_binaries: vec!["git".into()],
+            ci_write_roots: vec!["./out".into()],
+            ..WorkspaceScan::default()
+        };
+        let expected_denied = [
+            ".wardline",
+            ".git/hooks",
+            ".git/config",
+            ".git/info",
+            ".gitmodules",
+            ".cursor/mcp.json",
+            ".vscode/mcp.json",
+            ".mcp.json",
+            ".claude/settings.json",
+            ".claude/settings.local.json",
+            "/etc/shadow",
+            r"C:\Windows\System32\config",
+        ];
+
+        for profile in [InitProfile::Strict, InitProfile::Balanced, InitProfile::Ci] {
+            let (toml_src, _) =
+                render_init_policy_toml("hardened-proj", profile, IsolationLevel::L1, &scan);
+            let compiled = validate_toml_against_schema(&toml_src)
+                .unwrap_or_else(|e| panic!("profile {:?} failed schema check: {e}", profile));
+            for prefix in expected_denied {
+                assert!(
+                    compiled
+                        .manifest
+                        .filesystem
+                        .denied_prefixes
+                        .iter()
+                        .any(|p| p == prefix),
+                    "profile {:?} missing denied_prefix '{prefix}'",
+                    profile
+                );
+            }
+        }
     }
 }

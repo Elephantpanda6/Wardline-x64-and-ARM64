@@ -1,9 +1,13 @@
 import base64
+import json
 import os
+import stat
+import struct
 import subprocess
 import sys
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 _PKG_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _PKG_ROOT not in sys.path:
@@ -11,12 +15,21 @@ if _PKG_ROOT not in sys.path:
 
 from wardline_client import (
     ApprovalRequiredError,
+    DEFAULT_TIMEOUT_SECS,
     DeniedError,
+    EXIT_APPROVAL_REQUIRED,
+    EXIT_DENIED,
     WardlineClient,
+    WardlineError,
     WardlineToolWrapper,
-    decode_ipc_frame,
-    encode_ipc_frame,
+    _run_json_cli,
     _unwrap_checked_response,
+    _verify_unix_peer_cred,
+    _verify_unix_socket_path,
+    decode_ipc_frame,
+    default_pipe_name,
+    encode_ipc_frame,
+    validate_pipe_name,
 )
 from wardline_client.adapters import WardlineToolWrapper as AdapterToolWrapper
 
@@ -149,6 +162,7 @@ class ClientTests(unittest.TestCase):
                 check=False,
                 capture_output=True,
                 text=True,
+                timeout=DEFAULT_TIMEOUT_SECS,
             )
 
         with patch("wardline_client.subprocess.run", return_value=fake_proc) as mock_run:
@@ -168,6 +182,7 @@ class ClientTests(unittest.TestCase):
                 check=False,
                 capture_output=True,
                 text=True,
+                timeout=DEFAULT_TIMEOUT_SECS,
             )
 
     def test_console_approval_crl_and_authenticated_ops(self) -> None:
@@ -398,6 +413,403 @@ class ClientTests(unittest.TestCase):
         ok_fn = WardlineToolWrapper(ok_client).wrap_callable("calc", side_effect)
         self.assertEqual(ok_fn(41), 42)
         self.assertTrue(called)
+
+    def test_s5d_h1_default_pipe_name_and_unix_socket_verification(self) -> None:
+        # Windows default
+        self.assertEqual(
+            default_pipe_name(platform_is_windows=True),
+            r"\\.\pipe\wardline_guard",
+        )
+        # Unix with absolute XDG_RUNTIME_DIR
+        self.assertEqual(
+            default_pipe_name(
+                platform_is_windows=False,
+                env={"XDG_RUNTIME_DIR": "/run/user/1000"},
+                euid=1000,
+            ),
+            "/run/user/1000/wardline/guard.sock",
+        )
+        # Unix with relative or empty XDG_RUNTIME_DIR falls back to per-euid /tmp path
+        self.assertEqual(
+            default_pipe_name(
+                platform_is_windows=False,
+                env={"XDG_RUNTIME_DIR": "relative/dir"},
+                euid=1000,
+            ),
+            "/tmp/wardline-1000/guard.sock",
+        )
+        self.assertEqual(
+            default_pipe_name(
+                platform_is_windows=False,
+                env={},
+                euid=4242,
+            ),
+            "/tmp/wardline-4242/guard.sock",
+        )
+
+        # Unix lstat security checks: symlink, non-socket, wrong uid, unsafe mode
+        with patch("wardline_client.os.geteuid", return_value=1000, create=True):
+            with patch(
+                "wardline_client.os.lstat",
+                return_value=SimpleNamespace(st_mode=stat.S_IFLNK | 0o600, st_uid=1000),
+            ):
+                with self.assertRaises(PermissionError):
+                    _verify_unix_socket_path("/run/user/1000/wardline/guard.sock")
+
+            with patch(
+                "wardline_client.os.lstat",
+                return_value=SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=1000),
+            ):
+                with self.assertRaises(PermissionError):
+                    _verify_unix_socket_path("/run/user/1000/wardline/guard.sock")
+
+            with patch(
+                "wardline_client.os.lstat",
+                return_value=SimpleNamespace(st_mode=stat.S_IFSOCK | 0o600, st_uid=9999),
+            ):
+                with self.assertRaises(PermissionError):
+                    _verify_unix_socket_path("/run/user/1000/wardline/guard.sock")
+
+            with patch(
+                "wardline_client.os.lstat",
+                return_value=SimpleNamespace(st_mode=stat.S_IFSOCK | 0o660, st_uid=1000),
+            ):
+                with self.assertRaises(PermissionError):
+                    _verify_unix_socket_path("/run/user/1000/wardline/guard.sock")
+
+            with patch(
+                "wardline_client.os.lstat",
+                return_value=SimpleNamespace(st_mode=stat.S_IFSOCK | 0o600, st_uid=1000),
+            ):
+                _verify_unix_socket_path("/run/user/1000/wardline/guard.sock")
+
+            # Linux SO_PEERCRED UID verification
+            fake_sock = MagicMock()
+            fake_sock.getsockopt.return_value = struct.pack("3i", 1234, 1000, 1000)
+            with (
+                patch("wardline_client.sys.platform", "linux"),
+                patch("wardline_client.socket.SO_PEERCRED", 17, create=True),
+            ):
+                _verify_unix_peer_cred(fake_sock)
+
+            fake_sock.getsockopt.return_value = struct.pack("3i", 1234, 2000, 2000)
+            with (
+                patch("wardline_client.sys.platform", "linux"),
+                patch("wardline_client.socket.SO_PEERCRED", 17, create=True),
+            ):
+                with self.assertRaises(PermissionError):
+                    _verify_unix_peer_cred(fake_sock)
+
+            # Unix pipe_request applies timeout_secs via sock.settimeout and aborts before sendall on peer UID mismatch
+            mock_sock = MagicMock()
+            mock_sock.__enter__.return_value = mock_sock
+            mock_sock.getsockopt.return_value = struct.pack("3i", 1234, 9999, 9999)
+            with (
+                patch("wardline_client.os.name", "posix"),
+                patch("wardline_client.sys.platform", "linux"),
+                patch("wardline_client.socket.AF_UNIX", 1, create=True),
+                patch("wardline_client.socket.SO_PEERCRED", 17, create=True),
+                patch(
+                    "wardline_client.os.lstat",
+                    return_value=SimpleNamespace(st_mode=stat.S_IFSOCK | 0o600, st_uid=1000),
+                ),
+                patch("wardline_client.socket.socket", return_value=mock_sock),
+            ):
+                unix_client = WardlineClient(
+                    pipe_name="/run/user/1000/wardline/guard.sock",
+                    timeout_secs=12.5,
+                )
+                with self.assertRaises(PermissionError):
+                    unix_client.pipe_request({"op": "health"})
+                mock_sock.settimeout.assert_called_once_with(12.5)
+                mock_sock.connect.assert_called_once_with("/run/user/1000/wardline/guard.sock")
+                mock_sock.sendall.assert_not_called()
+
+    def test_s5d_h3_pipe_name_validation_blocks_unc_and_file_overwrite(self) -> None:
+        # Valid Windows local named pipes
+        self.assertEqual(
+            validate_pipe_name(r"\\.\pipe\wardline_guard", platform_is_windows=True),
+            r"\\.\pipe\wardline_guard",
+        )
+        self.assertEqual(
+            validate_pipe_name(r"\\.\pipe\wardline.v1-test_0", platform_is_windows=True),
+            r"\\.\pipe\wardline.v1-test_0",
+        )
+
+        # Invalid Windows paths: remote UNC, device namespace, traversal, local file overwrite
+        bad_win_pipes = [
+            r"\\attacker\pipe\wardline_guard",
+            r"\\192.0.2.10\pipe\x",
+            r"\\?\pipe\wardline_guard",
+            r"C:\Users\victim\important.txt",
+            "/tmp/wardline_guard.sock",
+            "\\\\.\\pipe\\",
+            r"\\.\pipe\..",
+            r"\\.\pipe\.",
+            r"\\.\pipe\foo..bar",
+            r"\\.\pipe\sub\pipe",
+            r"\\.\pipe\sub/pipe",
+            r"\\.\pipe\foo:bar",
+            "\\\\.\\pipe\\foo\x00bar",
+            "\\\\.\\pipe\\foo\n",
+            "",
+        ]
+        for bad in bad_win_pipes:
+            with self.assertRaises(ValueError, msg=f"expected rejection for {bad!r}"):
+                validate_pipe_name(bad, platform_is_windows=True)
+
+        # Invalid Unix paths
+        for bad in ["", "   ", "/tmp/bad\x00.sock"]:
+            with self.assertRaises(ValueError, msg=f"expected rejection for {bad!r}"):
+                validate_pipe_name(bad, platform_is_windows=False)
+
+        # pipe_request on Windows rejects UNC/local file before ever calling open()
+        with patch("builtins.open") as mock_open:
+            bad_client = WardlineClient(pipe_name=r"\\attacker\pipe\x")
+            with self.assertRaises(ValueError):
+                bad_client.pipe_request({"op": "health"})
+            mock_open.assert_not_called()
+
+        # On Unix, pipe_name starting with \\ MUST NOT fall through to open()
+        with (
+            patch("wardline_client.os.name", "posix"),
+            patch("wardline_client.os.lstat", side_effect=FileNotFoundError("no such socket")),
+            patch("builtins.open") as mock_open,
+        ):
+            unix_client = WardlineClient(pipe_name=r"\\attacker\share\file")
+            with self.assertRaises(FileNotFoundError):
+                unix_client.pipe_request({"op": "health"})
+            mock_open.assert_not_called()
+
+    def test_s5d_h2_fail_closed_unwrap_run_tool_checked_and_behavioral_lockdown(self) -> None:
+        # _unwrap_checked_response fails closed on non-dict, missing status, unknown status
+        for bad_resp in [
+            None,
+            ["ok"],
+            "ok",
+            {},
+            {"payload": {}},
+            {"status": "unknown_state"},
+            {"status": "Ok"},
+            {"status": 200},
+        ]:
+            with self.assertRaises(WardlineError, msg=f"expected fail-closed for {bad_resp!r}"):
+                _unwrap_checked_response(bad_resp)
+
+        # run_tool_checked inspects RunToolPayload explicitly
+        client = WardlineClient()
+
+        ok_proc = subprocess.CompletedProcess(
+            args=[],
+            returncode=0,
+            stdout=json.dumps(
+                {
+                    "status": "Ok",
+                    "exit_code": 0,
+                    "timed_out": False,
+                    "oom_killed": False,
+                    "emulation_detected": False,
+                }
+            ),
+            stderr="",
+        )
+        with patch("wardline_client.subprocess.run", return_value=ok_proc):
+            res = client.run_tool_checked("echo", ["hi"])
+            self.assertEqual(res["status"], "Ok")
+
+        # Sandbox kills & denials raise WardlineError / DeniedError
+        kill_cases = [
+            (
+                124,
+                {"status": "TimeoutKilled", "timed_out": True, "detail": "deadline"},
+                WardlineError,
+            ),
+            (
+                137,
+                {"status": "MemoryLimit", "oom_killed": True, "detail": "oom"},
+                WardlineError,
+            ),
+            (
+                1,
+                {"status": "PrismBlocked", "emulation_detected": True, "detail": "x64 emu"},
+                DeniedError,
+            ),
+            (
+                1,
+                {"status": "IsolationUnavailable", "detail": "no userns"},
+                WardlineError,
+            ),
+            (
+                0,
+                {"status": "Ok", "timed_out": True},
+                WardlineError,
+            ),
+            (
+                0,
+                {"status": "Ok", "oom_killed": True},
+                WardlineError,
+            ),
+            (
+                0,
+                {"status": "Ok", "emulation_detected": True},
+                DeniedError,
+            ),
+            (
+                EXIT_DENIED,
+                {"status": "denied", "reason": "LOLBin blocked"},
+                DeniedError,
+            ),
+            (
+                EXIT_APPROVAL_REQUIRED,
+                {
+                    "status": "approval_required",
+                    "ticket_id": "t-99",
+                    "action_digest_hex": "aa",
+                    "scope_key": "exec:foo",
+                    "reason": "gate",
+                },
+                ApprovalRequiredError,
+            ),
+        ]
+        for rc, payload, exc_cls in kill_cases:
+            proc = subprocess.CompletedProcess(
+                args=[], returncode=rc, stdout=json.dumps(payload), stderr=""
+            )
+            with patch("wardline_client.subprocess.run", return_value=proc):
+                with self.assertRaises(exc_cls, msg=f"rc={rc} payload={payload!r}"):
+                    client.run_tool_checked("tool")
+
+        # Behavioral lockdown & missing/non-bool panic_frozen fail closed in wrap_callable
+        called = False
+
+        def work(v: int) -> int:
+            nonlocal called
+            called = True
+            return v * 2
+
+        lockdown_snapshots = [
+            {"status": "ok", "payload": None},
+            {"status": "ok", "payload": {"policy_name": "p"}},  # missing panic_frozen
+            {"status": "ok", "payload": {"policy_name": "p", "panic_frozen": 0}},  # non-bool
+            {
+                "status": "ok",
+                "payload": {
+                    "policy_name": "p",
+                    "panic_frozen": False,
+                    "behavioral_status": {"tripped": True},
+                },
+            },
+            {
+                "status": "ok",
+                "payload": {
+                    "policy_name": "p",
+                    "panic_frozen": False,
+                    "behavioral_status": {},  # missing tripped=False
+                },
+            },
+            {
+                "status": "ok",
+                "payload": {
+                    "policy_name": "p",
+                    "panic_frozen": False,
+                    "behavioral_status": "corrupt",
+                },
+            },
+        ]
+        for snap in lockdown_snapshots:
+            called = False
+            guarded = WardlineToolWrapper(_RecordingClient([snap])).wrap_callable("work", work)
+            with self.assertRaises(DeniedError, msg=f"expected lockdown for {snap!r}"):
+                guarded(21)
+            self.assertFalse(called)
+
+        # Explicit panic_frozen=False and behavioral_status.tripped=False permits execution
+        armed_snap = {
+            "status": "ok",
+            "payload": {
+                "policy_name": "p",
+                "panic_frozen": False,
+                "behavioral_status": {"tripped": False},
+            },
+        }
+        guarded_ok = WardlineToolWrapper(_RecordingClient([armed_snap])).wrap_callable("work", work)
+        self.assertEqual(guarded_ok(21), 42)
+        self.assertTrue(called)
+
+    def test_s5d_m1_m3_m5_timeouts_cert_chain_and_cli_checked(self) -> None:
+        # S5D-M3: cert_chain parity on policy_reload, escrow_rollback, session_advance_phase
+        c = _RecordingClient()
+        cert = {"nodes": [{"id": "c-1"}]}
+        c.policy_reload()
+        c.policy_reload(cert_chain=cert)
+        c.escrow_rollback()
+        c.escrow_rollback(cert_chain=cert)
+        c.session_advance_phase("run")
+        c.session_advance_phase("run", cert_chain=cert)
+        self.assertEqual(
+            c.recorded,
+            [
+                {"op": "policy_reload"},
+                {"op": "policy_reload", "cert_chain": cert},
+                {"op": "escrow_rollback"},
+                {"op": "escrow_rollback", "cert_chain": cert},
+                {"op": "session_advance_phase", "target_phase": "run"},
+                {"op": "session_advance_phase", "target_phase": "run", "cert_chain": cert},
+            ],
+        )
+
+        # S5D-M1: timeout_secs validation and propagation to subprocess.run
+        with self.assertRaises(ValueError):
+            WardlineClient(timeout_secs=0)
+        with self.assertRaises(ValueError):
+            WardlineClient(timeout_secs=-1.0)
+        with self.assertRaises(ValueError):
+            WardlineClient(timeout_secs=float("nan"))
+
+        timed_client = WardlineClient(timeout_secs=7.5)
+        ok_doctor = subprocess.CompletedProcess(
+            args=[], returncode=0, stdout='{"ok": true}', stderr=""
+        )
+        with patch("wardline_client.subprocess.run", return_value=ok_doctor) as mock_run:
+            self.assertEqual(timed_client.doctor(), {"ok": True})
+            self.assertEqual(mock_run.call_args.kwargs["timeout"], 7.5)
+
+        # S5D-M5: _run_json_cli and unchecked fetch/run_tool DO NOT swallow non-zero exits
+        denied_proc = subprocess.CompletedProcess(
+            args=[],
+            returncode=EXIT_DENIED,
+            stdout='{"status": "denied", "reason": "blocked host"}',
+            stderr="",
+        )
+        with patch("wardline_client.subprocess.run", return_value=denied_proc):
+            with self.assertRaises(subprocess.CalledProcessError):
+                _run_json_cli(["wardline", "doctor", "--json"])
+            with self.assertRaises(subprocess.CalledProcessError):
+                timed_client.fetch("https://example.com/")
+            with self.assertRaises(subprocess.CalledProcessError):
+                timed_client.run_tool("evil")
+            # Checked helpers unwrap into typed DeniedError
+            with self.assertRaises(DeniedError):
+                timed_client.fetch_checked("https://example.com/")
+
+        # fetch_checked accepts valid EgressResponse payload on exit 0
+        egress_proc = subprocess.CompletedProcess(
+            args=[],
+            returncode=0,
+            stdout='{"status_code": 200, "bytes_received": 5, "body_utf8_lossy": "hello", "headers": []}',
+            stderr="",
+        )
+        with patch("wardline_client.subprocess.run", return_value=egress_proc):
+            fetched = timed_client.fetch_checked("https://example.com/")
+            self.assertEqual(fetched["status_code"], 200)
+
+        # fetch_checked fails closed on malformed exit-0 JSON without status or EgressResponse fields
+        bad_fetch_proc = subprocess.CompletedProcess(
+            args=[], returncode=0, stdout='{"unexpected": 1}', stderr=""
+        )
+        with patch("wardline_client.subprocess.run", return_value=bad_fetch_proc):
+            with self.assertRaises(WardlineError):
+                timed_client.fetch_checked("https://example.com/")
 
 
 if __name__ == "__main__":

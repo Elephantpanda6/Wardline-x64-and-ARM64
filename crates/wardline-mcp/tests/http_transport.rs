@@ -920,3 +920,106 @@ fn a2_m4_enforces_hard_wall_clock_deadline_against_slowloris() {
     handle.shutdown();
     handle.join();
 }
+
+#[test]
+fn s5a_m1_enforces_mcp_session_id_on_non_initialize_post_and_rejects_reinit() {
+    let handle = spawn_test_server(McpHttpConfig::default(), vec![]);
+    let addr = handle.bind_addr();
+    let auth_hdr = format!("Bearer {}", handle.auth_token());
+
+    // 1. Non-initialize requests/notifications/batches without Mcp-Session-Id -> 400 Bad Request.
+    for payload in [
+        br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#.as_slice(),
+        br#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#.as_slice(),
+        br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.as_slice(),
+        br#"{"jsonrpc":"2.0","method":"initialize"}"#.as_slice(),
+        br#"[{"jsonrpc":"2.0","id":1,"method":"initialize"}]"#.as_slice(),
+        br#"[{"jsonrpc":"2.0","id":1,"method":"initialize"},{"jsonrpc":"2.0","id":2,"method":"ping"}]"#.as_slice(),
+    ] {
+        let resp = send_http(addr, "POST", "/mcp", &[("Authorization", &auth_hdr)], payload);
+        assert_eq!(
+            resp.status,
+            400,
+            "expected 400 without Mcp-Session-Id for payload {}",
+            String::from_utf8_lossy(payload)
+        );
+        assert!(resp.body.contains("missing Mcp-Session-Id header"));
+    }
+
+    // 2. Single non-batch initialize without Mcp-Session-Id succeeds and mints a session ID.
+    let init_req = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#;
+    let init_resp = send_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[("Authorization", &auth_hdr)],
+        init_req,
+    );
+    assert_eq!(init_resp.status, 200);
+    let sid = init_resp
+        .headers
+        .get("mcp-session-id")
+        .expect("Mcp-Session-Id header")
+        .clone();
+
+    // 3. Re-initializing inside an already-established session (single or batch) -> 400 Bad Request.
+    let reinit_single = send_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[("Authorization", &auth_hdr), ("Mcp-Session-Id", &sid)],
+        init_req,
+    );
+    assert_eq!(reinit_single.status, 400);
+    assert!(reinit_single.body.contains("initialize is not allowed"));
+
+    let reinit_batch = send_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[("Authorization", &auth_hdr), ("Mcp-Session-Id", &sid)],
+        br#"[{"jsonrpc":"2.0","id":2,"method":"ping"},{"jsonrpc":"2.0","id":3,"method":"initialize","params":{}}]"#,
+    );
+    assert_eq!(reinit_batch.status, 400);
+    assert!(reinit_batch.body.contains("initialize is not allowed"));
+
+    handle.shutdown();
+    handle.join();
+}
+
+#[test]
+fn s5a_m2_rejects_bare_lf_and_bare_cr_header_desync() {
+    // 1. Slice parser rejects bare LF, bare CR, and bare LF-LF boundary desync before CRLFCRLF.
+    for raw in [
+        b"GET /healthz HTTP/1.1\nHost: 127.0.0.1\r\n\r\n".as_slice(),
+        b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\nX-Test: 1\r\n\r\n".as_slice(),
+        b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\rX-Test: 1\r\n\r\n".as_slice(),
+        b"POST /mcp HTTP/1.1\nHost: 127.0.0.1\n\nSMUGGLED\r\n\r\n".as_slice(),
+    ] {
+        let err = parse_http_request_slice(raw, 1024)
+            .expect_err("bare LF/CR header framing must fail closed");
+        assert!(
+            err.contains("bare LF") || err.contains("bare CR") || err.contains("boundary"),
+            "unexpected desync error: {err}"
+        );
+    }
+
+    // 2. Live HTTP server responds 400 Bad Request on bare LF / bare CR wire requests.
+    let handle = spawn_test_server(McpHttpConfig::default(), vec![]);
+    let addr = handle.bind_addr();
+
+    let bare_lf_reply = send_raw_http(
+        addr,
+        b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(bare_lf_reply.status, 400);
+
+    let bare_cr_reply = send_raw_http(
+        addr,
+        b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\rConnection: close\r\n\r\n",
+    );
+    assert_eq!(bare_cr_reply.status, 400);
+
+    handle.shutdown();
+    handle.join();
+}

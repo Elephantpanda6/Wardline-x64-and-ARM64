@@ -156,6 +156,11 @@ fi
 ARCHIVE_URL="${BASE_URL}/${ARCHIVE_NAME}"
 CHECKSUMS_URL="${BASE_URL}/SHA256SUMS"
 
+# Normalize trailing slashes (preserving root "/") so symlink checks never dereference a directory symlink.
+while [[ "${INSTALL_DIR}" != "/" && "${INSTALL_DIR}" == */ ]]; do
+  INSTALL_DIR="${INSTALL_DIR%/}"
+done
+
 if [[ "${DRY_RUN}" -eq 1 ]]; then
   echo "[wardline-install] Dry run:"
   echo "  os:           ${OS_TAG}"
@@ -166,6 +171,15 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
   echo "  install_dir:  ${INSTALL_DIR}"
   echo "  binaries:     ${BINARIES[*]}"
   exit 0
+fi
+
+if [[ -L "${INSTALL_DIR}" ]]; then
+  echo "[wardline-install] Fail-closed: install directory '${INSTALL_DIR}' is a symlink" >&2
+  exit 1
+fi
+if [[ -e "${INSTALL_DIR}" && ! -d "${INSTALL_DIR}" ]]; then
+  echo "[wardline-install] Fail-closed: install path '${INSTALL_DIR}' exists and is not a directory" >&2
+  exit 1
 fi
 
 TMP_DIR="$(mktemp -d)"
@@ -216,10 +230,120 @@ if [[ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]]; then
 fi
 echo "[wardline-install] Verified SHA-256: ${ACTUAL_SHA}"
 
+# Pre-inspect archive entries before extraction: reject symlinks, hardlinks, devices, FIFOs,
+# path traversal, absolute/option-like paths, duplicates, and any non-allowlisted entries.
+TAR_VERBOSE_OUT="$(tar -tvzf "${ARCHIVE_PATH}")"
+TAR_NAMES_OUT="$(tar -tzf "${ARCHIVE_PATH}")"
+if [[ -z "${TAR_VERBOSE_OUT}" || -z "${TAR_NAMES_OUT}" ]]; then
+  echo "[wardline-install] Fail-closed: archive '${ARCHIVE_NAME}' is empty" >&2
+  exit 1
+fi
+
+VERBOSE_LINES=()
+while IFS= read -r line; do
+  line="${line%$'\r'}"
+  VERBOSE_LINES+=("${line}")
+done <<< "${TAR_VERBOSE_OUT}"
+
+NAME_LINES=()
+while IFS= read -r line; do
+  line="${line%$'\r'}"
+  NAME_LINES+=("${line}")
+done <<< "${TAR_NAMES_OUT}"
+
+if [[ "${#VERBOSE_LINES[@]}" -eq 0 || "${#VERBOSE_LINES[@]}" -ne "${#NAME_LINES[@]}" ]]; then
+  echo "[wardline-install] Fail-closed: inconsistent tar archive listing for '${ARCHIVE_NAME}'" >&2
+  exit 1
+fi
+
+MODE_RE='^([-d])[rwxstST-]{9}[@+.]?[[:space:]]'
+SEEN_NAMES=()
+EXTRACT_MEMBERS=()
+
+is_seen_name() {
+  local needle="$1"
+  local existing
+  if [[ "${#SEEN_NAMES[@]}" -eq 0 ]]; then
+    return 1
+  fi
+  for existing in "${SEEN_NAMES[@]}"; do
+    if [[ "${existing}" == "${needle}" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+for ((i = 0; i < ${#NAME_LINES[@]}; i++)); do
+  vline="${VERBOSE_LINES[${i}]}"
+  entry="${NAME_LINES[${i}]}"
+
+  if [[ ! "${vline}" =~ ${MODE_RE} ]]; then
+    echo "[wardline-install] Fail-closed: rejected non-regular/unsafe archive entry '${vline}'" >&2
+    exit 1
+  fi
+  ftype="${BASH_REMATCH[1]}"
+
+  if [[ -z "${entry}" || "${entry}" == /* || "${entry}" == -* || "${entry}" == *".."* ]]; then
+    echo "[wardline-install] Fail-closed: rejected unsafe archive path '${entry}'" >&2
+    exit 1
+  fi
+
+  if [[ "${ftype}" == "d" ]]; then
+    if [[ "${entry}" != "." && "${entry}" != "./" ]]; then
+      echo "[wardline-install] Fail-closed: unexpected directory entry '${entry}' in archive" >&2
+      exit 1
+    fi
+    continue
+  fi
+
+  if [[ "${vline}" != *" ${entry}" && "${vline}" != *$'\t'"${entry}" ]]; then
+    echo "[wardline-install] Fail-closed: archive listing mismatch for entry '${entry}'" >&2
+    exit 1
+  fi
+
+  norm_name="${entry#./}"
+  if [[ "${norm_name}" == */* ]]; then
+    echo "[wardline-install] Fail-closed: nested archive entry '${entry}' rejected" >&2
+    exit 1
+  fi
+
+  case "${norm_name}" in
+    wardline|wardline-guard|wardline-mcp|wardline-verify|wardline-guest-agent)
+      if is_seen_name "${norm_name}"; then
+        echo "[wardline-install] Fail-closed: duplicate archive entry '${norm_name}'" >&2
+        exit 1
+      fi
+      SEEN_NAMES+=("${norm_name}")
+      EXTRACT_MEMBERS+=("${entry}")
+      ;;
+    SHA256SUMS)
+      if is_seen_name "${norm_name}"; then
+        echo "[wardline-install] Fail-closed: duplicate archive entry '${norm_name}'" >&2
+        exit 1
+      fi
+      SEEN_NAMES+=("${norm_name}")
+      ;;
+    *)
+      echo "[wardline-install] Fail-closed: unexpected archive entry '${entry}' not in allowlist" >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [[ "${#EXTRACT_MEMBERS[@]}" -ne "${#BINARIES[@]}" ]]; then
+  echo "[wardline-install] Fail-closed: archive missing required Wardline binaries (found ${#EXTRACT_MEMBERS[@]}/${#BINARIES[@]})" >&2
+  exit 1
+fi
+
 EXTRACT_DIR="${TMP_DIR}/extract"
 mkdir -p "${EXTRACT_DIR}"
-tar -xzf "${ARCHIVE_PATH}" -C "${EXTRACT_DIR}"
+tar -xzf "${ARCHIVE_PATH}" -C "${EXTRACT_DIR}" "${EXTRACT_MEMBERS[@]}"
 
+if [[ -L "${INSTALL_DIR}" ]]; then
+  echo "[wardline-install] Fail-closed: install directory '${INSTALL_DIR}' is a symlink" >&2
+  exit 1
+fi
 mkdir -p "${INSTALL_DIR}"
 for bin_name in "${BINARIES[@]}"; do
   src_path="${EXTRACT_DIR}/${bin_name}"
@@ -227,11 +351,16 @@ for bin_name in "${BINARIES[@]}"; do
     echo "[wardline-install] Fail-closed: expected regular binary '${bin_name}' missing from archive" >&2
     exit 1
   fi
+  dest_path="${INSTALL_DIR}/${bin_name}"
+  if [[ -L "${dest_path}" || -d "${dest_path}" ]]; then
+    echo "[wardline-install] Fail-closed: destination '${dest_path}' is a symlink or directory" >&2
+    exit 1
+  fi
   tmp_dest="$(mktemp "${INSTALL_DIR}/.${bin_name}.install.XXXXXX")"
   STAGED_TMP="${tmp_dest}"
   cp "${src_path}" "${tmp_dest}"
   chmod 0755 "${tmp_dest}"
-  mv -f "${tmp_dest}" "${INSTALL_DIR}/${bin_name}"
+  mv -f "${tmp_dest}" "${dest_path}"
   STAGED_TMP=""
 done
 

@@ -9,13 +9,19 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 use wardline_cert::{CertAuthority, WardCertChain};
 use wardline_core::IsolationLevel;
-use wardline_guard::{decode_hex_32, DEFAULT_PIPE_NAME};
+use wardline_guard::{decode_hex_32, default_ipc_endpoint};
+use wardline_mcp::fs_safe::{
+    read_regular_file_bounded, read_regular_file_string_bounded, read_secret_file_bounded,
+    reject_existing_non_regular_target, MAX_CERT_BYTES, MAX_POLICY_BYTES, MAX_SEED_BYTES,
+};
 use wardline_mcp::http::{start_mcp_http_server, McpHttpConfig};
+use wardline_mcp::learn::{reject_control_path_in_workspace, write_learn_output_safe};
 use wardline_mcp::poisoning::ToolPinStore;
 use wardline_mcp::registry::{check_server_entry, McpRegistry, McpServerEntry};
 use wardline_mcp::wrap::{WrapConfig, WrappedMcpProxy};
 use wardline_mcp::{McpServer, NamedPipeTransport};
 use wardline_policy::CompiledPolicy;
+use zeroize::Zeroizing;
 
 #[derive(Parser)]
 #[command(
@@ -28,9 +34,9 @@ struct Args {
     #[command(subcommand)]
     command: Option<McpCommand>,
 
-    /// Target hardened Named Pipe / Unix domain socket served by `wardline-guard`.
-    #[arg(long, default_value = DEFAULT_PIPE_NAME)]
-    pipe: String,
+    /// Target hardened Named Pipe / Unix domain socket served by `wardline-guard` (defaults to platform hardened endpoint).
+    #[arg(long)]
+    pipe: Option<String>,
 
     /// Record least-privilege capabilities observed during this session.
     #[arg(long, default_value_t = false)]
@@ -51,14 +57,19 @@ struct Args {
     /// Optional holder Ed25519 private seed file (64 hex chars) used to sign holder Proof-of-Possession proofs.
     #[arg(long)]
     holder_key: Option<PathBuf>,
+
+    /// Explicitly allow control files (--policy, --learn-out) inside writable workspace roots.
+    #[arg(long, default_value_t = false)]
+    allow_workspace_control_files: bool,
 }
 
 #[derive(Subcommand)]
 enum McpCommand {
     /// Serve the native Wardline MCP JSON-RPC 2.0 stdio loop forwarding to wardline-guard.
     Serve {
-        #[arg(long, default_value = DEFAULT_PIPE_NAME)]
-        pipe: String,
+        /// Target hardened Named Pipe / Unix domain socket served by `wardline-guard` (defaults to platform hardened endpoint).
+        #[arg(long)]
+        pipe: Option<String>,
         #[arg(long, default_value_t = false)]
         learn: bool,
         #[arg(long)]
@@ -71,15 +82,18 @@ enum McpCommand {
         /// Optional holder Ed25519 private seed file (64 hex chars) used to sign holder Proof-of-Possession proofs.
         #[arg(long)]
         holder_key: Option<PathBuf>,
+        /// Explicitly allow control files (--policy, --learn-out) inside writable workspace roots.
+        #[arg(long, default_value_t = false)]
+        allow_workspace_control_files: bool,
     },
     /// Serve the Wardline MCP Streamable HTTP (2025-03-26) transport forwarding to wardline-guard.
     ServeHttp {
         /// Bind address for the HTTP/HTTPS listener (loopback by default).
         #[arg(long, default_value = "127.0.0.1:8787")]
         bind: String,
-        /// Target hardened Named Pipe / Unix domain socket served by `wardline-guard`.
-        #[arg(long, default_value = DEFAULT_PIPE_NAME)]
-        pipe: String,
+        /// Target hardened Named Pipe / Unix domain socket served by `wardline-guard` (defaults to platform hardened endpoint).
+        #[arg(long)]
+        pipe: Option<String>,
         /// Static Bearer token for Authorization header (auto-generated on loopback if omitted).
         #[arg(long, env = "WARDLINE_MCP_TOKEN")]
         token: Option<String>,
@@ -120,10 +134,16 @@ enum McpCommand {
         working_dir: String,
         #[arg(long)]
         allow_tool: Vec<String>,
+        /// Optional vault directory whose secrets are scrubbed from wrapped stdout/stderr.
+        #[arg(long)]
+        vault: Option<PathBuf>,
         #[arg(long, default_value_t = false)]
         learn: bool,
         #[arg(long)]
         learn_out: Option<PathBuf>,
+        /// Explicitly allow control files (--policy, --learn-out, --vault) inside writable workspace roots.
+        #[arg(long, default_value_t = false)]
+        allow_workspace_control_files: bool,
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
@@ -200,14 +220,15 @@ fn parse_isolation(raw: &str) -> anyhow::Result<IsolationLevel> {
     }
 }
 
-fn load_compiled(path: &PathBuf) -> anyhow::Result<CompiledPolicy> {
-    let raw = std::fs::read_to_string(path)?;
+fn load_compiled(path: &Path) -> anyhow::Result<CompiledPolicy> {
+    let raw = read_regular_file_string_bounded(path, MAX_POLICY_BYTES, "policy")
+        .map_err(anyhow::Error::msg)?;
     Ok(CompiledPolicy::from_toml_str(&raw)?)
 }
 
 fn load_cert_chain(path: &Path) -> anyhow::Result<WardCertChain> {
-    let raw = std::fs::read(path)
-        .with_context(|| format!("reading WardCert chain '{}'", path.display()))?;
+    let raw = read_regular_file_bounded(path, MAX_CERT_BYTES, "WardCert chain")
+        .map_err(anyhow::Error::msg)?;
     if let Ok(chain) = serde_json::from_slice::<WardCertChain>(&raw) {
         return Ok(chain);
     }
@@ -228,10 +249,12 @@ fn load_cert_chain(path: &Path) -> anyhow::Result<WardCertChain> {
     Ok(chain)
 }
 
-fn load_holder_seed(path: &Path) -> anyhow::Result<[u8; 32]> {
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("reading holder key '{}'", path.display()))?;
-    decode_hex_32(&raw, "holder-key")
+fn load_holder_seed(path: &Path) -> anyhow::Result<Zeroizing<[u8; 32]>> {
+    let raw =
+        read_secret_file_bounded(path, MAX_SEED_BYTES, "holder key").map_err(anyhow::Error::msg)?;
+    let text = std::str::from_utf8(&raw)
+        .with_context(|| format!("holder key '{}' is not valid UTF-8", path.display()))?;
+    decode_hex_32(text, "holder-key").map(Zeroizing::new)
 }
 
 fn build_mcp_server(
@@ -252,8 +275,8 @@ fn build_mcp_server(
     if let Some(cert_path) = cert {
         let chain = load_cert_chain(cert_path)?;
         let seed = holder_key.map(load_holder_seed).transpose()?;
-        if let Some(s) = seed {
-            let expected_pk = CertAuthority::from_seed(s).public_key_bytes();
+        if let Some(ref s) = seed {
+            let expected_pk = CertAuthority::from_seed(**s).public_key_bytes();
             let leaf_pk = chain
                 .nodes
                 .last()
@@ -263,32 +286,55 @@ fn build_mcp_server(
                 anyhow::bail!("--holder-key public key does not match leaf WardCert holder_pubkey");
             }
         }
-        server = server.with_operator_cert(chain, seed);
+        server = server.with_operator_cert(chain, seed.as_deref().copied());
     }
     Ok(server)
 }
 
-fn run_serve(
-    pipe: String,
+struct ServeArgs {
+    pipe: Option<String>,
     learn: bool,
     policy: Option<PathBuf>,
     learn_out: Option<PathBuf>,
     cert: Option<PathBuf>,
     holder_key: Option<PathBuf>,
-) -> anyhow::Result<()> {
-    let mut server = build_mcp_server(pipe, learn, cert.as_deref(), holder_key.as_deref())?;
+    allow_workspace_control_files: bool,
+}
+
+fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
+    if let Some(ref out_path) = args.learn_out {
+        reject_existing_non_regular_target(out_path, "learn-out").map_err(anyhow::Error::msg)?;
+    }
+    let compiled_baseline = args.policy.as_deref().map(load_compiled).transpose()?;
+    if let Some(ref compiled) = compiled_baseline {
+        if !args.allow_workspace_control_files {
+            if let Some(ref p) = args.policy {
+                reject_control_path_in_workspace("policy", p, None, compiled)
+                    .map_err(anyhow::Error::msg)?;
+            }
+            if let Some(ref out_path) = args.learn_out {
+                reject_control_path_in_workspace("learn-out", out_path, None, compiled)
+                    .map_err(anyhow::Error::msg)?;
+            }
+        }
+    }
+
+    let pipe = args.pipe.unwrap_or_else(default_ipc_endpoint);
+    let mut server = build_mcp_server(
+        pipe,
+        args.learn,
+        args.cert.as_deref(),
+        args.holder_key.as_deref(),
+    )?;
     let stdin = std::io::stdin().lock();
     let stdout = std::io::stdout().lock();
     server.run_stdio_loop(stdin, stdout)?;
 
-    if learn {
-        let baseline = match policy {
-            Some(ref p) => Some(load_compiled(p)?.manifest),
-            None => None,
-        };
-        if let Some(diff) = server.render_learn_diff_toml(baseline.as_ref()) {
-            if let Some(out_path) = learn_out {
-                std::fs::write(&out_path, diff)?;
+    if args.learn {
+        let baseline_manifest = compiled_baseline.map(|c| c.manifest);
+        if let Some(diff) = server.render_learn_diff_toml(baseline_manifest.as_ref()) {
+            if let Some(out_path) = args.learn_out {
+                write_learn_output_safe(&out_path, &diff).map_err(anyhow::Error::msg)?;
             } else {
                 eprintln!("{diff}");
             }
@@ -299,7 +345,7 @@ fn run_serve(
 
 struct ServeHttpArgs {
     bind: String,
-    pipe: String,
+    pipe: Option<String>,
     token: Option<String>,
     allow_origin: Vec<String>,
     max_body_bytes: usize,
@@ -312,8 +358,9 @@ struct ServeHttpArgs {
 }
 
 fn run_serve_http(args: ServeHttpArgs) -> anyhow::Result<()> {
+    let pipe = args.pipe.unwrap_or_else(default_ipc_endpoint);
     let server = build_mcp_server(
-        args.pipe,
+        pipe,
         false,
         args.cert.as_deref(),
         args.holder_key.as_deref(),
@@ -365,14 +412,15 @@ fn run_serve_http(args: ServeHttpArgs) -> anyhow::Result<()> {
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     match args.command {
-        None => run_serve(
-            args.pipe,
-            args.learn,
-            args.policy,
-            args.learn_out,
-            args.cert,
-            args.holder_key,
-        ),
+        None => run_serve(ServeArgs {
+            pipe: args.pipe,
+            learn: args.learn,
+            policy: args.policy,
+            learn_out: args.learn_out,
+            cert: args.cert,
+            holder_key: args.holder_key,
+            allow_workspace_control_files: args.allow_workspace_control_files,
+        }),
         Some(McpCommand::Serve {
             pipe,
             learn,
@@ -380,7 +428,16 @@ fn main() -> anyhow::Result<()> {
             learn_out,
             cert,
             holder_key,
-        }) => run_serve(pipe, learn, policy, learn_out, cert, holder_key),
+            allow_workspace_control_files,
+        }) => run_serve(ServeArgs {
+            pipe,
+            learn,
+            policy,
+            learn_out,
+            cert,
+            holder_key,
+            allow_workspace_control_files,
+        }),
         Some(McpCommand::ServeHttp {
             bind,
             pipe,
@@ -412,11 +469,30 @@ fn main() -> anyhow::Result<()> {
             isolation,
             working_dir,
             allow_tool,
+            vault,
             learn,
             learn_out,
+            allow_workspace_control_files,
             command,
         }) => {
+            if let Some(ref out_path) = learn_out {
+                reject_existing_non_regular_target(out_path, "learn-out")
+                    .map_err(anyhow::Error::msg)?;
+            }
             let compiled = load_compiled(&policy)?;
+            if !allow_workspace_control_files {
+                let base_dir = Some(Path::new(&working_dir));
+                reject_control_path_in_workspace("policy", &policy, base_dir, &compiled)
+                    .map_err(anyhow::Error::msg)?;
+                if let Some(ref out_path) = learn_out {
+                    reject_control_path_in_workspace("learn-out", out_path, base_dir, &compiled)
+                        .map_err(anyhow::Error::msg)?;
+                }
+                if let Some(ref vault_dir) = vault {
+                    reject_control_path_in_workspace("vault", vault_dir, base_dir, &compiled)
+                        .map_err(anyhow::Error::msg)?;
+                }
+            }
             let isolation = parse_isolation(&isolation)?;
             let baseline_manifest = compiled.manifest.clone();
             let (exe, cmd_args) = command
@@ -434,13 +510,24 @@ fn main() -> anyhow::Result<()> {
             };
             let mut proxy =
                 WrappedMcpProxy::new(cfg, compiled, learn).map_err(|e| anyhow::anyhow!(e))?;
+            if let Some(ref vault_dir) = vault {
+                let vault_store = wardline_vault::VaultStore::open(vault_dir)
+                    .with_context(|| format!("opening vault '{}'", vault_dir.display()))?;
+                let secrets = vault_store.all_secrets_for_scrubbing().with_context(|| {
+                    format!(
+                        "loading vault secrets for scrubbing from '{}'",
+                        vault_dir.display()
+                    )
+                })?;
+                proxy = proxy.with_scrub_secret_bytes(secrets);
+            }
             let stdin = std::io::stdin().lock();
-            let stdout = std::io::stdout().lock();
-            proxy.run_stdio_proxy(stdin, stdout)?;
+            let stdout = Arc::new(Mutex::new(std::io::stdout()));
+            proxy.run_stdio_proxy_shared(stdin, stdout)?;
             if let Some(rec) = proxy.learn.as_ref() {
                 let diff = rec.render_toml_diff(Some(&baseline_manifest));
                 if let Some(out_path) = learn_out {
-                    std::fs::write(out_path, diff)?;
+                    write_learn_output_safe(&out_path, &diff).map_err(anyhow::Error::msg)?;
                 } else {
                     eprintln!("{diff}");
                 }

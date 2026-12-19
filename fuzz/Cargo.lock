@@ -1263,6 +1263,7 @@ dependencies = [
  "thiserror",
  "uuid",
  "wardline-core",
+ "wardline-platform",
 ]
 
 [[package]]
@@ -1412,6 +1413,7 @@ dependencies = [
  "wardline-policy",
  "wardline-sandbox",
  "wardline-vault",
+ "zeroize",
 ]
 
 [[package]]
@@ -1463,6 +1465,7 @@ name = "wardline-vault"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "blake3",
  "chacha20poly1305",
  "rand",
  "serde",
