@@ -10,7 +10,10 @@ pub mod tls;
 pub mod wrap;
 
 pub use gateway::{GatewayDecisionLog, GatewayServerConfig, McpGateway, UpstreamMcpBackend};
-pub use http::{start_mcp_http_server, McpHttpConfig, McpHttpHandle, MCP_HTTP_PROTOCOL_VERSION};
+pub use http::{
+    parse_http_request_slice, start_mcp_http_server, McpHttpConfig, McpHttpHandle,
+    MCP_HTTP_PROTOCOL_VERSION,
+};
 pub use poisoning::{
     canonical_tool_digest, has_high_severity_findings, scan_tool_definition, PinVerification,
     PoisonFinding, PoisonSeverity, ToolPinEntry, ToolPinStore, MAX_TOOL_DESCRIPTION_BYTES,
@@ -205,7 +208,8 @@ fn tool_catalog() -> Value {
                             "items": { "type": "array", "items": { "type": "string" }, "minItems": 2, "maxItems": 2 }
                         },
                         "cert_chain": { "type": "object" },
-                        "approval_ticket_id": { "type": "string" }
+                        "approval_ticket_id": { "type": "string" },
+                        "agent_id": { "type": "string" }
                     }
                 }
             },
@@ -227,7 +231,8 @@ fn tool_catalog() -> Value {
                         "grant_id": { "type": "string" },
                         "timeout_ms": { "type": "integer" },
                         "cert_chain": { "type": "object" },
-                        "approval_ticket_id": { "type": "string" }
+                        "approval_ticket_id": { "type": "string" },
+                        "agent_id": { "type": "string" }
                     }
                 }
             },
@@ -243,7 +248,8 @@ fn tool_catalog() -> Value {
                         "as_opaque_handle": { "type": "boolean" },
                         "allowed_hosts": { "type": "array", "items": { "type": "string" } },
                         "allow_fs_write": { "type": "boolean" },
-                        "cert_chain": { "type": "object" }
+                        "cert_chain": { "type": "object" },
+                        "agent_id": { "type": "string" }
                     }
                 }
             },
@@ -259,7 +265,8 @@ fn tool_catalog() -> Value {
                         "content_b64": { "type": "string" },
                         "append": { "type": "boolean" },
                         "cert_chain": { "type": "object" },
-                        "approval_ticket_id": { "type": "string" }
+                        "approval_ticket_id": { "type": "string" },
+                        "agent_id": { "type": "string" }
                     }
                 }
             },
@@ -271,7 +278,12 @@ fn tool_catalog() -> Value {
             {
                 "name": "wardline_provenance_status",
                 "description": "Inspect current PE-OCH provenance taint label, session phase, opaque handle count, and escrow state.",
-                "inputSchema": { "type": "object", "properties": {} }
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "agent_id": { "type": "string" }
+                    }
+                }
             },
             {
                 "name": "wardline_session_advance",
@@ -281,7 +293,8 @@ fn tool_catalog() -> Value {
                     "required": ["target_phase"],
                     "properties": {
                         "target_phase": { "type": "string", "enum": ["setup", "run"] },
-                        "cert_chain": { "type": "object" }
+                        "cert_chain": { "type": "object" },
+                        "agent_id": { "type": "string" }
                     }
                 }
             },
@@ -296,7 +309,8 @@ fn tool_catalog() -> Value {
                         "allowed_hosts": { "type": "array", "items": { "type": "string" } },
                         "allow_fs_write": { "type": "boolean" },
                         "ttl_secs": { "type": "integer" },
-                        "cert_chain": { "type": "object" }
+                        "cert_chain": { "type": "object" },
+                        "agent_id": { "type": "string" }
                     }
                 }
             },
@@ -306,7 +320,10 @@ fn tool_catalog() -> Value {
                 "inputSchema": {
                     "type": "object",
                     "required": ["handle"],
-                    "properties": { "handle": { "type": "string" } }
+                    "properties": {
+                        "handle": { "type": "string" },
+                        "agent_id": { "type": "string" }
+                    }
                 }
             },
             {
@@ -316,14 +333,20 @@ fn tool_catalog() -> Value {
                     "type": "object",
                     "properties": {
                         "label": { "type": "string" },
-                        "cert_chain": { "type": "object" }
+                        "cert_chain": { "type": "object" },
+                        "agent_id": { "type": "string" }
                     }
                 }
             },
             {
                 "name": "wardline_escrow_status",
                 "description": "Inspect the active CoW escrow transaction status and workspace diff.",
-                "inputSchema": { "type": "object", "properties": {} }
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "agent_id": { "type": "string" }
+                    }
+                }
             },
             {
                 "name": "wardline_escrow_commit",
@@ -332,7 +355,8 @@ fn tool_catalog() -> Value {
                     "type": "object",
                     "properties": {
                         "approval_ticket_id": { "type": "string" },
-                        "cert_chain": { "type": "object" }
+                        "cert_chain": { "type": "object" },
+                        "agent_id": { "type": "string" }
                     }
                 }
             },
@@ -342,7 +366,8 @@ fn tool_catalog() -> Value {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "cert_chain": { "type": "object" }
+                        "cert_chain": { "type": "object" },
+                        "agent_id": { "type": "string" }
                     }
                 }
             },
@@ -352,6 +377,45 @@ fn tool_catalog() -> Value {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "cert_chain": { "type": "object" }
+                    }
+                }
+            },
+            {
+                "name": "wardline_subagent_spawn",
+                "description": "Spawn a scoped subagent session with optional parent lineage, action budget, initial session phase, and isolated CoW escrow.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["label"],
+                    "properties": {
+                        "label": { "type": "string" },
+                        "parent_agent_id": { "type": "string" },
+                        "max_actions": { "type": "integer" },
+                        "initial_phase": { "type": "string", "enum": ["setup", "run"] },
+                        "isolated_escrow": { "type": "boolean" },
+                        "cert_chain": { "type": "object" }
+                    }
+                }
+            },
+            {
+                "name": "wardline_subagent_list",
+                "description": "List active subagent sessions registered with the Guard daemon.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "cert_chain": { "type": "object" }
+                    }
+                }
+            },
+            {
+                "name": "wardline_subagent_revoke",
+                "description": "Revoke an active subagent session (and its descendants) immediately.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["agent_id"],
+                    "properties": {
+                        "agent_id": { "type": "string" },
+                        "reason": { "type": "string" },
                         "cert_chain": { "type": "object" }
                     }
                 }
@@ -441,6 +505,58 @@ struct WriteArgs {
     cert_chain: Option<WardCertChain>,
     #[serde(default)]
     approval_ticket_id: Option<Uuid>,
+}
+
+#[derive(Deserialize)]
+struct SubagentSpawnArgs {
+    label: String,
+    #[serde(default)]
+    parent_agent_id: Option<String>,
+    #[serde(default)]
+    max_actions: Option<u64>,
+    #[serde(default)]
+    initial_phase: Option<String>,
+    #[serde(default)]
+    isolated_escrow: bool,
+    #[serde(default)]
+    cert_chain: Option<WardCertChain>,
+}
+
+#[derive(Deserialize)]
+struct SubagentRevokeArgs {
+    agent_id: String,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    cert_chain: Option<WardCertChain>,
+}
+
+fn parse_subagent_phase(raw: &str) -> Result<SessionPhase, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "setup" | "plan" => Ok(SessionPhase::Setup),
+        "run" | "execute" | "verify" => Ok(SessionPhase::Run),
+        other => Err(format!(
+            "invalid session phase '{other}'; expected 'setup' or 'run'"
+        )),
+    }
+}
+
+fn is_scopeable_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "wardline_exec"
+            | "wardline_fetch"
+            | "wardline_fs_read"
+            | "wardline_fs_write"
+            | "wardline_provenance_status"
+            | "wardline_session_advance"
+            | "wardline_opaque_mint"
+            | "wardline_opaque_inspect"
+            | "wardline_escrow_begin"
+            | "wardline_escrow_status"
+            | "wardline_escrow_commit"
+            | "wardline_escrow_rollback"
+    )
 }
 
 fn parse_method(m: &str) -> Result<NetMethod, String> {
@@ -548,11 +664,9 @@ impl<T: GuardTransport> McpServer<T> {
         self
     }
 
-    fn attach_operator_cert_and_pop(&self, mut req: GuardRequest) -> Result<GuardRequest, String> {
-        let Some(ref cert) = self.operator_cert else {
-            return Ok(req);
-        };
-        let is_cert_bearing = match &mut req {
+    fn inject_operator_cert(req: &mut GuardRequest, cert: &WardCertChain) -> bool {
+        match req {
+            GuardRequest::Scoped { request, .. } => Self::inject_operator_cert(request, cert),
             GuardRequest::RunTool { cert_chain, .. }
             | GuardRequest::HttpFetch { cert_chain, .. }
             | GuardRequest::BrokerFileRead { cert_chain, .. }
@@ -565,7 +679,10 @@ impl<T: GuardTransport> McpServer<T> {
             | GuardRequest::PolicyReload { cert_chain }
             | GuardRequest::ConsoleSnapshot { cert_chain }
             | GuardRequest::ApprovalDecide { cert_chain, .. }
-            | GuardRequest::CertRevokeList { cert_chain } => {
+            | GuardRequest::CertRevokeList { cert_chain }
+            | GuardRequest::SubagentSpawn { cert_chain, .. }
+            | GuardRequest::SubagentList { cert_chain }
+            | GuardRequest::SubagentRevoke { cert_chain, .. } => {
                 *cert_chain = Some(cert.clone());
                 true
             }
@@ -575,7 +692,14 @@ impl<T: GuardTransport> McpServer<T> {
             | GuardRequest::OpaqueInspect { .. }
             | GuardRequest::EscrowStatus
             | GuardRequest::Authenticated { .. } => false,
+        }
+    }
+
+    fn attach_operator_cert_and_pop(&self, mut req: GuardRequest) -> Result<GuardRequest, String> {
+        let Some(ref cert) = self.operator_cert else {
+            return Ok(req);
         };
+        let is_cert_bearing = Self::inject_operator_cert(&mut req, cert);
         if !is_cert_bearing {
             return Ok(req);
         }
@@ -600,18 +724,35 @@ impl<T: GuardTransport> McpServer<T> {
     }
 
     fn build_guard_request(&self, tool_name: &str, args: Value) -> Result<GuardRequest, String> {
-        match tool_name {
+        let scope_agent_id = if is_scopeable_tool(tool_name) {
+            match args.get("agent_id") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                }
+                Some(_) => return Err("invalid 'agent_id': expected string".to_string()),
+            }
+        } else {
+            None
+        };
+
+        let inner = match tool_name {
             "wardline_exec" => {
                 let a: ExecArgs =
                     serde_json::from_value(args).map_err(|e| format!("invalid params: {e}"))?;
-                Ok(GuardRequest::RunTool {
+                GuardRequest::RunTool {
                     executable: a.executable,
                     args: a.args,
                     working_dir: a.working_dir,
                     env_overrides: a.env_overrides,
                     cert_chain: a.cert_chain,
                     approval_ticket_id: a.approval_ticket_id,
-                })
+                }
             }
             "wardline_fetch" => {
                 let a: FetchArgs =
@@ -621,7 +762,7 @@ impl<T: GuardTransport> McpServer<T> {
                     (None, Some(txt)) => Some(B64.encode(txt.as_bytes())),
                     (None, None) => None,
                 };
-                Ok(GuardRequest::HttpFetch {
+                GuardRequest::HttpFetch {
                     method: parse_method(&a.method)?,
                     url: a.url,
                     headers: a.headers,
@@ -630,19 +771,19 @@ impl<T: GuardTransport> McpServer<T> {
                     timeout_ms: a.timeout_ms,
                     cert_chain: a.cert_chain,
                     approval_ticket_id: a.approval_ticket_id,
-                })
+                }
             }
             "wardline_fs_read" => {
                 let a: ReadArgs =
                     serde_json::from_value(args).map_err(|e| format!("invalid params: {e}"))?;
-                Ok(GuardRequest::BrokerFileRead {
+                GuardRequest::BrokerFileRead {
                     path: a.path,
                     max_bytes: a.max_bytes,
                     as_opaque_handle: a.as_opaque_handle,
                     allowed_hosts: a.allowed_hosts,
                     allow_fs_write: a.allow_fs_write,
                     cert_chain: a.cert_chain,
-                })
+                }
             }
             "wardline_fs_write" => {
                 let a: WriteArgs =
@@ -654,16 +795,16 @@ impl<T: GuardTransport> McpServer<T> {
                         return Err("wardline_fs_write requires 'content' or 'content_b64'".into())
                     }
                 };
-                Ok(GuardRequest::BrokerFileWrite {
+                GuardRequest::BrokerFileWrite {
                     path: a.path,
                     content_b64,
                     append: a.append,
                     cert_chain: a.cert_chain,
                     approval_ticket_id: a.approval_ticket_id,
-                })
+                }
             }
-            "wardline_learn" => Ok(GuardRequest::CapabilityLearn),
-            "wardline_provenance_status" => Ok(GuardRequest::ProvenanceStatus),
+            "wardline_learn" => GuardRequest::CapabilityLearn,
+            "wardline_provenance_status" => GuardRequest::ProvenanceStatus,
             "wardline_session_advance" => {
                 let phase = args
                     .get("target_phase")
@@ -680,10 +821,10 @@ impl<T: GuardTransport> McpServer<T> {
                     .map(serde_json::from_value)
                     .transpose()
                     .map_err(|e| format!("invalid cert_chain: {e}"))?;
-                Ok(GuardRequest::SessionAdvancePhase {
+                GuardRequest::SessionAdvancePhase {
                     target_phase,
                     cert_chain,
-                })
+                }
             }
             "wardline_opaque_mint" => {
                 #[derive(Deserialize)]
@@ -703,13 +844,13 @@ impl<T: GuardTransport> McpServer<T> {
                 }
                 let a: MintArgs =
                     serde_json::from_value(args).map_err(|e| format!("invalid params: {e}"))?;
-                Ok(GuardRequest::OpaqueMint {
+                GuardRequest::OpaqueMint {
                     content_b64: a.content_b64,
                     allowed_hosts: a.allowed_hosts,
                     allow_fs_write: a.allow_fs_write,
                     ttl_secs: a.ttl_secs,
                     cert_chain: a.cert_chain,
-                })
+                }
             }
             "wardline_opaque_inspect" => {
                 let handle = args
@@ -717,7 +858,7 @@ impl<T: GuardTransport> McpServer<T> {
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| "missing 'handle'".to_string())?
                     .to_string();
-                Ok(GuardRequest::OpaqueInspect { handle })
+                GuardRequest::OpaqueInspect { handle }
             }
             "wardline_escrow_begin" => {
                 let label = args
@@ -730,9 +871,9 @@ impl<T: GuardTransport> McpServer<T> {
                     .map(serde_json::from_value)
                     .transpose()
                     .map_err(|e| format!("invalid cert_chain: {e}"))?;
-                Ok(GuardRequest::EscrowBegin { label, cert_chain })
+                GuardRequest::EscrowBegin { label, cert_chain }
             }
-            "wardline_escrow_status" => Ok(GuardRequest::EscrowStatus),
+            "wardline_escrow_status" => GuardRequest::EscrowStatus,
             "wardline_escrow_commit" => {
                 let approval_ticket_id = args
                     .get("approval_ticket_id")
@@ -746,10 +887,10 @@ impl<T: GuardTransport> McpServer<T> {
                     .map(serde_json::from_value)
                     .transpose()
                     .map_err(|e| format!("invalid cert_chain: {e}"))?;
-                Ok(GuardRequest::EscrowCommit {
+                GuardRequest::EscrowCommit {
                     approval_ticket_id,
                     cert_chain,
-                })
+                }
             }
             "wardline_escrow_rollback" => {
                 let cert_chain = args
@@ -758,7 +899,7 @@ impl<T: GuardTransport> McpServer<T> {
                     .map(serde_json::from_value)
                     .transpose()
                     .map_err(|e| format!("invalid cert_chain: {e}"))?;
-                Ok(GuardRequest::EscrowRollback { cert_chain })
+                GuardRequest::EscrowRollback { cert_chain }
             }
             "wardline_policy_reload" => {
                 let cert_chain = args
@@ -767,9 +908,59 @@ impl<T: GuardTransport> McpServer<T> {
                     .map(serde_json::from_value)
                     .transpose()
                     .map_err(|e| format!("invalid cert_chain: {e}"))?;
-                Ok(GuardRequest::PolicyReload { cert_chain })
+                GuardRequest::PolicyReload { cert_chain }
             }
-            other => Err(format!("unknown tool '{other}'")),
+            "wardline_subagent_spawn" => {
+                let a: SubagentSpawnArgs =
+                    serde_json::from_value(args).map_err(|e| format!("invalid params: {e}"))?;
+                if a.label.trim().is_empty() {
+                    return Err("wardline_subagent_spawn requires a non-empty 'label'".into());
+                }
+                let initial_phase = a
+                    .initial_phase
+                    .as_deref()
+                    .map(parse_subagent_phase)
+                    .transpose()?;
+                GuardRequest::SubagentSpawn {
+                    label: a.label,
+                    parent_agent_id: a.parent_agent_id,
+                    max_actions: a.max_actions,
+                    initial_phase,
+                    isolated_escrow: a.isolated_escrow,
+                    cert_chain: a.cert_chain,
+                }
+            }
+            "wardline_subagent_list" => {
+                let cert_chain = args
+                    .get("cert_chain")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|e| format!("invalid cert_chain: {e}"))?;
+                GuardRequest::SubagentList { cert_chain }
+            }
+            "wardline_subagent_revoke" => {
+                let a: SubagentRevokeArgs =
+                    serde_json::from_value(args).map_err(|e| format!("invalid params: {e}"))?;
+                if a.agent_id.trim().is_empty() {
+                    return Err("wardline_subagent_revoke requires a non-empty 'agent_id'".into());
+                }
+                GuardRequest::SubagentRevoke {
+                    agent_id: a.agent_id,
+                    reason: a.reason,
+                    cert_chain: a.cert_chain,
+                }
+            }
+            other => return Err(format!("unknown tool '{other}'")),
+        };
+
+        if let Some(agent_id) = scope_agent_id {
+            Ok(GuardRequest::Scoped {
+                agent_id,
+                request: Box::new(inner),
+            })
+        } else {
+            Ok(inner)
         }
     }
 
@@ -1007,7 +1198,7 @@ mod tests {
         assert_eq!(lines.len(), 6);
         assert_eq!(lines[0]["id"], 1);
         assert_eq!(lines[0]["result"]["serverInfo"]["name"], "wardline-mcp");
-        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 14);
+        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 17);
         assert_eq!(lines[2]["result"]["isError"], false);
         assert_eq!(lines[3]["result"]["isError"], true);
         assert!(lines[3]["result"]["content"][0]["text"]

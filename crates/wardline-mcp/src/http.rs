@@ -759,6 +759,30 @@ fn read_http_request<R: Read>(
     })
 }
 
+/// Decoded HTTP/1.1 request tuple `(method, path, headers, body)`.
+pub type ParsedHttpRequestParts = (String, String, Vec<(String, String)>, Vec<u8>);
+
+/// Parses a single HTTP/1.1 request frame from an in-memory byte slice using the exact
+/// production MCP Streamable HTTP framing and chunked-encoding decoder.
+pub fn parse_http_request_slice(
+    raw: &[u8],
+    max_body_bytes: usize,
+) -> Result<ParsedHttpRequestParts, String> {
+    let mut cursor = io::Cursor::new(raw);
+    match read_http_request(&mut cursor, max_body_bytes) {
+        Ok(req) => Ok((req.method, req.path, req.headers, req.body)),
+        Err(HttpReadError::Eof) => Err("unexpected EOF".to_string()),
+        Err(HttpReadError::BadRequest(msg)) => Err(msg),
+        Err(HttpReadError::HeadersTooLarge) => {
+            Err("HTTP request headers exceed maximum size".to_string())
+        }
+        Err(HttpReadError::PayloadTooLarge) => {
+            Err("request payload exceeds configured max_body_bytes limit".to_string())
+        }
+        Err(HttpReadError::Io(e)) => Err(format!("I/O error: {e}")),
+    }
+}
+
 fn find_unique_header<'a>(
     headers: &'a [(String, String)],
     name: &str,

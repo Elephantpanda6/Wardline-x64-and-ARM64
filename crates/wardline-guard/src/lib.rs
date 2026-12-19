@@ -9,6 +9,7 @@ pub mod pe_och;
 pub mod pipe_server;
 pub mod protocol;
 pub mod reload;
+pub mod subagents;
 
 use std::path::{Path, PathBuf};
 
@@ -25,9 +26,14 @@ pub use pipe_server::{send_pipe_request, serve_hardened_pipe, PipeClient};
 pub use protocol::{
     compute_request_pop_digest, ApprovalDecidePayload, CertRevokeListPayload,
     ConsoleSnapshotPayload, GuardRequest, GuardResponse, PendingApprovalSummary,
-    PolicyReloadPayload, DEFAULT_PIPE_NAME,
+    PolicyReloadPayload, SubagentListPayload, SubagentRevokePayload, SubagentSpawnPayload,
+    SubagentSummary, DEFAULT_PIPE_NAME,
 };
 pub use reload::{PolicyReloader, ReloadOutcome};
+pub use subagents::{
+    SubagentManager, MAX_ACTIVE_SUBAGENTS, MAX_SUBAGENT_DEPTH, MAX_SUBAGENT_LABEL_LEN,
+    ROOT_AGENT_ID,
+};
 
 pub fn guard_banner() -> String {
     let (arch, abi) = wardline_sandbox::engine_identity();

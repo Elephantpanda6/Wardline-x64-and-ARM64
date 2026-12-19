@@ -1,0 +1,8 @@
+POST /mcp HTTP/1.1
+Host: 127.0.0.1:8788
+Authorization: Bearer fuzz-test-token
+Origin: http://127.0.0.1
+Content-Type: application/json
+Content-Length: 58
+
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}

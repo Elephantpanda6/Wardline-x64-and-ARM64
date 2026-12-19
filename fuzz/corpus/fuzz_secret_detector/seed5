@@ -1,0 +1,4 @@
+scrubbed = "[WARDLINE_REDACTED]"
+pattern = "[WARDLINE_PATTERN_REDACTED:high_entropy_assignment]"
+handle = "wl://cap/0123456789abcdef0123456789abcdef"
+short_token = "abc123"

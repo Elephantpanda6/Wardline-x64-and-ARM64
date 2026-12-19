@@ -1,0 +1,3 @@
+# Truncated PEM header boundary fixture
+-----BEGIN PRIVATE KEY-----
+DUMMY_NOT_A_KEY_TRUNCATED_FIXTURE

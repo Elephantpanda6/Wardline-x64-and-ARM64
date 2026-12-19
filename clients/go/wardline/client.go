@@ -382,6 +382,63 @@ func buildAuthenticatedRequest(innerRequest map[string]any, certProof any) (map[
 	}, nil
 }
 
+func buildSubagentSpawnRequest(
+	label string,
+	parentAgentID string,
+	maxActions *uint64,
+	initialPhase string,
+	isolatedEscrow bool,
+	certChain map[string]any,
+) map[string]any {
+	req := map[string]any{
+		"op":              "subagent_spawn",
+		"label":           label,
+		"isolated_escrow": isolatedEscrow,
+	}
+	if parentAgentID != "" {
+		req["parent_agent_id"] = parentAgentID
+	}
+	if maxActions != nil {
+		req["max_actions"] = *maxActions
+	}
+	if initialPhase != "" {
+		req["initial_phase"] = initialPhase
+	}
+	if certChain != nil {
+		req["cert_chain"] = certChain
+	}
+	return req
+}
+
+func buildSubagentListRequest(certChain map[string]any) map[string]any {
+	return withCertChain(map[string]any{"op": "subagent_list"}, certChain)
+}
+
+func buildSubagentRevokeRequest(agentID, reason string, certChain map[string]any) map[string]any {
+	req := map[string]any{
+		"op":       "subagent_revoke",
+		"agent_id": agentID,
+	}
+	if reason != "" {
+		req["reason"] = reason
+	}
+	if certChain != nil {
+		req["cert_chain"] = certChain
+	}
+	return req
+}
+
+func buildScopedRequest(agentID string, inner map[string]any) (map[string]any, error) {
+	if op, ok := inner["op"].(string); ok && op == "scoped" {
+		return nil, errors.New("nested Scoped request wrapper is not allowed")
+	}
+	return map[string]any{
+		"op":       "scoped",
+		"agent_id": agentID,
+		"request":  inner,
+	}, nil
+}
+
 func buildFsReadRequest(path string, maxBytes *int) map[string]any {
 	req := map[string]any{
 		"op":   "broker_file_read",
@@ -569,6 +626,33 @@ func (c *Client) CertRevokeList(certChain map[string]any) (*GuardResponse, error
 
 func (c *Client) SendAuthenticated(innerRequest map[string]any, certProof any) (*GuardResponse, error) {
 	req, err := buildAuthenticatedRequest(innerRequest, certProof)
+	if err != nil {
+		return nil, err
+	}
+	return c.checkedPipeRequest(req)
+}
+
+func (c *Client) SubagentSpawn(
+	label string,
+	parentAgentID string,
+	maxActions *uint64,
+	initialPhase string,
+	isolatedEscrow bool,
+	certChain map[string]any,
+) (*GuardResponse, error) {
+	return c.checkedPipeRequest(buildSubagentSpawnRequest(label, parentAgentID, maxActions, initialPhase, isolatedEscrow, certChain))
+}
+
+func (c *Client) SubagentList(certChain map[string]any) (*GuardResponse, error) {
+	return c.checkedPipeRequest(buildSubagentListRequest(certChain))
+}
+
+func (c *Client) SubagentRevoke(agentID, reason string, certChain map[string]any) (*GuardResponse, error) {
+	return c.checkedPipeRequest(buildSubagentRevokeRequest(agentID, reason, certChain))
+}
+
+func (c *Client) SendScoped(agentID string, inner map[string]any) (*GuardResponse, error) {
+	req, err := buildScopedRequest(agentID, inner)
 	if err != nil {
 		return nil, err
 	}

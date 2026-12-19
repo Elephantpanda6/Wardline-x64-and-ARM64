@@ -277,6 +277,69 @@ class WardlineClient:
         }
         return _unwrap_checked_response(self.pipe_request(req))
 
+    def subagent_spawn(
+        self,
+        label: str,
+        parent_agent_id: str | None = None,
+        max_actions: int | None = None,
+        initial_phase: str | None = None,
+        isolated_escrow: bool = False,
+        cert_chain: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        req: dict[str, Any] = {
+            "op": "subagent_spawn",
+            "label": label,
+            "isolated_escrow": bool(isolated_escrow),
+        }
+        if parent_agent_id is not None:
+            req["parent_agent_id"] = parent_agent_id
+        if max_actions is not None:
+            req["max_actions"] = max_actions
+        if initial_phase is not None:
+            req["initial_phase"] = initial_phase
+        if cert_chain is not None:
+            req["cert_chain"] = cert_chain
+        return _unwrap_checked_response(self.pipe_request(req))
+
+    def subagent_list(
+        self,
+        cert_chain: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        req: dict[str, Any] = {"op": "subagent_list"}
+        if cert_chain is not None:
+            req["cert_chain"] = cert_chain
+        return _unwrap_checked_response(self.pipe_request(req))
+
+    def subagent_revoke(
+        self,
+        agent_id: str,
+        reason: str | None = None,
+        cert_chain: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        req: dict[str, Any] = {
+            "op": "subagent_revoke",
+            "agent_id": agent_id,
+        }
+        if reason is not None:
+            req["reason"] = reason
+        if cert_chain is not None:
+            req["cert_chain"] = cert_chain
+        return _unwrap_checked_response(self.pipe_request(req))
+
+    def send_scoped(
+        self,
+        agent_id: str,
+        request: dict[str, Any],
+    ) -> dict[str, Any]:
+        if request.get("op") == "scoped":
+            raise ValueError("nested Scoped request wrapper is not allowed")
+        req: dict[str, Any] = {
+            "op": "scoped",
+            "agent_id": agent_id,
+            "request": request,
+        }
+        return _unwrap_checked_response(self.pipe_request(req))
+
     def fs_read(
         self,
         path: str,

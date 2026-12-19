@@ -113,7 +113,8 @@ fn classify_severity(event: &AuditEvent) -> SeverityLevel {
         AuditEvent::PanicFreeze { .. } => SeverityLevel::Critical,
         AuditEvent::ProvenanceViolation { .. }
         | AuditEvent::PolicyReloadRejected { .. }
-        | AuditEvent::PolicyReloadFailed { .. } => SeverityLevel::High,
+        | AuditEvent::PolicyReloadFailed { .. }
+        | AuditEvent::AnomalyTripped { .. } => SeverityLevel::High,
         AuditEvent::ActionOutcome {
             decision,
             exit_code,
@@ -162,14 +163,15 @@ fn classify_severity(event: &AuditEvent) -> SeverityLevel {
                 SeverityLevel::Informational
             }
         }
-        AuditEvent::ProvenanceRatcheted { .. } | AuditEvent::EscrowRolledBack { .. } => {
-            SeverityLevel::Medium
-        }
+        AuditEvent::ProvenanceRatcheted { .. }
+        | AuditEvent::EscrowRolledBack { .. }
+        | AuditEvent::SubagentRevoked { .. } => SeverityLevel::Medium,
         AuditEvent::VaultAccess { .. }
         | AuditEvent::OpaqueHandleDereferenced { .. }
         | AuditEvent::PolicyReloaded { .. }
         | AuditEvent::SandboxSpawned { .. }
         | AuditEvent::McpServerSpawned { .. }
+        | AuditEvent::SubagentSpawned { .. }
         | AuditEvent::EscrowCommitted { .. } => SeverityLevel::Low,
         AuditEvent::SessionStarted { .. }
         | AuditEvent::ActionIntent { .. }
@@ -227,7 +229,9 @@ fn classify_action_ocsf(action: &str) -> OcsfClass {
 
 fn classify_ocsf(event: &AuditEvent) -> OcsfClass {
     match event {
-        AuditEvent::SandboxSpawned { .. } | AuditEvent::McpServerSpawned { .. } => OcsfClass {
+        AuditEvent::SandboxSpawned { .. }
+        | AuditEvent::McpServerSpawned { .. }
+        | AuditEvent::SubagentSpawned { .. } => OcsfClass {
             category_uid: 1,
             category_name: "System Activity",
             class_uid: 1007,
@@ -235,7 +239,7 @@ fn classify_ocsf(event: &AuditEvent) -> OcsfClass {
             activity_id: 1,
             activity_name: "Launch",
         },
-        AuditEvent::SandboxExited { .. } => OcsfClass {
+        AuditEvent::SandboxExited { .. } | AuditEvent::SubagentRevoked { .. } => OcsfClass {
             category_uid: 1,
             category_name: "System Activity",
             class_uid: 1007,
@@ -278,7 +282,8 @@ fn classify_ocsf(event: &AuditEvent) -> OcsfClass {
         AuditEvent::PanicFreeze { .. }
         | AuditEvent::ProvenanceViolation { .. }
         | AuditEvent::PolicyReloadRejected { .. }
-        | AuditEvent::PolicyReloadFailed { .. } => OcsfClass {
+        | AuditEvent::PolicyReloadFailed { .. }
+        | AuditEvent::AnomalyTripped { .. } => OcsfClass {
             category_uid: 2,
             category_name: "Findings",
             class_uid: 2004,
@@ -362,7 +367,8 @@ fn event_status(event: &AuditEvent) -> (u8, &'static str) {
         | AuditEvent::ProvenanceViolation { .. }
         | AuditEvent::PolicyReloadRejected { .. }
         | AuditEvent::PolicyReloadFailed { .. }
-        | AuditEvent::EscrowRolledBack { .. } => (2, "Failure"),
+        | AuditEvent::EscrowRolledBack { .. }
+        | AuditEvent::AnomalyTripped { .. } => (2, "Failure"),
         AuditEvent::ActionOutcome {
             decision,
             exit_code,
@@ -416,7 +422,9 @@ fn event_status(event: &AuditEvent) -> (u8, &'static str) {
         | AuditEvent::EscrowCommitted { .. }
         | AuditEvent::SessionPhaseChanged { .. }
         | AuditEvent::PolicyReloaded { .. }
-        | AuditEvent::McpServerSpawned { .. } => (1, "Success"),
+        | AuditEvent::McpServerSpawned { .. }
+        | AuditEvent::SubagentSpawned { .. }
+        | AuditEvent::SubagentRevoked { .. } => (1, "Success"),
     }
 }
 
@@ -470,6 +478,13 @@ fn event_display_name(event: &AuditEvent) -> String {
         AuditEvent::McpServerSpawned { server_name, .. } => {
             format!("MCP Server Spawned: {server_name}")
         }
+        AuditEvent::SubagentSpawned {
+            agent_id, label, ..
+        } => format!("Subagent Spawned: {agent_id} ({label})"),
+        AuditEvent::SubagentRevoked { root_agent_id, .. } => {
+            format!("Subagent Revoked: {root_agent_id}")
+        }
+        AuditEvent::AnomalyTripped { action, .. } => format!("Anomaly Tripped ({action})"),
     }
 }
 
@@ -617,6 +632,39 @@ fn event_summary(event: &AuditEvent) -> String {
             isolation,
             pid,
         } => format!("server={server_name} isolation={isolation} pid={pid}"),
+        AuditEvent::SubagentSpawned {
+            session_id,
+            agent_id,
+            parent_agent_id,
+            label,
+            depth,
+            max_actions,
+            isolated_escrow,
+        } => {
+            let cap = max_actions
+                .map(|m| m.to_string())
+                .unwrap_or_else(|| "unlimited".to_string());
+            format!(
+                "session={session_id} agent_id={agent_id} parent={parent_agent_id} label={label} depth={depth} max_actions={cap} isolated_escrow={isolated_escrow}"
+            )
+        }
+        AuditEvent::SubagentRevoked {
+            session_id,
+            root_agent_id,
+            revoked_agent_ids,
+            reason,
+        } => format!(
+            "session={session_id} root_agent_id={root_agent_id} revoked_count={} reason={reason}",
+            revoked_agent_ids.len()
+        ),
+        AuditEvent::AnomalyTripped {
+            session_id,
+            action,
+            reason,
+            cooldown_until_unix_s,
+        } => format!(
+            "session={session_id} action={action} cooldown_until={cooldown_until_unix_s} reason={reason}"
+        ),
     }
 }
 

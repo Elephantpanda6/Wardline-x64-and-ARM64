@@ -191,6 +191,34 @@ pub fn event_metadata(
             Some("spawn"),
             None,
         ),
+        AuditEvent::SubagentSpawned {
+            session_id,
+            agent_id,
+            ..
+        } => (
+            "subagent_spawned",
+            Some(agent_id.as_str()),
+            Some("spawn"),
+            Some(session_id.as_str()),
+        ),
+        AuditEvent::SubagentRevoked {
+            session_id,
+            root_agent_id,
+            ..
+        } => (
+            "subagent_revoked",
+            Some(root_agent_id.as_str()),
+            Some("revoke"),
+            Some(session_id.as_str()),
+        ),
+        AuditEvent::AnomalyTripped {
+            session_id, action, ..
+        } => (
+            "anomaly_tripped",
+            Some(action.as_str()),
+            Some("trip"),
+            Some(session_id.as_str()),
+        ),
     }
 }
 

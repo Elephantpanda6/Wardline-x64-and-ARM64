@@ -32,8 +32,9 @@ use wardline_guard::protocol::{
 };
 use wardline_log::query::event_metadata;
 use wardline_log::{
-    is_tainted_marker_present, read_log_frames, tainted_marker_path, trigger_panic_freeze,
-    verify_log_file, AuditEvent, AuditFrame, LogError, WalWriter,
+    format_frames_as_cef, format_frames_as_ocsf, format_frames_as_otlp_json,
+    format_frames_as_syslog, is_tainted_marker_present, read_log_frames, tainted_marker_path,
+    trigger_panic_freeze, verify_log_file, AuditEvent, AuditFrame, LogError, WalWriter,
 };
 use wardline_policy::SessionPhase;
 
@@ -44,6 +45,8 @@ const MAX_REQUEST_BYTES: usize = 256 * 1024;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 4096;
 const MAX_RECENT_EVENTS: usize = 50;
+const MAX_SUBAGENT_ID_CHARS: usize = 128;
+const MAX_REVOKE_REASON_CHARS: usize = 512;
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
 const SSE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -194,6 +197,114 @@ struct PanicBody {
     reason: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct SubagentRevokeBody {
+    agent_id: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SiemExportFormat {
+    Cef,
+    Ocsf,
+    Otlp,
+    Syslog,
+}
+
+impl SiemExportFormat {
+    fn parse_query(query: Option<&str>) -> std::result::Result<Self, &'static str> {
+        let q = query.ok_or(
+            "missing required query parameter 'format' (expected cef, ocsf, otlp, or syslog)",
+        )?;
+        let mut found: Option<String> = None;
+        for pair in q.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let Some((k, v)) = pair.split_once('=') else {
+                continue;
+            };
+            if k == "format" {
+                if found.is_some() {
+                    return Err("duplicate 'format' query parameter rejected");
+                }
+                let decoded = percent_decode_ascii(v)
+                    .ok_or("invalid percent-encoding in 'format' query parameter")?;
+                found = Some(decoded);
+            }
+        }
+        match found.as_deref() {
+            Some("cef") => Ok(Self::Cef),
+            Some("ocsf") => Ok(Self::Ocsf),
+            Some("otlp") => Ok(Self::Otlp),
+            Some("syslog") => Ok(Self::Syslog),
+            Some(_) => Err("unsupported export format (expected cef, ocsf, otlp, or syslog)"),
+            None => Err(
+                "missing required query parameter 'format' (expected cef, ocsf, otlp, or syslog)",
+            ),
+        }
+    }
+
+    const fn content_type(self) -> &'static str {
+        match self {
+            Self::Cef | Self::Syslog => "text/plain; charset=utf-8",
+            Self::Ocsf => "application/x-ndjson; charset=utf-8",
+            Self::Otlp => "application/json; charset=utf-8",
+        }
+    }
+
+    const fn filename(self) -> &'static str {
+        match self {
+            Self::Cef => "wardline-audit.cef",
+            Self::Ocsf => "wardline-audit.ocsf.ndjson",
+            Self::Otlp => "wardline-audit.otlp.json",
+            Self::Syslog => "wardline-audit.syslog",
+        }
+    }
+
+    fn format_frames(self, frames: &[AuditFrame]) -> std::result::Result<String, LogError> {
+        match self {
+            Self::Cef => Ok(format_frames_as_cef(frames)),
+            Self::Ocsf => format_frames_as_ocsf(frames),
+            Self::Otlp => format_frames_as_otlp_json(frames),
+            Self::Syslog => Ok(format_frames_as_syslog(frames)),
+        }
+    }
+}
+
+fn validate_subagent_id(agent_id: &str) -> std::result::Result<(), &'static str> {
+    if agent_id.is_empty() {
+        return Err("agent_id must not be empty");
+    }
+    if agent_id.chars().count() > MAX_SUBAGENT_ID_CHARS {
+        return Err("agent_id exceeds maximum length of 128 characters");
+    }
+    if agent_id
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("agent_id must not contain whitespace or control characters");
+    }
+    Ok(())
+}
+
+fn sanitize_optional_reason(raw: Option<String>) -> Option<String> {
+    raw.and_then(|s| {
+        let cleaned: String = s
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_REVOKE_REASON_CHARS)
+            .collect();
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    })
+}
+
 fn unix_now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -280,7 +391,17 @@ fn extract_event_reason(event: &AuditEvent) -> Option<String> {
         | AuditEvent::ProvenanceViolation { reason, .. }
         | AuditEvent::EscrowRolledBack { reason, .. }
         | AuditEvent::PolicyReloadRejected { reason }
-        | AuditEvent::PolicyReloadFailed { reason } => Some(reason.clone()),
+        | AuditEvent::PolicyReloadFailed { reason }
+        | AuditEvent::SubagentRevoked { reason, .. }
+        | AuditEvent::AnomalyTripped { reason, .. } => Some(reason.clone()),
+        AuditEvent::SubagentSpawned {
+            label,
+            parent_agent_id,
+            depth,
+            ..
+        } => Some(format!(
+            "label={label} parent={parent_agent_id} depth={depth}"
+        )),
         AuditEvent::EgressRequest {
             method,
             status,
@@ -410,17 +531,63 @@ fn inspect_wal_summary(log_path: &Path) -> WalSummary {
     }
 }
 
+fn load_verified_wal_frames(log_path: &Path) -> std::result::Result<Vec<AuditFrame>, String> {
+    if !log_path.exists() {
+        return Ok(Vec::new());
+    }
+    let report = verify_log_with_retry(log_path).map_err(|e| e.to_string())?;
+    if !report.valid {
+        return Err("audit WAL verification reported invalid state".to_string());
+    }
+    let mut frames = read_frames_with_retry(log_path).map_err(|e| e.to_string())?;
+    let verified_count = usize::try_from(report.total_frames)
+        .map_err(|_| "audit WAL frame count overflow".to_string())?;
+    if frames.len() < verified_count {
+        return Err(format!(
+            "audit WAL shrank during verification (expected {verified_count}, read {})",
+            frames.len()
+        ));
+    }
+    frames.truncate(verified_count);
+    let mut expected_prev = [0u8; 32];
+    for (idx, frame) in frames.iter().enumerate() {
+        if frame.seq != idx as u64 || frame.prev_hash != expected_prev {
+            return Err(format!(
+                "audit WAL hash chain changed during export at seq {idx}"
+            ));
+        }
+        expected_prev = frame.record_hash;
+    }
+    if hex::encode(expected_prev) != report.head_hash_hex {
+        return Err("audit WAL head hash changed during export".to_string());
+    }
+    Ok(frames)
+}
+
 fn attach_cert_chain(req: &mut GuardRequest, chain: Option<WardCertChain>) {
     match req {
         GuardRequest::ConsoleSnapshot { cert_chain }
         | GuardRequest::CertRevokeList { cert_chain }
         | GuardRequest::ApprovalDecide { cert_chain, .. }
         | GuardRequest::EscrowCommit { cert_chain, .. }
-        | GuardRequest::EscrowRollback { cert_chain } => {
+        | GuardRequest::EscrowRollback { cert_chain }
+        | GuardRequest::SubagentRevoke { cert_chain, .. } => {
             *cert_chain = chain;
         }
         _ => {}
     }
+}
+
+#[cfg(test)]
+type MockPipeHandler = Arc<dyn Fn(GuardRequest) -> Result<GuardResponse> + Send + Sync>;
+
+#[cfg(test)]
+fn mock_pipe_registry(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, MockPipeHandler>> {
+    static REGISTRY: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, MockPipeHandler>>,
+    > = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
 fn send_guard_ipc(cfg: &ConsoleConfig, mut req: GuardRequest) -> Result<GuardResponse> {
@@ -444,6 +611,22 @@ fn send_guard_ipc(cfg: &ConsoleConfig, mut req: GuardRequest) -> Result<GuardRes
         }
         _ => req,
     };
+    #[cfg(test)]
+    {
+        let handler = {
+            let reg = mock_pipe_registry()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            reg.get(&cfg.pipe_name).cloned()
+        };
+        if let Some(handler) = handler {
+            let encoded = serde_json::to_vec(&wire_req)
+                .map_err(|e| anyhow::anyhow!("mock IPC encode error: {e}"))?;
+            let decoded: GuardRequest = serde_json::from_slice(&encoded)
+                .map_err(|e| anyhow::anyhow!("mock IPC decode error: {e}"))?;
+            return handler(decoded);
+        }
+    }
     send_pipe_request(&cfg.pipe_name, &wire_req)
         .with_context(|| format!("guard IPC request failed on pipe '{}'", cfg.pipe_name))
 }
@@ -847,6 +1030,112 @@ pub fn render_tui_frame(config: &ConsoleConfig) -> String {
         out.push_str(&format!(
             "{RED}{BOLD}WAL TAMPER ERROR: {err_clean}{RESET}\n"
         ));
+    }
+
+    out.push_str(&format!(
+        "{CYAN}--- Behavioral Anomaly Guard ---------------------------------------------------{RESET}\n"
+    ));
+    if let Some(ref g) = snap.guard {
+        if let Some(ref bs) = g.behavioral_status {
+            let status_badge = if bs.tripped {
+                format!("{RED}{BOLD}TRIPPED{RESET}")
+            } else {
+                format!("{GREEN}{BOLD}ARMED{RESET}")
+            };
+            let action_str = match bs.action {
+                Some(action) => action.to_string(),
+                None => "-".to_string(),
+            };
+            let cooldown_str = match bs.cooldown_until_unix_s {
+                Some(ts) => ts.to_string(),
+                None => "-".to_string(),
+            };
+            out.push_str(&format!(
+                "  Status: {status_badge}   denies={}   scrub_hits={}   action={action_str}   cooldown_until={cooldown_str}\n",
+                bs.recent_denies, bs.recent_scrub_hits
+            ));
+            if let Some(ref reason) = bs.reason {
+                let reason_clean = sanitize_terminal_text(&reason.to_string());
+                out.push_str(&format!("  Trip Reason: {RED}{reason_clean}{RESET}\n"));
+            }
+        } else {
+            out.push_str(&format!(
+                "  Status: {DIM}UNARMED{RESET} (not enabled in policy)\n"
+            ));
+        }
+    } else {
+        out.push_str("  (guard offline)\n");
+    }
+
+    out.push_str(&format!(
+        "{CYAN}--- Subagent Hierarchy Tree ----------------------------------------------------{RESET}\n"
+    ));
+    if let Some(ref g) = snap.guard {
+        if g.subagents.is_empty() {
+            out.push_str("  (no delegated subagents)\n");
+        } else {
+            let active_count = g
+                .subagents
+                .iter()
+                .filter(|s| s.active && !s.revoked)
+                .count();
+            let revoked_count = g.subagents.iter().filter(|s| s.revoked).count();
+            out.push_str(&format!(
+                "  Total: {} (active={GREEN}{active_count}{RESET} revoked={RED}{revoked_count}{RESET})\n",
+                g.subagents.len()
+            ));
+            for sub in &g.subagents {
+                let depth_clamped = usize::try_from(sub.depth.min(8)).unwrap_or(0);
+                let indent = "  ".repeat(depth_clamped);
+                let branch = if depth_clamped > 0 { "|- " } else { "" };
+                let label_clean = sanitize_terminal_text(&sub.label);
+                let id_clean = sanitize_terminal_text(&sub.agent_id);
+                let label_display = truncate_str(&label_clean, 28);
+                let id_display = truncate_str(&id_clean, 24);
+                let quota = match sub.max_actions {
+                    Some(max) => format!("{}/{max}", sub.actions_used),
+                    None => format!("{}/inf", sub.actions_used),
+                };
+                let sub_integ = sub.provenance.integrity.as_str();
+                let sub_conf = sub.provenance.confidentiality.as_str();
+                let sub_integ_col = if sub_integ == "untrusted" { RED } else { GREEN };
+                let state_tag = if sub.revoked {
+                    format!("{RED}{BOLD}[REVOKED]{RESET}")
+                } else if sub.active {
+                    format!("{GREEN}[ACTIVE]{RESET}")
+                } else {
+                    format!("{DIM}[INACTIVE]{RESET}")
+                };
+                let escrow_tag = if sub.escrow_active {
+                    " escrow=active"
+                } else if sub.isolated_escrow {
+                    " escrow=isolated"
+                } else {
+                    ""
+                };
+                let reason_suffix = if sub.revoked {
+                    match sub.revoke_reason.as_deref() {
+                        Some(raw) => {
+                            let clean = sanitize_terminal_text(raw);
+                            if clean.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" reason={}", truncate_str(&clean, 32))
+                            }
+                        }
+                        None => String::new(),
+                    }
+                } else {
+                    String::new()
+                };
+                out.push_str(&format!(
+                    "  {indent}{branch}{BOLD}{label_display}{RESET} ({CYAN}{id_display}{RESET}) {state_tag} quota={quota} prov={sub_integ_col}{sub_integ}{RESET}/{MAGENTA}{sub_conf}{RESET} handles={}{escrow_tag}{reason_suffix}\n",
+                    sub.active_handles
+                ));
+            }
+        }
+    } else {
+        out.push_str("  (guard offline)\n");
     }
 
     out.push_str(&format!(
@@ -1488,16 +1777,20 @@ fn check_query_token(query: Option<&str>, expected_token: &str) -> bool {
         .is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected_token.as_bytes()))
 }
 
-fn write_http_response<W: Write>(
+fn write_http_response_with_headers<W: Write>(
     stream: &mut W,
     status: u16,
     reason: &str,
     content_type: &str,
+    extra_headers: &[(&str, &str)],
     body: &[u8],
 ) -> io::Result<()> {
     let mut wire = Vec::with_capacity(512 + body.len());
     write!(wire, "HTTP/1.1 {status} {reason}\r\n")?;
     write!(wire, "Content-Type: {content_type}\r\n")?;
+    for (k, v) in extra_headers {
+        write!(wire, "{k}: {v}\r\n")?;
+    }
     for (k, v) in SECURITY_HEADERS {
         write!(wire, "{k}: {v}\r\n")?;
     }
@@ -1506,6 +1799,16 @@ fn write_http_response<W: Write>(
     wire.extend_from_slice(body);
     stream.write_all(&wire)?;
     stream.flush()
+}
+
+fn write_http_response<W: Write>(
+    stream: &mut W,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+) -> io::Result<()> {
+    write_http_response_with_headers(stream, status, reason, content_type, &[], body)
 }
 
 fn write_json_response<W: Write, T: Serialize>(
@@ -1841,6 +2144,102 @@ fn handle_tcp_connection(mut tcp: TcpStream, rt: &ConsoleRuntime) {
                 }
             }
         }
+        ("GET", "/api/export") => {
+            if let Err(msg) = check_present_csrf_headers(&req.headers, rt.bound_port) {
+                let _ = write_json_error(&mut tcp, 403, "Forbidden", &msg);
+            } else if !check_bearer_auth(&req.headers, &rt.auth_token) {
+                let _ = write_json_error(
+                    &mut tcp,
+                    401,
+                    "Unauthorized",
+                    "missing or invalid Bearer authorization token",
+                );
+            } else {
+                match SiemExportFormat::parse_query(req.query.as_deref()) {
+                    Ok(fmt) => match load_verified_wal_frames(&rt.config.log_path) {
+                        Ok(frames) => match fmt.format_frames(&frames) {
+                            Ok(exported) => {
+                                let disposition =
+                                    format!("attachment; filename=\"{}\"", fmt.filename());
+                                let _ = write_http_response_with_headers(
+                                    &mut tcp,
+                                    200,
+                                    "OK",
+                                    fmt.content_type(),
+                                    &[("Content-Disposition", disposition.as_str())],
+                                    exported.as_bytes(),
+                                );
+                            }
+                            Err(err) => {
+                                let _ = write_json_error(
+                                    &mut tcp,
+                                    500,
+                                    "Internal Server Error",
+                                    &format!("SIEM export serialization failed: {err}"),
+                                );
+                            }
+                        },
+                        Err(tamper_err) => {
+                            let _ = write_json_response(
+                                &mut tcp,
+                                409,
+                                "Conflict",
+                                &json!({
+                                    "status": "error",
+                                    "error": format!(
+                                        "refusing SIEM export of tampered audit WAL: {tamper_err}"
+                                    ),
+                                    "tamper_error": tamper_err,
+                                }),
+                            );
+                        }
+                    },
+                    Err(err_msg) => {
+                        let _ = write_json_error(&mut tcp, 400, "Bad Request", err_msg);
+                    }
+                }
+            }
+        }
+        ("POST", "/api/subagents/revoke") => {
+            if let Err((code, reason, msg)) = enforce_post_security(&req, rt) {
+                let _ = write_json_error(&mut tcp, code, reason, &msg);
+            } else {
+                match serde_json::from_slice::<SubagentRevokeBody>(&req.body) {
+                    Ok(body) => {
+                        if let Err(err_msg) = validate_subagent_id(&body.agent_id) {
+                            let _ = write_json_error(&mut tcp, 400, "Bad Request", err_msg);
+                        } else {
+                            let guard_req = GuardRequest::SubagentRevoke {
+                                agent_id: body.agent_id,
+                                reason: sanitize_optional_reason(body.reason),
+                                cert_chain: None,
+                            };
+                            match send_guard_ipc(&rt.config, guard_req) {
+                                Ok(resp) => {
+                                    let _ = write_guard_response(&mut tcp, &resp);
+                                }
+                                Err(err) => {
+                                    let _ = write_json_error(
+                                        &mut tcp,
+                                        503,
+                                        "Service Unavailable",
+                                        &err.to_string(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let _ = write_json_error(
+                            &mut tcp,
+                            400,
+                            "Bad Request",
+                            &format!("invalid JSON body: {err}"),
+                        );
+                    }
+                }
+            }
+        }
         ("POST", "/api/approvals/decide") => {
             if let Err((code, reason, msg)) = enforce_post_security(&req, rt) {
                 let _ = write_json_error(&mut tcp, code, reason, &msg);
@@ -1980,9 +2379,11 @@ fn handle_tcp_connection(mut tcp: TcpStream, rt: &ConsoleRuntime) {
             | "/api/health"
             | "/api/snapshot"
             | "/api/events"
+            | "/api/export"
             | "/api/approvals/decide"
             | "/api/escrow/commit"
             | "/api/escrow/rollback"
+            | "/api/subagents/revoke"
             | "/api/panic",
         ) => {
             let _ = write_json_error(
@@ -2587,5 +2988,663 @@ mod tests {
         assert!(!frame.contains('\r'));
         assert!(!frame.contains('\u{009b}'));
         assert!(frame.contains("exec:safe"));
+    }
+
+    struct MockPipeGuard {
+        pipe_name: String,
+    }
+
+    impl MockPipeGuard {
+        fn register<F>(pipe_name: String, handler: F) -> Self
+        where
+            F: Fn(GuardRequest) -> Result<GuardResponse> + Send + Sync + 'static,
+        {
+            mock_pipe_registry()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(pipe_name.clone(), Arc::new(handler));
+            Self { pipe_name }
+        }
+    }
+
+    impl Drop for MockPipeGuard {
+        fn drop(&mut self) {
+            mock_pipe_registry()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.pipe_name);
+        }
+    }
+
+    fn assert_all_security_headers(headers: &str) {
+        for (k, v) in SECURITY_HEADERS {
+            let expected = format!("{k}: {v}");
+            assert!(
+                headers.contains(&expected),
+                "missing security header '{expected}' in:\n{headers}"
+            );
+        }
+    }
+
+    #[test]
+    fn post_subagents_revoke_enforces_security_validation_and_forwards_with_pop() {
+        use std::sync::Mutex;
+        use wardline_cert::verify_request_proof;
+        use wardline_core::{CapabilityScope, IsolationLevel};
+
+        let dir = TempDirGuard::new("subagent_revoke");
+        let pipe_name = format!("mock://wardline_subagent_revoke_{}", Uuid::new_v4());
+
+        let captured: Arc<Mutex<Vec<GuardRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_srv = Arc::clone(&captured);
+        let _mock_pipe = MockPipeGuard::register(pipe_name.clone(), move |req| {
+            captured_srv
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(req);
+            Ok(GuardResponse::Ok {
+                payload: json!({
+                    "root_agent_id": "sub-worker-1",
+                    "revoked_agent_ids": ["sub-worker-1", "sub-worker-1-child"],
+                    "rolled_back_escrows": 1,
+                    "purged_handles": 2,
+                    "reason": "runaway retries"
+                }),
+            })
+        });
+
+        let root_ca = CertAuthority::generate();
+        let holder_seed = [0x42u8; 32];
+        let holder_ca = CertAuthority::from_seed(holder_seed);
+        let holder_pubkey = holder_ca.public_key_bytes();
+        let now_s = unix_now_secs();
+        let operator_chain = root_ca
+            .issue_root(
+                "operator/console",
+                holder_pubkey,
+                now_s.saturating_sub(10),
+                now_s.saturating_add(3600),
+                IsolationLevel::L1,
+                None,
+                0,
+                vec![CapabilityScope::OperatorAdmin],
+            )
+            .expect("issue operator admin cert");
+
+        let mut cfg = base_test_config(dir.path(), dir.path().join("audit.wlog"));
+        cfg.pipe_name = pipe_name;
+        cfg.cert_chain = Some(operator_chain.clone());
+        cfg.holder_seed = Some(holder_seed);
+
+        let handle = start_console_server(cfg).expect("start console");
+        let addr = handle.bind_addr();
+        let token = handle.auth_token().to_string();
+        let port = addr.port();
+        let valid_body = r#"{"agent_id":"sub-worker-1","reason":"runaway retries"}"#;
+
+        // Missing Bearer token -> 401
+        let req_no_auth = format!(
+            "POST /api/subagents/revoke HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{valid_body}",
+            valid_body.len()
+        );
+        let (st_no_auth, _, _) = parse_http_response(&send_raw_http(addr, &req_no_auth));
+        assert_eq!(st_no_auth, 401);
+
+        // Wrong Bearer token -> 401
+        let req_wrong_auth = format!(
+            "POST /api/subagents/revoke HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer invalid-token\r\nOrigin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{valid_body}",
+            valid_body.len()
+        );
+        let (st_wrong_auth, _, _) = parse_http_response(&send_raw_http(addr, &req_wrong_auth));
+        assert_eq!(st_wrong_auth, 401);
+
+        // Cross-origin CSRF -> 403
+        let req_evil_origin = format!(
+            "POST /api/subagents/revoke HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nOrigin: https://evil.example\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{valid_body}",
+            valid_body.len()
+        );
+        let (st_evil_origin, _, _) = parse_http_response(&send_raw_http(addr, &req_evil_origin));
+        assert_eq!(st_evil_origin, 403);
+
+        // Cross-site Sec-Fetch-Site -> 403
+        let req_cross_site = format!(
+            "POST /api/subagents/revoke HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nOrigin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: cross-site\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{valid_body}",
+            valid_body.len()
+        );
+        let (st_cross_site, _, _) = parse_http_response(&send_raw_http(addr, &req_cross_site));
+        assert_eq!(st_cross_site, 403);
+
+        // Missing Origin -> 403
+        let req_no_origin = format!(
+            "POST /api/subagents/revoke HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{valid_body}",
+            valid_body.len()
+        );
+        let (st_no_origin, _, _) = parse_http_response(&send_raw_http(addr, &req_no_origin));
+        assert_eq!(st_no_origin, 403);
+
+        // Invalid agent_id payloads -> 400
+        let oversized = format!("{{\"agent_id\":\"{}\"}}", "a".repeat(129));
+        let bad_bodies = [
+            r#"{"agent_id":""}"#,
+            r#"{"agent_id":"   "}"#,
+            r#"{"agent_id":"sub worker"}"#,
+            r#"{"agent_id":"sub\tworker"}"#,
+            r#"{"agent_id":"sub\u001b[31m"}"#,
+            r#"{"agent_id":"sub\nworker"}"#,
+            oversized.as_str(),
+            r#"not-json"#,
+        ];
+        for bad in bad_bodies {
+            let req_bad = format!(
+                "POST /api/subagents/revoke HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nOrigin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad}",
+                bad.len()
+            );
+            let (st_bad, _, resp_bad) = parse_http_response(&send_raw_http(addr, &req_bad));
+            assert_eq!(
+                st_bad, 400,
+                "expected 400 for body {bad:?}, got {st_bad}: {resp_bad}"
+            );
+        }
+
+        // Wrong HTTP method -> 405
+        let (st_method, _, _) = parse_http_response(&send_raw_http(
+            addr,
+            &format!(
+                "GET /api/subagents/revoke HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        ));
+        assert_eq!(st_method, 405);
+
+        // Ensure rejected requests never touched the guard pipe.
+        assert!(captured
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty());
+
+        // Valid request -> 200 and forwarded with OperatorAdmin cert + valid Ed25519 PoP
+        let req_ok = format!(
+            "POST /api/subagents/revoke HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nOrigin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{valid_body}",
+            valid_body.len()
+        );
+        let (st_ok, headers_ok, body_ok) = parse_http_response(&send_raw_http(addr, &req_ok));
+        assert_eq!(st_ok, 200, "unexpected revoke response: {body_ok}");
+        assert_all_security_headers(&headers_ok);
+        let resp_json: Value = serde_json::from_str(&body_ok).expect("parse revoke JSON");
+        assert_eq!(resp_json["status"], "ok");
+        assert_eq!(resp_json["payload"]["root_agent_id"], "sub-worker-1");
+        assert_eq!(
+            resp_json["payload"]["revoked_agent_ids"]
+                .as_array()
+                .expect("revoked_agent_ids array")
+                .len(),
+            2
+        );
+
+        let sent = captured
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(sent.len(), 1);
+        match &sent[0] {
+            GuardRequest::Authenticated {
+                request,
+                cert_proof,
+            } => {
+                let digest =
+                    compute_request_pop_digest(request).expect("recompute PoP request digest");
+                match request.as_ref() {
+                    GuardRequest::SubagentRevoke {
+                        agent_id,
+                        reason,
+                        cert_chain,
+                    } => {
+                        assert_eq!(agent_id, "sub-worker-1");
+                        assert_eq!(reason.as_deref(), Some("runaway retries"));
+                        let chain = cert_chain
+                            .as_ref()
+                            .expect("OperatorAdmin cert_chain must be attached");
+                        assert_eq!(chain, &operator_chain);
+                        let leaf = chain.nodes.last().expect("leaf cert");
+                        verify_request_proof(
+                            &holder_pubkey,
+                            leaf.claim.cert_id,
+                            &digest,
+                            cert_proof,
+                            unix_now_secs(),
+                            60,
+                        )
+                        .expect("Ed25519 PoP signature must verify");
+                    }
+                    other => panic!("expected inner SubagentRevoke, got {other:?}"),
+                }
+            }
+            other => panic!("expected Authenticated wrapper, got {other:?}"),
+        }
+
+        handle.shutdown();
+        handle.join();
+    }
+
+    #[test]
+    fn get_export_enforces_auth_validates_format_exports_siem_and_fails_closed_on_tamper() {
+        let dir = TempDirGuard::new("export");
+        let log_path = dir.path().join("audit.wlog");
+        let cfg = base_test_config(dir.path(), log_path.clone());
+        let handle = start_console_server(cfg).expect("start console");
+        let addr = handle.bind_addr();
+        let port = addr.port();
+        let token = handle.auth_token().to_string();
+
+        // Unauthenticated -> 401
+        let (st_no_auth, _, _) = parse_http_response(&send_raw_http(
+            addr,
+            &format!("GET /api/export?format=cef HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        ));
+        assert_eq!(st_no_auth, 401);
+
+        // Wrong Bearer -> 401
+        let (st_wrong_auth, _, _) = parse_http_response(&send_raw_http(
+            addr,
+            &format!(
+                "GET /api/export?format=cef HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer badtoken\r\n\r\n"
+            ),
+        ));
+        assert_eq!(st_wrong_auth, 401);
+
+        // Query token alone is rejected on /api/export -> 401
+        let (st_query_tok, _, _) = parse_http_response(&send_raw_http(
+            addr,
+            &format!(
+                "GET /api/export?format=cef&token={token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+            ),
+        ));
+        assert_eq!(st_query_tok, 401);
+
+        // Cross-origin CSRF -> 403
+        let (st_csrf, _, _) = parse_http_response(&send_raw_http(
+            addr,
+            &format!(
+                "GET /api/export?format=cef HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nOrigin: https://evil.example\r\n\r\n"
+            ),
+        ));
+        assert_eq!(st_csrf, 403);
+
+        // Missing/bad/duplicate formats -> 400
+        for target in [
+            "/api/export",
+            "/api/export?foo=bar",
+            "/api/export?format=",
+            "/api/export?format=xml",
+            "/api/export?format=CEF",
+            "/api/export?format=cef&format=ocsf",
+        ] {
+            let (st_bad, _, _) = parse_http_response(&send_raw_http(
+                addr,
+                &format!(
+                    "GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+                ),
+            ));
+            assert_eq!(st_bad, 400, "expected 400 for {target}");
+        }
+
+        // Wrong method -> 405
+        let (st_post, _, _) = parse_http_response(&send_raw_http(
+            addr,
+            &format!(
+                "POST /api/export?format=cef HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        ));
+        assert_eq!(st_post, 405);
+
+        // Missing WAL -> empty frame export succeeds cleanly
+        let (st_empty_cef, hdr_empty_cef, body_empty_cef) = parse_http_response(&send_raw_http(
+            addr,
+            &format!(
+                "GET /api/export?format=cef HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        ));
+        assert_eq!(st_empty_cef, 200);
+        assert_all_security_headers(&hdr_empty_cef);
+        assert!(body_empty_cef.is_empty());
+
+        let (st_empty_otlp, _, body_empty_otlp) = parse_http_response(&send_raw_http(
+            addr,
+            &format!(
+                "GET /api/export?format=otlp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        ));
+        assert_eq!(st_empty_otlp, 200);
+        let empty_otlp: Value = serde_json::from_str(&body_empty_otlp).expect("parse empty OTLP");
+        assert_eq!(
+            empty_otlp["resourceLogs"][0]["scopeLogs"][0]["logRecords"]
+                .as_array()
+                .expect("logRecords array")
+                .len(),
+            0
+        );
+
+        // Seed valid WAL and verify all 4 SIEM formats + headers
+        seed_wal(&log_path);
+
+        // CEF
+        let (st_cef, hdr_cef, body_cef) = parse_http_response(&send_raw_http(
+            addr,
+            &format!(
+                "GET /api/export?format=cef HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        ));
+        assert_eq!(st_cef, 200);
+        assert!(hdr_cef.contains("Content-Type: text/plain; charset=utf-8"));
+        assert!(
+            hdr_cef.contains("Content-Disposition: attachment; filename=\"wardline-audit.cef\"")
+        );
+        assert_all_security_headers(&hdr_cef);
+        assert!(body_cef.starts_with("CEF:0|Wardline|WardlineGuard|1.0|"));
+        assert!(body_cef.contains("exec:whoami"));
+
+        // OCSF
+        let (st_ocsf, hdr_ocsf, body_ocsf) = parse_http_response(&send_raw_http(
+            addr,
+            &format!(
+                "GET /api/export?format=ocsf HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        ));
+        assert_eq!(st_ocsf, 200);
+        assert!(hdr_ocsf.contains("Content-Type: application/x-ndjson; charset=utf-8"));
+        assert!(hdr_ocsf
+            .contains("Content-Disposition: attachment; filename=\"wardline-audit.ocsf.ndjson\""));
+        assert_all_security_headers(&hdr_ocsf);
+        let ocsf_lines: Vec<&str> = body_ocsf.lines().collect();
+        assert_eq!(ocsf_lines.len(), 2);
+        let first_ocsf: Value = serde_json::from_str(ocsf_lines[0]).expect("parse OCSF line 0");
+        assert_eq!(first_ocsf["metadata"]["version"], "1.3.0");
+        assert_eq!(first_ocsf["wardline_seq"], 0);
+
+        // OTLP
+        let (st_otlp, hdr_otlp, body_otlp) = parse_http_response(&send_raw_http(
+            addr,
+            &format!(
+                "GET /api/export?format=otlp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        ));
+        assert_eq!(st_otlp, 200);
+        assert!(hdr_otlp.contains("Content-Type: application/json; charset=utf-8"));
+        assert!(hdr_otlp
+            .contains("Content-Disposition: attachment; filename=\"wardline-audit.otlp.json\""));
+        assert_all_security_headers(&hdr_otlp);
+        let otlp_json: Value = serde_json::from_str(&body_otlp).expect("parse OTLP JSON");
+        assert_eq!(
+            otlp_json["resourceLogs"][0]["scopeLogs"][0]["logRecords"]
+                .as_array()
+                .expect("logRecords")
+                .len(),
+            2
+        );
+
+        // Syslog
+        let (st_syslog, hdr_syslog, body_syslog) = parse_http_response(&send_raw_http(
+            addr,
+            &format!(
+                "GET /api/export?format=syslog HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        ));
+        assert_eq!(st_syslog, 200);
+        assert!(hdr_syslog.contains("Content-Type: text/plain; charset=utf-8"));
+        assert!(hdr_syslog
+            .contains("Content-Disposition: attachment; filename=\"wardline-audit.syslog\""));
+        assert_all_security_headers(&hdr_syslog);
+        assert!(body_syslog.contains("wardline-guard"));
+        assert!(body_syslog.contains("[wardline@32473 "));
+        assert!(body_syslog.contains("exec:whoami"));
+
+        // Corrupt WAL -> 409 Conflict fail-closed across all formats
+        let mut raw_wal = std::fs::read(&log_path).expect("read WAL");
+        let mid = raw_wal.len() / 2;
+        raw_wal[mid] ^= 0xFF;
+        std::fs::write(&log_path, &raw_wal).expect("write tampered WAL");
+
+        for fmt in ["cef", "ocsf", "otlp", "syslog"] {
+            let (st_tamp, hdr_tamp, body_tamp) = parse_http_response(&send_raw_http(
+                addr,
+                &format!(
+                    "GET /api/export?format={fmt} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+                ),
+            ));
+            assert_eq!(
+                st_tamp, 409,
+                "expected 409 Conflict for tampered WAL ({fmt}), got {st_tamp}: {body_tamp}"
+            );
+            assert_all_security_headers(&hdr_tamp);
+            let err_json: Value =
+                serde_json::from_str(&body_tamp).expect("parse 409 tamper error JSON");
+            assert_eq!(err_json["status"], "error");
+            assert!(
+                err_json["tamper_error"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty()),
+                "missing tamper_error detail: {err_json}"
+            );
+        }
+
+        handle.shutdown();
+        handle.join();
+    }
+
+    #[test]
+    fn render_tui_frame_renders_subagents_behavioral_status_and_strips_ansi() {
+        use wardline_core::{ConfidentialityLevel, IntegrityLevel, ProvenanceLabel};
+        use wardline_guard::protocol::SubagentSummary;
+        use wardline_policy::{AnomalyAction, AnomalyTripReason, BehavioralStatus};
+
+        let dir = TempDirGuard::new("tui_v11");
+        let log_path = dir.path().join("audit.wlog");
+        seed_wal(&log_path);
+
+        let pipe_name = format!("mock://wardline_tui_v11_{}", Uuid::new_v4());
+        let mut untrusted_prov = ProvenanceLabel::new_trusted();
+        untrusted_prov.integrity = IntegrityLevel::Untrusted;
+        untrusted_prov.confidentiality = ConfidentialityLevel::WorkspaceConfidential;
+        let trusted_prov = ProvenanceLabel::new_trusted();
+
+        let subagents = vec![
+            SubagentSummary {
+                agent_id: "sub-alpha".to_string(),
+                parent_agent_id: "root".to_string(),
+                label: "worker-alpha\x1b[2J\x1b]0;subpwn\x07\r\n\u{009b}31m".to_string(),
+                depth: 0,
+                active: true,
+                revoked: false,
+                revoke_reason: None,
+                created_unix_s: 1_700_000_000,
+                actions_used: 3,
+                max_actions: Some(10),
+                session_phase: SessionPhase::Run,
+                provenance: untrusted_prov.clone(),
+                provenance_digest_hex: untrusted_prov.digest_hex(),
+                active_handles: 2,
+                isolated_escrow: true,
+                escrow_active: true,
+            },
+            SubagentSummary {
+                agent_id: "sub-beta".to_string(),
+                parent_agent_id: "sub-alpha".to_string(),
+                label: "worker-beta".to_string(),
+                depth: 1,
+                active: false,
+                revoked: true,
+                revoke_reason: Some("cascade breach\x1b[2J\x07".to_string()),
+                created_unix_s: 1_700_000_050,
+                actions_used: 1,
+                max_actions: None,
+                session_phase: SessionPhase::Run,
+                provenance: trusted_prov.clone(),
+                provenance_digest_hex: trusted_prov.digest_hex(),
+                active_handles: 0,
+                isolated_escrow: false,
+                escrow_active: false,
+            },
+        ];
+
+        let tripped_status = BehavioralStatus {
+            tripped: true,
+            action: Some(AnomalyAction::Lockdown),
+            reason: Some(AnomalyTripReason::IdenticalDenyLoop {
+                action_key: "exec:curl\x1b[2J\x07".to_string(),
+                count: 4,
+                limit: 4,
+            }),
+            cooldown_until_unix_s: Some(1_700_000_500),
+            recent_denies: 4,
+            recent_scrub_hits: 2,
+        };
+
+        let trusted_digest = trusted_prov.digest_hex();
+        let snapshot_payload = json!({
+            "distro": "win-x64",
+            "policy_name": "v1.1-tui-test",
+            "session_phase": SessionPhase::Run,
+            "provenance": &trusted_prov,
+            "provenance_digest_hex": trusted_digest,
+            "active_handles": 2,
+            "escrow_active": false,
+            "escrow_tx_id": Value::Null,
+            "escrow_diff": Value::Null,
+            "pending_approvals": [],
+            "revoked_cert_count": 0,
+            "revoked_prefix_count": 0,
+            "panic_frozen": false,
+            "subagents": &subagents,
+            "behavioral_status": &tripped_status,
+        });
+
+        let payload_srv = snapshot_payload.clone();
+        let _mock_pipe = MockPipeGuard::register(pipe_name.clone(), move |req| match req {
+            GuardRequest::ConsoleSnapshot { .. } => Ok(GuardResponse::Ok {
+                payload: payload_srv.clone(),
+            }),
+            GuardRequest::CertRevokeList { .. } => Ok(GuardResponse::Ok {
+                payload: json!({
+                    "revoked_certs": [],
+                    "revoked_prefixes": [],
+                }),
+            }),
+            other => Err(anyhow::anyhow!("unexpected mock guard request: {other:?}")),
+        });
+
+        let mut cfg = base_test_config(dir.path(), log_path);
+        cfg.pipe_name = pipe_name;
+        cfg.tui_mode = true;
+        cfg.once = true;
+
+        let frame = render_tui_frame(&cfg);
+        assert!(
+            frame.contains("Behavioral Anomaly Guard"),
+            "frame:\n{frame}"
+        );
+        assert!(frame.contains("TRIPPED"), "frame:\n{frame}");
+        assert!(frame.contains("denies=4"), "frame:\n{frame}");
+        assert!(frame.contains("scrub_hits=2"), "frame:\n{frame}");
+        assert!(frame.contains("lockdown"), "frame:\n{frame}");
+        assert!(frame.contains("1700000500"), "frame:\n{frame}");
+
+        assert!(frame.contains("Subagent Hierarchy Tree"), "frame:\n{frame}");
+        assert!(frame.contains("Total: 2"), "frame:\n{frame}");
+        assert!(frame.contains("worker-alpha"), "frame:\n{frame}");
+        assert!(frame.contains("sub-alpha"), "frame:\n{frame}");
+        assert!(frame.contains("quota=3/10"), "frame:\n{frame}");
+        assert!(frame.contains("untrusted"), "frame:\n{frame}");
+        assert!(frame.contains("workspace_confidential"), "frame:\n{frame}");
+        assert!(frame.contains("escrow=active"), "frame:\n{frame}");
+        assert!(frame.contains("|- "), "frame:\n{frame}");
+        assert!(frame.contains("worker-beta"), "frame:\n{frame}");
+        assert!(frame.contains("sub-beta"), "frame:\n{frame}");
+        assert!(frame.contains("[REVOKED]"), "frame:\n{frame}");
+        assert!(frame.contains("quota=1/inf"), "frame:\n{frame}");
+
+        // Malicious ANSI escapes / control chars must be stripped from all rendered fields.
+        assert!(!frame.contains("\x1b[2J"), "ESC[2J survived: {frame:?}");
+        assert!(!frame.contains("\x1b]0;"), "OSC title survived: {frame:?}");
+        assert!(!frame.contains('\x07'), "BEL survived: {frame:?}");
+        assert!(!frame.contains('\r'), "CR survived: {frame:?}");
+        assert!(!frame.contains('\u{009b}'), "C1 CSI survived: {frame:?}");
+
+        // Also test ARMED (non-tripped) behavioral status.
+        let armed_pipe = format!("mock://wardline_tui_armed_{}", Uuid::new_v4());
+        let armed_status = BehavioralStatus {
+            tripped: false,
+            action: None,
+            reason: None,
+            cooldown_until_unix_s: None,
+            recent_denies: 1,
+            recent_scrub_hits: 0,
+        };
+        let mut armed_payload = snapshot_payload;
+        armed_payload["behavioral_status"] =
+            serde_json::to_value(armed_status).expect("serialize armed status");
+        let armed_srv = armed_payload;
+        let _armed_mock = MockPipeGuard::register(armed_pipe.clone(), move |req| match req {
+            GuardRequest::ConsoleSnapshot { .. } => Ok(GuardResponse::Ok {
+                payload: armed_srv.clone(),
+            }),
+            GuardRequest::CertRevokeList { .. } => Ok(GuardResponse::Ok {
+                payload: json!({ "revoked_certs": [], "revoked_prefixes": [] }),
+            }),
+            other => Err(anyhow::anyhow!("unexpected mock guard request: {other:?}")),
+        });
+        cfg.pipe_name = armed_pipe;
+        let armed_frame = render_tui_frame(&cfg);
+        assert!(armed_frame.contains("ARMED"), "armed_frame:\n{armed_frame}");
+        assert!(
+            !armed_frame.contains("TRIPPED"),
+            "armed_frame:\n{armed_frame}"
+        );
+    }
+
+    #[test]
+    fn console_ui_html_enforces_zero_cdn_zero_xss_and_exposes_v11_controls() {
+        let lower = CONSOLE_UI_HTML.to_ascii_lowercase();
+        let forbidden = [
+            "innerhtml",
+            "outerhtml",
+            "insertadjacenthtml",
+            "document.write",
+            "eval(",
+            "new function",
+            "http://",
+            "https://",
+            "<script src",
+            "<link ",
+            "@import",
+            "onclick=",
+            "onchange=",
+            "oninput=",
+            "onsubmit=",
+            "onload=",
+            "onerror=\"",
+            "onerror='",
+            "onmouseover=",
+            "javascript:",
+        ];
+        for pat in forbidden {
+            assert!(
+                !lower.contains(pat),
+                "console_ui.html contains forbidden XSS/CDN pattern '{pat}'"
+            );
+        }
+
+        // Verify v1.1 SOC console UI controls are present.
+        assert!(CONSOLE_UI_HTML.contains("behavioralPill"));
+        assert!(CONSOLE_UI_HTML.contains("Circuit Breaker"));
+        assert!(CONSOLE_UI_HTML.contains("Subagent Hierarchy Tree"));
+        assert!(CONSOLE_UI_HTML.contains("subagentContainer"));
+        assert!(CONSOLE_UI_HTML.contains("/api/subagents/revoke"));
+        assert!(CONSOLE_UI_HTML.contains("Cascade Revoke"));
+        assert!(CONSOLE_UI_HTML.contains("SIEM Export"));
+        assert!(CONSOLE_UI_HTML.contains("/api/export?format="));
+        assert!(CONSOLE_UI_HTML.contains("URL.createObjectURL"));
+        assert!(CONSOLE_UI_HTML.contains("URL.revokeObjectURL"));
+        assert!(CONSOLE_UI_HTML.contains("exportCefBtn"));
+        assert!(CONSOLE_UI_HTML.contains("exportOcsfBtn"));
+        assert!(CONSOLE_UI_HTML.contains("exportOtlpBtn"));
+        assert!(CONSOLE_UI_HTML.contains("exportSyslogBtn"));
     }
 }

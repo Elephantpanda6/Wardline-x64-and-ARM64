@@ -49,6 +49,7 @@ func TestWireProtocolPayloadsAndBusyDetection(t *testing.T) {
 	maxBytes := 256
 	ttl := uint64(60)
 	timeoutMs := uint64(5000)
+	maxActions := uint64(10)
 	cert := map[string]any{"nodes": []any{}}
 
 	cases := []struct {
@@ -187,6 +188,45 @@ func TestWireProtocolPayloadsAndBusyDetection(t *testing.T) {
 		},
 		{"cert_revoke_list_bare", buildCertRevokeListRequest(nil), map[string]any{"op": "cert_revoke_list"}},
 		{"cert_revoke_list_cert", buildCertRevokeListRequest(cert), map[string]any{"op": "cert_revoke_list", "cert_chain": cert}},
+		{
+			"subagent_spawn_bare",
+			buildSubagentSpawnRequest("worker-a", "", nil, "", false, nil),
+			map[string]any{
+				"op":              "subagent_spawn",
+				"label":           "worker-a",
+				"isolated_escrow": false,
+			},
+		},
+		{
+			"subagent_spawn_full",
+			buildSubagentSpawnRequest("worker-b", "parent-1", &maxActions, "run", true, cert),
+			map[string]any{
+				"op":              "subagent_spawn",
+				"label":           "worker-b",
+				"parent_agent_id": "parent-1",
+				"max_actions":     uint64(10),
+				"initial_phase":   "run",
+				"isolated_escrow": true,
+				"cert_chain":      cert,
+			},
+		},
+		{"subagent_list_bare", buildSubagentListRequest(nil), map[string]any{"op": "subagent_list"}},
+		{"subagent_list_cert", buildSubagentListRequest(cert), map[string]any{"op": "subagent_list", "cert_chain": cert}},
+		{
+			"subagent_revoke_bare",
+			buildSubagentRevokeRequest("agent-1", "", nil),
+			map[string]any{"op": "subagent_revoke", "agent_id": "agent-1"},
+		},
+		{
+			"subagent_revoke_full",
+			buildSubagentRevokeRequest("agent-1", "done", cert),
+			map[string]any{
+				"op":         "subagent_revoke",
+				"agent_id":   "agent-1",
+				"reason":     "done",
+				"cert_chain": cert,
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -248,6 +288,22 @@ func TestWireProtocolPayloadsAndBusyDetection(t *testing.T) {
 	}
 	if _, err := buildAuthenticatedRequest(authReq, proof); err == nil {
 		t.Fatal("expected nested Authenticated request to be rejected")
+	}
+
+	scopedReq, err := buildScopedRequest("agent-1", buildProvenanceStatusRequest())
+	if err != nil {
+		t.Fatalf("buildScopedRequest failed: %v", err)
+	}
+	wantScoped := map[string]any{
+		"op":       "scoped",
+		"agent_id": "agent-1",
+		"request":  map[string]any{"op": "provenance_status"},
+	}
+	if !reflect.DeepEqual(scopedReq, wantScoped) {
+		t.Fatalf("scoped: got %#v, want %#v", scopedReq, wantScoped)
+	}
+	if _, err := buildScopedRequest("agent-2", scopedReq); err == nil {
+		t.Fatal("expected nested Scoped request to be rejected")
 	}
 }
 
@@ -347,5 +403,53 @@ func TestLiveContractPipe(t *testing.T) {
 	var deniedErr *DeniedError
 	if !errors.As(fetchErr, &deniedErr) {
 		t.Fatalf("expected *DeniedError from blocked HttpFetch, got: %v", fetchErr)
+	}
+
+	spawnMax := uint64(10)
+	spawnResp, err := client.SubagentSpawn("go-live-worker", "", &spawnMax, "", false, nil)
+	if err != nil {
+		t.Fatalf("SubagentSpawn failed: %v", err)
+	}
+	spawnMap, ok := spawnResp.Payload.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected SubagentSpawn payload: %#v", spawnResp.Payload)
+	}
+	agentID, _ := spawnMap["agent_id"].(string)
+	if agentID == "" {
+		if sub, ok := spawnMap["subagent"].(map[string]any); ok {
+			agentID, _ = sub["agent_id"].(string)
+		}
+	}
+	if agentID == "" {
+		t.Fatalf("missing agent_id in SubagentSpawn payload: %#v", spawnMap)
+	}
+
+	listResp, err := client.SubagentList(nil)
+	if err != nil {
+		t.Fatalf("SubagentList failed: %v", err)
+	}
+	rawList, _ := json.Marshal(listResp.Payload)
+	if !strings.Contains(string(rawList), agentID) {
+		t.Fatalf("spawned subagent %q missing from SubagentList payload: %s", agentID, string(rawList))
+	}
+
+	scopedResp, err := client.SendScoped(agentID, map[string]any{"op": "provenance_status"})
+	if err != nil {
+		t.Fatalf("SendScoped(provenance_status) failed: %v", err)
+	}
+	if scopedResp.Status != "ok" {
+		t.Fatalf("unexpected SendScoped status: %s", scopedResp.Status)
+	}
+
+	revokeResp, err := client.SubagentRevoke(agentID, "go contract cleanup", nil)
+	if err != nil {
+		t.Fatalf("SubagentRevoke failed: %v", err)
+	}
+	if revokeResp.Status != "ok" {
+		t.Fatalf("unexpected SubagentRevoke status: %s", revokeResp.Status)
+	}
+
+	if _, postRevokeErr := client.SendScoped(agentID, map[string]any{"op": "provenance_status"}); postRevokeErr == nil {
+		t.Fatalf("expected revoked subagent %q scoped call to fail closed", agentID)
 	}
 }

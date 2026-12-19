@@ -54,17 +54,28 @@ wardline demo --json
 wardline completion powershell
 ```
 
-### Validate, Semantic-Diff, Replay, Bootstrap & Hot-Reload Policies
+### Validate, Test, Sign, Semantic-Diff, Replay, Bootstrap & Hot-Reload Policies
 ```powershell
 wardline init --workspace . --profile balanced
 wardline integrate claude-code --policy ../wardline.v1.toml
+wardline scan . --fail-on-findings --json
 wardline policy validate schemas/wardline.v1.toml --json
+wardline policy test --policy schemas/wardline.v1.toml --suite tests/policy_suite.toml --json
+wardline policy sign --policy schemas/wardline.v1.toml --signing-key-file .wardline/policy.seed --subject "secops-ci" --json
+wardline policy verify-sig --policy schemas/wardline.v1.toml --pubkey-hex <HEX> --json
 wardline policy show --policy schemas/wardline.v1.toml --json
 wardline policy schema
 wardline policy diff old.toml new.toml --semantic --fail-on-loosened --json
 wardline policy replay --policy new.toml --log .wardline/audit.wlog --json
 wardline policy reload --json
 wardline check-net --policy schemas/wardline.v1.toml https://169.254.169.254/latest/meta-data --json
+```
+
+### Manage Subagents & Cascading Kill-Switch Isolation
+```powershell
+wardline subagent spawn --label worker-review --max-actions 25 --isolated-escrow --json
+wardline subagent list --json
+wardline subagent revoke --agent-id <AGENT_ID> --reason "completed" --json
 ```
 
 ### Live Operator SOC Console & Transparent Egress Proxy
@@ -93,11 +104,17 @@ wardline vault rotate --state-dir .wardline --json
 wardline vault revoke --state-dir .wardline --grant-id github_api --json
 ```
 
-### Offline Audit Verification, Keygen, Checkpoints, Proofs & Panic Freeze
+### Offline Audit Verification, SIEM Export, Forensic Bundles, Keygen, Checkpoints & Panic Freeze
 ```powershell
 wardline audit keygen --out-seed .wardline/audit.seed --json
 wardline audit verify --log .wardline/audit.wlog --json
 wardline audit events --log .wardline/audit.wlog --since 1h --json
+wardline audit export --log .wardline/audit.wlog --format cef --out audit.cef
+wardline audit export --log .wardline/audit.wlog --format ocsf --out audit.ocsf.jsonl
+wardline audit export --log .wardline/audit.wlog --format otlp --out audit.otlp.json
+wardline audit export --log .wardline/audit.wlog --format syslog --out audit.syslog
+wardline audit bundle create --log .wardline/audit.wlog --signing-key-file .wardline/audit.seed --policy schemas/wardline.v1.toml --out incident.bundle.json --json
+wardline audit bundle verify --bundle incident.bundle.json --pubkey-hex <HEX> --json
 wardline audit checkpoint --log .wardline/audit.wlog --out-dir .wardline --json
 wardline audit proof --log .wardline/audit.wlog --index 0 --json
 wardline-verify --log .wardline/audit.wlog --proof-index 0 --json
@@ -110,7 +127,8 @@ wardline panic --log .wardline/audit.wlog --reason "incident containment" --json
 
 ## 4. MCP, Supply Chain & Fuzzing
 
-- **Native MCP Bridge (Stdio & Streamable HTTP `2025-03-26`)**: `wardline-mcp serve --pipe \\.\pipe\wardline_guard [--cert <CERT> --holder-key <SEED>]` and `wardline mcp serve-http --bind 127.0.0.1:8790` (strict `Origin` anti-DNS-rebinding, constant-time Bearer/PoP auth, optional pure-Rust `rustls` TLS/mTLS via `--features tls`). Exposes all 14 built-in Wardline MCP tools.
+- **Native MCP Bridge (Stdio & Streamable HTTP `2025-03-26`, 17 Tools)**: `wardline-mcp serve --pipe \\.\pipe\wardline_guard [--cert <CERT> --holder-key <SEED>]` and `wardline mcp serve-http --bind 127.0.0.1:8788` (strict `Origin` anti-DNS-rebinding, constant-time Bearer/PoP auth, optional pure-Rust `rustls` TLS/mTLS via `--features tls`). Exposes all 17 built-in Wardline MCP tools (including `wardline_subagent_spawn`, `wardline_subagent_list`, `wardline_subagent_revoke`, and `agent_id` scoping).
+- **Multi-Server MCP Gateway & BLAKE3 Tool Pinning**: `wardline mcp gateway --policy schemas/wardline.v1.toml --pins wardline-mcp-pins.json --strict-pins --config gateway.toml` blocks poisoned tool descriptions (Unicode steganography, override directives, credential lures, padding bombs), stops schema rug-pulls via `wardline mcp pins list|clear`, and blocks cross-server confused-deputy taint pivots.
 - **Sandboxed Streaming MCP Wrapper**: `wardline-mcp wrap --name tool --policy schemas/wardline.v1.toml --isolation l1 --allow-tool read_repo -- <EXE> [ARGS...]`.
-- **Polyglot SDKs & Agent Adapters (4-SDK Live Contract)**: [`clients/python`](../clients/python/wardline_client/__init__.py) (including zero-dep `WardlineToolWrapper` in [`adapters.py`](../clients/python/wardline_client/adapters.py)), [`clients/ts`](../clients/ts/src/index.ts) (including `wrapGuardedTool` / `createWardlineToolMiddleware`), [`clients/go`](../clients/go/wardline/client.go), [`clients/rust/wardline-client`](../clients/rust/wardline-client/src/lib.rs) — all exposing `console_snapshot`, `approval_decide`, `cert_revoke_list`, and `send_authenticated` (Holder PoP), verified together by [`clients/contract_test_all.py`](../clients/contract_test_all.py).
-- **Supply Chain, 11 Fuzz Harnesses & Deterministic Corpus Regression**: Zero ignored RustSec advisories (`deny.toml`, `audit.toml`), CycloneDX 1.5 JSON SBOM generated on release tags, **11 `cargo-fuzz` targets** with 55+ adversarial seed corpora under [`fuzz/`](../fuzz/Cargo.toml) (`fuzz_policy_toml`, `fuzz_argv_shield`, `fuzz_path_normalize`, `fuzz_http_destination`, `fuzz_cert_chain_cbor`, `fuzz_wal_frames`, `fuzz_mcp_jsonrpc`, `fuzz_pe_och_handles`, `fuzz_egress_http_response`, `fuzz_guest_agent_protocol`, and `fuzz_guard_ipc_frame`), and deterministic zero-panic corpus regression tests in [`crates/wardline-core/tests/fuzz_corpus_regression.rs`](../crates/wardline-core/tests/fuzz_corpus_regression.rs).
+- **Polyglot SDKs & Agent Adapters (4-SDK Live Contract)**: [`clients/python`](../clients/python/wardline_client/__init__.py) (including zero-dep `WardlineToolWrapper` in [`adapters.py`](../clients/python/wardline_client/adapters.py)), [`clients/ts`](../clients/ts/src/index.ts) (including `wrapGuardedTool` / `createWardlineToolMiddleware`), [`clients/go`](../clients/go/wardline/client.go), [`clients/rust/wardline-client`](../clients/rust/wardline-client/src/lib.rs) — all exposing `subagent_spawn`/`subagent_list`/`subagent_revoke`/`send_scoped`, `console_snapshot`, `approval_decide`, `cert_revoke_list`, and `send_authenticated` (Holder PoP), verified together by [`clients/contract_test_all.py`](../clients/contract_test_all.py).
+- **Supply Chain, 15 Fuzz Harnesses & Deterministic Corpus Regression**: Zero ignored RustSec advisories (`deny.toml`, `audit.toml`), CycloneDX 1.5 JSON SBOM generated on release tags, **15 `cargo-fuzz` targets** with **75 adversarial seed corpora** under [`fuzz/`](../fuzz/Cargo.toml) (`fuzz_policy_toml`, `fuzz_argv_shield`, `fuzz_path_normalize`, `fuzz_http_destination`, `fuzz_cert_chain_cbor`, `fuzz_wal_frames`, `fuzz_mcp_jsonrpc`, `fuzz_pe_och_handles`, `fuzz_egress_http_response`, `fuzz_guest_agent_protocol`, `fuzz_guard_ipc_frame`, `fuzz_sse_parser`, `fuzz_mcp_http_parser`, `fuzz_mcp_tool_poisoning`, and `fuzz_secret_detector`), and deterministic `#![forbid(unsafe_code)]` zero-panic corpus regression tests in [`crates/wardline-core/tests/fuzz_corpus_regression.rs`](../crates/wardline-core/tests/fuzz_corpus_regression.rs).

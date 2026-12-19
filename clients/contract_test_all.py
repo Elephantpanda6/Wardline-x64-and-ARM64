@@ -211,6 +211,44 @@ def verify_python_sdk(client: WardlineClient, workspace: Path) -> None:
         pass
     else:
         raise AssertionError("http_fetch('get', 'https://example.com/') should raise DeniedError when egress is blocked")
+
+    # Subagent spawn -> list -> scoped provenance_status -> revoke -> post-revoke fail-closed
+    spawn_resp = client.subagent_spawn("py-live-worker", max_actions=10)
+    assert spawn_resp["status"] == "ok", f"unexpected subagent_spawn: {spawn_resp}"
+    spawn_payload = spawn_resp.get("payload", {})
+    agent_id = spawn_payload.get("agent_id") or (
+        spawn_payload.get("subagent", {}).get("agent_id")
+        if isinstance(spawn_payload.get("subagent"), dict)
+        else None
+    )
+    assert isinstance(agent_id, str) and len(agent_id) > 0, (
+        f"missing agent_id in subagent_spawn payload: {spawn_resp}"
+    )
+
+    list_resp = client.subagent_list()
+    assert list_resp["status"] == "ok", f"unexpected subagent_list: {list_resp}"
+    assert agent_id in json.dumps(list_resp.get("payload")), (
+        f"spawned subagent {agent_id!r} missing from subagent_list: {list_resp}"
+    )
+
+    scoped_resp = client.send_scoped(agent_id, {"op": "provenance_status"})
+    assert scoped_resp["status"] == "ok", f"unexpected send_scoped: {scoped_resp}"
+    scoped_payload = scoped_resp.get("payload", {})
+    assert isinstance(scoped_payload, dict) and (
+        "session_phase" in scoped_payload or "phase" in scoped_payload
+    ), f"unexpected scoped provenance_status payload: {scoped_resp}"
+
+    revoke_resp = client.subagent_revoke(agent_id, reason="py contract cleanup")
+    assert revoke_resp["status"] == "ok", f"unexpected subagent_revoke: {revoke_resp}"
+
+    try:
+        client.send_scoped(agent_id, {"op": "provenance_status"})
+    except (DeniedError, WardlineError):
+        pass
+    else:
+        raise AssertionError(
+            f"revoked subagent {agent_id!r} scoped provenance_status should fail closed"
+        )
     print("  [PASS] Python SDK live contract verified.")
 
 
@@ -262,6 +300,36 @@ await assert.rejects(
 );
 await client.escrowBegin("ts-contract");
 await client.escrowRollback();
+
+const spawned = await client.subagentSpawn("ts-live-worker", {{ maxActions: 10 }});
+assert.equal(spawned.status, "ok");
+const spawnPayload =
+  spawned.payload && typeof spawned.payload === "object" ? spawned.payload : {{}};
+const nestedSub =
+  spawnPayload.subagent && typeof spawnPayload.subagent === "object"
+    ? spawnPayload.subagent
+    : null;
+const agentId =
+  typeof spawnPayload.agent_id === "string"
+    ? spawnPayload.agent_id
+    : nestedSub && typeof nestedSub.agent_id === "string"
+      ? nestedSub.agent_id
+      : "";
+assert.ok(agentId.length > 0, `missing agent_id in subagentSpawn: ${{JSON.stringify(spawned)}}`);
+
+const listed = await client.subagentList();
+assert.equal(listed.status, "ok");
+assert.ok(JSON.stringify(listed.payload).includes(agentId));
+
+const scopedProv = await client.sendScoped(agentId, {{ op: "provenance_status" }});
+assert.equal(scopedProv.status, "ok");
+
+const revoked = await client.subagentRevoke(agentId, {{ reason: "ts contract cleanup" }});
+assert.equal(revoked.status, "ok");
+
+await assert.rejects(
+  () => client.sendScoped(agentId, {{ op: "provenance_status" }}),
+);
 console.log("  TS live checks passed.");
 """
     subprocess.run(

@@ -37,6 +37,90 @@ export interface CertProof {
   signature: number[];
 }
 
+export type SubagentSpawnRequest = {
+  op: "subagent_spawn";
+  label: string;
+  parent_agent_id?: string | null;
+  max_actions?: number | null;
+  initial_phase?: "plan" | "execute" | "verify" | "setup" | "run" | string | null;
+  isolated_escrow?: boolean;
+  cert_chain?: Record<string, unknown>;
+};
+
+export type SubagentListRequest = {
+  op: "subagent_list";
+  cert_chain?: Record<string, unknown>;
+};
+
+export type SubagentRevokeRequest = {
+  op: "subagent_revoke";
+  agent_id: string;
+  reason?: string | null;
+  cert_chain?: Record<string, unknown>;
+};
+
+export type ScopedRequest = {
+  op: "scoped";
+  agent_id: string;
+  request: GuardRequest | Record<string, unknown>;
+};
+
+export type GuardRequest =
+  | SubagentSpawnRequest
+  | SubagentListRequest
+  | SubagentRevokeRequest
+  | ScopedRequest
+  | ({ op: string } & Record<string, unknown>);
+
+export interface SubagentSummary {
+  agent_id: string;
+  parent_agent_id?: string;
+  label: string;
+  depth?: number;
+  active?: boolean;
+  revoked?: boolean;
+  revoke_reason?: string | null;
+  created_unix_s?: number;
+  actions_used?: number;
+  max_actions?: number | null;
+  session_phase?: string;
+  provenance?: Record<string, unknown>;
+  provenance_digest_hex?: string;
+  active_handles?: number;
+  isolated_escrow?: boolean;
+  escrow_active?: boolean;
+}
+
+export interface SubagentSpawnPayload {
+  subagent: SubagentSummary;
+}
+
+export interface SubagentListPayload {
+  root_session_id: string;
+  subagents: SubagentSummary[];
+}
+
+export interface SubagentRevokePayload {
+  root_agent_id: string;
+  revoked_agent_ids: string[];
+  rolled_back_escrows: number;
+  purged_handles: number;
+  reason: string;
+}
+
+export interface SubagentSpawnOptions {
+  parentAgentId?: string;
+  maxActions?: number;
+  initialPhase?: "plan" | "execute" | "verify" | "setup" | "run" | string;
+  isolatedEscrow?: boolean;
+  certChain?: Record<string, unknown>;
+}
+
+export interface SubagentRevokeOptions {
+  reason?: string;
+  certChain?: Record<string, unknown>;
+}
+
 export class WardlineError extends Error {
   constructor(message: string) {
     super(message);
@@ -329,6 +413,74 @@ export class WardlineClient {
       op: "authenticated",
       request: innerRequest,
       cert_proof: certProof,
+    };
+    return unwrapCheckedResponse(await this.pipeRequest(req));
+  }
+
+  async subagentSpawn(
+    label: string,
+    options: SubagentSpawnOptions = {},
+  ): Promise<GuardResponse> {
+    const req: Record<string, unknown> = {
+      op: "subagent_spawn",
+      label,
+      isolated_escrow: options.isolatedEscrow ?? false,
+    };
+    if (options.parentAgentId !== undefined) {
+      req.parent_agent_id = options.parentAgentId;
+    }
+    if (options.maxActions !== undefined) {
+      req.max_actions = options.maxActions;
+    }
+    if (options.initialPhase !== undefined) {
+      req.initial_phase = options.initialPhase;
+    }
+    if (options.certChain !== undefined) {
+      req.cert_chain = options.certChain;
+    }
+    return unwrapCheckedResponse(await this.pipeRequest(req));
+  }
+
+  async subagentList(certChain?: Record<string, unknown>): Promise<GuardResponse> {
+    const req: Record<string, unknown> = { op: "subagent_list" };
+    if (certChain !== undefined) {
+      req.cert_chain = certChain;
+    }
+    return unwrapCheckedResponse(await this.pipeRequest(req));
+  }
+
+  async subagentRevoke(
+    agentId: string,
+    options: SubagentRevokeOptions | string = {},
+    certChain?: Record<string, unknown>,
+  ): Promise<GuardResponse> {
+    const req: Record<string, unknown> = {
+      op: "subagent_revoke",
+      agent_id: agentId,
+    };
+    const reason = typeof options === "string" ? options : options.reason;
+    const effectiveCert =
+      typeof options === "string" ? certChain : (options.certChain ?? certChain);
+    if (reason !== undefined) {
+      req.reason = reason;
+    }
+    if (effectiveCert !== undefined) {
+      req.cert_chain = effectiveCert;
+    }
+    return unwrapCheckedResponse(await this.pipeRequest(req));
+  }
+
+  async sendScoped(
+    agentId: string,
+    request: GuardRequest | Record<string, unknown>,
+  ): Promise<GuardResponse> {
+    if ((request as Record<string, unknown>).op === "scoped") {
+      throw new WardlineError("nested Scoped request wrapper is not allowed");
+    }
+    const req: Record<string, unknown> = {
+      op: "scoped",
+      agent_id: agentId,
+      request,
     };
     return unwrapCheckedResponse(await this.pipeRequest(req));
   }

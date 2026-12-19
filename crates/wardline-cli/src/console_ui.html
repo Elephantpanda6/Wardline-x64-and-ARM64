@@ -312,7 +312,25 @@ tbody tr:hover { background: rgba(56, 189, 248, 0.05); }
 .badge-allow { background: var(--green-bg); color: #86efac; }
 .badge-deny { background: var(--red-bg); color: #fca5a5; }
 .badge-approval { background: var(--amber-bg); color: #fcd34d; }
+.badge-purple { background: var(--purple-bg); color: #ddd6fe; }
+.badge-info { background: rgba(56, 189, 248, 0.14); color: #7dd3fc; }
 .badge-neutral { background: rgba(143, 162, 189, 0.16); color: #cbd5e1; }
+.subagent-label {
+  font-weight: 700;
+  color: var(--text);
+}
+.subagent-meta {
+  color: var(--muted);
+  font-size: 11.5px;
+  font-family: var(--mono);
+  margin-top: 2px;
+}
+.subagent-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+}
 .diff-box {
   background: #090e15;
   border: 1px solid var(--border);
@@ -399,6 +417,7 @@ tbody tr:hover { background: rgba(56, 189, 248, 0.05); }
     <span class="pill" id="distroPill"><span class="pill-label">Distro</span> <span id="distroName">-</span></span>
     <span class="pill" id="phasePill"><span class="pill-label">Phase</span> <span id="phaseVal">-</span></span>
     <span class="pill" id="provPill"><span class="pill-label">Provenance</span> <span id="provVal">-</span></span>
+    <span class="pill" id="behavioralPill" title=""><span class="pill-label">Circuit Breaker</span> <span id="behavioralVal">UNARMED</span></span>
     <span class="pill" id="walPill"><span class="pill-label">WAL</span> <span id="walState">-</span></span>
     <span class="pill" id="revokedPill"><span class="pill-label">Revoked</span> <span id="revokedCount">0 / 0</span></span>
     <span class="pill" id="ssePill"><span class="dot" id="sseDot"></span> <span id="sseState">SSE idle</span></span>
@@ -417,6 +436,9 @@ tbody tr:hover { background: rgba(56, 189, 248, 0.05); }
   </div>
   <div class="banner banner-frozen" id="frozenBanner">
     <span id="frozenBannerText">PANIC FREEZE ACTIVE (.tainted killswitch engaged — all mutating actions blocked)</span>
+  </div>
+  <div class="banner banner-tamper" id="behavioralBanner">
+    <span id="behavioralBannerText">BEHAVIORAL CIRCUIT BREAKER TRIPPED</span>
   </div>
   <div class="banner banner-offline" id="offlineBanner">
     <span id="offlineBannerText">Guard IPC pipe unavailable — operating in verified WAL inspection mode</span>
@@ -465,11 +487,33 @@ tbody tr:hover { background: rgba(56, 189, 248, 0.05); }
   <section class="panel">
     <div class="panel-head">
       <div class="panel-title">
+        <span>Subagent Hierarchy Tree</span>
+        <span class="pill" id="subagentCountPill">0 active</span>
+      </div>
+      <div class="toolbar">
+        <input class="input" id="subagentRevokeReasonInput" type="text" value="operator console cascade revoke" placeholder="Cascade revoke reason (optional)" aria-label="Subagent revoke reason">
+      </div>
+    </div>
+    <div class="panel-body">
+      <div id="subagentContainer"></div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <div class="panel-title">
         <span>Live Tamper-Verified Audit Stream</span>
         <span class="pill pill-info" id="walFramesPill">0 frames</span>
       </div>
       <div class="toolbar">
         <span class="mono" id="merkleRootLabel" title="">Merkle: -</span>
+        <div class="toolbar" aria-label="SIEM Export">
+          <span class="pill-label">SIEM Export:</span>
+          <button class="btn" id="exportCefBtn" type="button">CEF</button>
+          <button class="btn" id="exportOcsfBtn" type="button">OCSF</button>
+          <button class="btn" id="exportOtlpBtn" type="button">OTLP</button>
+          <button class="btn" id="exportSyslogBtn" type="button">Syslog</button>
+        </div>
         <input class="input" id="auditFilterInput" type="search" placeholder="Filter seq, type, action, rule, cert..." aria-label="Filter audit events">
         <select class="input" id="auditDecisionSelect" aria-label="Filter by decision">
           <option value="">All Decisions</option>
@@ -910,6 +954,218 @@ tbody tr:hover { background: rgba(56, 189, 248, 0.05); }
     box.replaceChildren(frag);
   }
 
+  function formatBehavioralReason(reason) {
+    if (!reason) return '';
+    if (typeof reason === 'string') return reason;
+    if (reason.deny_burst) {
+      return 'deny_burst (' + reason.deny_burst.count + '/' + reason.deny_burst.limit + ')';
+    }
+    if (reason.identical_deny_loop) {
+      return 'identical_deny_loop on ' + String(reason.identical_deny_loop.action_key || '') +
+        ' (' + reason.identical_deny_loop.count + '/' + reason.identical_deny_loop.limit + ')';
+    }
+    if (reason.host_spray) {
+      return 'host_spray (' + reason.host_spray.distinct_hosts + '/' + reason.host_spray.limit + ' hosts)';
+    }
+    if (reason.secret_leak_burst) {
+      return 'secret_leak_burst (' + reason.secret_leak_burst.hits + '/' + reason.secret_leak_burst.limit + ' hits)';
+    }
+    try {
+      return JSON.stringify(reason);
+    } catch (_err) {
+      return String(reason);
+    }
+  }
+
+  function renderBehavioralStatus(guard, guardConnected) {
+    const pill = $('behavioralPill');
+    const val = $('behavioralVal');
+    const banner = $('behavioralBanner');
+    const bannerText = $('behavioralBannerText');
+
+    if (!guardConnected || !guard || !guard.behavioral_status) {
+      val.textContent = 'UNARMED';
+      setPillClass(pill, '');
+      pill.title = guardConnected ? 'Behavioral anomaly guard is not enabled in policy.' : 'Guard daemon offline.';
+      banner.classList.remove('visible');
+      return;
+    }
+
+    const bs = guard.behavioral_status;
+    const denies = Number(bs.recent_denies || 0);
+    const scrubs = Number(bs.recent_scrub_hits || 0);
+    const reasonText = formatBehavioralReason(bs.reason);
+
+    if (bs.tripped) {
+      val.textContent = 'TRIPPED (D:' + denies + ' S:' + scrubs + ')' + (reasonText ? ' — ' + reasonText : '');
+      setPillClass(pill, 'danger');
+      const actionLabel = bs.action ? String(bs.action) : 'lockdown';
+      const cooldownPart = bs.cooldown_until_unix_s ? ' — cooldown until ' + formatUnixSecs(bs.cooldown_until_unix_s) : '';
+      const detail = 'BEHAVIORAL CIRCUIT BREAKER TRIPPED [' + actionLabel + ']' +
+        (reasonText ? ': ' + reasonText : '') +
+        ' (denies=' + denies + ', scrub_hits=' + scrubs + ')' + cooldownPart;
+      pill.title = detail;
+      bannerText.textContent = detail;
+      banner.classList.add('visible');
+    } else {
+      val.textContent = 'ARMED (D:' + denies + ' S:' + scrubs + ')';
+      setPillClass(pill, (denies > 0 || scrubs > 0) ? 'warn' : 'ok');
+      pill.title = 'Behavioral circuit breaker armed: ' + denies + ' recent denies, ' + scrubs + ' recent scrub hits.';
+      banner.classList.remove('visible');
+    }
+  }
+
+  function renderSubagents(subagents, guardConnected) {
+    const container = $('subagentContainer');
+    const countPill = $('subagentCountPill');
+    const items = Array.isArray(subagents) ? subagents : [];
+
+    const activeCount = items.filter((s) => s && s.active && !s.revoked).length;
+    const revokedCount = items.filter((s) => s && s.revoked).length;
+    countPill.textContent = activeCount + ' active / ' + revokedCount + ' revoked';
+    setPillClass(countPill, revokedCount > 0 ? 'warn' : activeCount > 0 ? 'info' : '');
+
+    if (!guardConnected) {
+      const div = document.createElement('div');
+      div.className = 'empty-state';
+      div.textContent = 'Connect a running wardline-guard daemon to inspect delegated subagents.';
+      container.replaceChildren(div);
+      return;
+    }
+
+    if (items.length === 0) {
+      const div = document.createElement('div');
+      div.className = 'empty-state';
+      div.textContent = 'No delegated subagents in this session.';
+      container.replaceChildren(div);
+      return;
+    }
+
+    const table = document.createElement('table');
+    const thead = document.createElement('thead');
+    const hrow = document.createElement('tr');
+    for (const label of ['Subagent Tree', 'Status', 'Phase', 'Provenance', 'Quota', 'Handles / Escrow', 'Action']) {
+      const th = document.createElement('th');
+      th.textContent = label;
+      hrow.appendChild(th);
+    }
+    thead.appendChild(hrow);
+    table.appendChild(thead);
+
+    const tbody = document.createElement('tbody');
+    for (const sub of items) {
+      if (!sub) continue;
+      const tr = document.createElement('tr');
+
+      const rawDepth = Number(sub.depth);
+      const depth = Number.isFinite(rawDepth) ? Math.max(0, Math.min(8, Math.floor(rawDepth))) : 0;
+
+      const tdTree = document.createElement('td');
+      tdTree.style.paddingLeft = (9 + depth * 18) + 'px';
+      const lbl = document.createElement('div');
+      lbl.className = 'subagent-label';
+      lbl.textContent = (depth > 0 ? '|- ' : '') + String(sub.label || sub.agent_id || 'subagent');
+      const meta = document.createElement('div');
+      meta.className = 'subagent-meta';
+      meta.textContent = 'id=' + String(sub.agent_id || '-') + '  parent=' + String(sub.parent_agent_id || '-');
+      tdTree.appendChild(lbl);
+      tdTree.appendChild(meta);
+      tr.appendChild(tdTree);
+
+      const tdStatus = document.createElement('td');
+      const statusBadge = document.createElement('span');
+      if (sub.revoked) {
+        statusBadge.className = 'badge badge-deny';
+        statusBadge.textContent = 'REVOKED';
+      } else if (sub.active) {
+        statusBadge.className = 'badge badge-allow';
+        statusBadge.textContent = 'ACTIVE';
+      } else {
+        statusBadge.className = 'badge badge-neutral';
+        statusBadge.textContent = 'INACTIVE';
+      }
+      tdStatus.appendChild(statusBadge);
+      if (sub.revoked && sub.revoke_reason) {
+        const revReason = document.createElement('div');
+        revReason.className = 'subagent-meta';
+        revReason.textContent = String(sub.revoke_reason);
+        tdStatus.appendChild(revReason);
+      }
+      tr.appendChild(tdStatus);
+
+      const tdPhase = document.createElement('td');
+      const phaseBadge = document.createElement('span');
+      const phaseStr = String(sub.session_phase || '-');
+      phaseBadge.className = 'badge ' + (phaseStr === 'run' ? 'badge-allow' : phaseStr === 'setup' ? 'badge-approval' : 'badge-neutral');
+      phaseBadge.textContent = phaseStr;
+      tdPhase.appendChild(phaseBadge);
+      tr.appendChild(tdPhase);
+
+      const tdProv = document.createElement('td');
+      const integ = sub.provenance && sub.provenance.integrity ? String(sub.provenance.integrity) : 'unknown';
+      const conf = sub.provenance && sub.provenance.confidentiality ? String(sub.provenance.confidentiality) : 'unknown';
+      const provBadge = document.createElement('span');
+      provBadge.className = 'badge ' + (integ === 'untrusted' ? 'badge-deny' : conf === 'vault_secret' ? 'badge-purple' : 'badge-allow');
+      provBadge.textContent = integ + ' / ' + conf;
+      if (sub.provenance_digest_hex) {
+        provBadge.title = String(sub.provenance_digest_hex);
+      }
+      tdProv.appendChild(provBadge);
+      tr.appendChild(tdProv);
+
+      const tdQuota = document.createElement('td');
+      tdQuota.className = 'mono';
+      const used = Number(sub.actions_used || 0);
+      const maxStr = (sub.max_actions !== null && sub.max_actions !== undefined) ? String(sub.max_actions) : 'unlimited';
+      tdQuota.textContent = used + ' / ' + maxStr;
+      tr.appendChild(tdQuota);
+
+      const tdRes = document.createElement('td');
+      const resWrap = document.createElement('div');
+      resWrap.className = 'subagent-badges';
+      const handleBadge = document.createElement('span');
+      handleBadge.className = 'badge badge-neutral';
+      handleBadge.textContent = String(Number(sub.active_handles || 0)) + ' handles';
+      resWrap.appendChild(handleBadge);
+
+      const escrowBadge = document.createElement('span');
+      if (sub.escrow_active) {
+        escrowBadge.className = 'badge badge-purple';
+        escrowBadge.textContent = 'escrow: active';
+      } else if (sub.isolated_escrow) {
+        escrowBadge.className = 'badge badge-info';
+        escrowBadge.textContent = 'escrow: isolated';
+      } else {
+        escrowBadge.className = 'badge badge-neutral';
+        escrowBadge.textContent = 'escrow: shared';
+      }
+      resWrap.appendChild(escrowBadge);
+      tdRes.appendChild(resWrap);
+      tr.appendChild(tdRes);
+
+      const tdAct = document.createElement('td');
+      if (sub.active && !sub.revoked && sub.agent_id) {
+        const revokeBtn = document.createElement('button');
+        revokeBtn.type = 'button';
+        revokeBtn.className = 'btn btn-deny';
+        revokeBtn.textContent = 'Cascade Revoke';
+        const targetId = String(sub.agent_id);
+        revokeBtn.addEventListener('click', () => revokeSubagent(targetId));
+        tdAct.appendChild(revokeBtn);
+      } else {
+        const dash = document.createElement('span');
+        dash.className = 'subagent-meta';
+        dash.textContent = '-';
+        tdAct.appendChild(dash);
+      }
+      tr.appendChild(tdAct);
+
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    container.replaceChildren(table);
+  }
+
   function renderRevocations(guard, revocations) {
     const certCount = revocations && Array.isArray(revocations.revoked_certs)
       ? revocations.revoked_certs.length
@@ -1025,6 +1281,8 @@ tbody tr:hover { background: rgba(56, 189, 248, 0.05); }
       frozenBanner.classList.remove('visible');
     }
 
+    renderBehavioralStatus(guard, snap.guard_connected);
+    renderSubagents(guard ? guard.subagents : [], snap.guard_connected);
     renderApprovals(guard ? guard.pending_approvals : [], snap.guard_connected, snap.panic_frozen);
     renderEscrow(guard, snap.guard_connected, snap.panic_frozen);
     renderRevocations(guard, snap.revocations);
@@ -1116,6 +1374,88 @@ tbody tr:hover { background: rgba(56, 189, 248, 0.05); }
       if (err && err.message !== 'Unauthorized') {
         showToast('Escrow rollback failed: ' + err.message, 'err');
       }
+    }
+  }
+
+  async function revokeSubagent(agentId) {
+    const rawReason = ($('subagentRevokeReasonInput').value || '').trim();
+    const payload = rawReason ? { agent_id: agentId, reason: rawReason } : { agent_id: agentId };
+    try {
+      const res = await apiFetch('/api/subagents/revoke', {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      });
+      const d = res.data || {};
+      if (res.ok && d.status === 'ok') {
+        const p = d.payload || {};
+        const count = Array.isArray(p.revoked_agent_ids) ? p.revoked_agent_ids.length : 1;
+        const escrows = Number(p.rolled_back_escrows || 0);
+        const handles = Number(p.purged_handles || 0);
+        showToast(
+          'Cascade-revoked ' + agentId + ' (' + count + ' agent(s), ' + escrows + ' escrow(s) rolled back, ' + handles + ' handle(s) purged).',
+          'ok'
+        );
+      } else {
+        showToast('Subagent revoke failed (' + res.status + '): ' + (d.reason || d.message || d.error || 'error'), 'err');
+      }
+      await refreshSnapshot();
+    } catch (err) {
+      if (err && err.message !== 'Unauthorized') {
+        showToast('Subagent revoke request failed: ' + err.message, 'err');
+      }
+    }
+  }
+
+  const SIEM_FILENAMES = {
+    cef: 'wardline-audit.cef',
+    ocsf: 'wardline-audit.ocsf.ndjson',
+    otlp: 'wardline-audit.otlp.json',
+    syslog: 'wardline-audit.syslog'
+  };
+
+  async function exportAuditSiem(format) {
+    if (!authToken) {
+      openTokenModal('Please authenticate before exporting SIEM audit logs.');
+      return;
+    }
+    const fallbackName = SIEM_FILENAMES[format];
+    if (!fallbackName) {
+      showToast('Unsupported SIEM export format: ' + format, 'err');
+      return;
+    }
+    try {
+      const resp = await fetch('/api/export?format=' + encodeURIComponent(format), {
+        method: 'GET',
+        headers: { 'Authorization': 'Bearer ' + authToken },
+        credentials: 'same-origin'
+      });
+      if (resp.status === 401) {
+        disconnectSse();
+        openTokenModal('Session token rejected (401 Unauthorized). Please enter the active token.');
+        return;
+      }
+      if (!resp.ok) {
+        let errMsg = 'HTTP ' + resp.status;
+        try {
+          const errData = await resp.json();
+          errMsg = errData.error || errData.tamper_error || errMsg;
+        } catch (_err) {}
+        showToast('SIEM export blocked (' + resp.status + '): ' + errMsg, 'err');
+        return;
+      }
+      const blob = await resp.blob();
+      const objectUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = objectUrl;
+      link.download = fallbackName;
+      link.style.display = 'none';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+      showToast('Exported verified audit WAL as ' + format.toUpperCase() + ' (' + fallbackName + ')', 'ok');
+    } catch (err) {
+      showToast('SIEM export failed: ' + (err && err.message ? err.message : String(err)), 'err');
     }
   }
 
@@ -1238,6 +1578,10 @@ tbody tr:hover { background: rgba(56, 189, 248, 0.05); }
   $('panicConfirmBtn').addEventListener('click', () => triggerPanicFreeze());
   $('escrowCommitBtn').addEventListener('click', () => commitEscrow());
   $('escrowRollbackBtn').addEventListener('click', () => rollbackEscrow());
+  $('exportCefBtn').addEventListener('click', () => exportAuditSiem('cef'));
+  $('exportOcsfBtn').addEventListener('click', () => exportAuditSiem('ocsf'));
+  $('exportOtlpBtn').addEventListener('click', () => exportAuditSiem('otlp'));
+  $('exportSyslogBtn').addEventListener('click', () => exportAuditSiem('syslog'));
   $('auditFilterInput').addEventListener('input', () => renderAuditTable());
   $('auditDecisionSelect').addEventListener('change', () => renderAuditTable());
 

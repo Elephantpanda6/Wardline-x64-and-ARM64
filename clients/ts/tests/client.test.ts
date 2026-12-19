@@ -5,7 +5,9 @@ import {
   createWardlineToolMiddleware,
   DeniedError,
   encodeIpcFrame,
+  type GuardRequest,
   type GuardResponse,
+  type SubagentSummary,
   unwrapCheckedResponse,
   WardlineClient,
   WardlineError,
@@ -204,6 +206,80 @@ test("consoleSnapshot, approvalDecide, certRevokeList, and sendAuthenticated wir
         { op: "authenticated", request: { op: "health" }, cert_proof: proof },
         proof,
       ),
+    WardlineError,
+  );
+});
+
+test("subagentSpawn, subagentList, subagentRevoke, and sendScoped wire ops", async () => {
+  const client = new RecordingClient();
+  const cert = { nodes: [] };
+  const innerReq: GuardRequest = { op: "provenance_status" };
+  const sampleSummary: SubagentSummary = {
+    agent_id: "agent-1",
+    label: "worker-a",
+    isolated_escrow: false,
+  };
+  assert.equal(sampleSummary.agent_id, "agent-1");
+
+  await client.subagentSpawn("worker-a");
+  await client.subagentSpawn("worker-b", {
+    parentAgentId: "parent-1",
+    maxActions: 10,
+    initialPhase: "run",
+    isolatedEscrow: true,
+    certChain: cert,
+  });
+  await client.subagentList();
+  await client.subagentList(cert);
+  await client.sendScoped("agent-1", innerReq);
+  await client.subagentRevoke("agent-1");
+  await client.subagentRevoke("agent-1", { reason: "task finished", certChain: cert });
+  await client.subagentRevoke("agent-2", "quick stop", cert);
+
+  assert.deepEqual(client.recorded, [
+    {
+      op: "subagent_spawn",
+      label: "worker-a",
+      isolated_escrow: false,
+    },
+    {
+      op: "subagent_spawn",
+      label: "worker-b",
+      parent_agent_id: "parent-1",
+      max_actions: 10,
+      initial_phase: "run",
+      isolated_escrow: true,
+      cert_chain: cert,
+    },
+    { op: "subagent_list" },
+    { op: "subagent_list", cert_chain: cert },
+    {
+      op: "scoped",
+      agent_id: "agent-1",
+      request: { op: "provenance_status" },
+    },
+    { op: "subagent_revoke", agent_id: "agent-1" },
+    {
+      op: "subagent_revoke",
+      agent_id: "agent-1",
+      reason: "task finished",
+      cert_chain: cert,
+    },
+    {
+      op: "subagent_revoke",
+      agent_id: "agent-2",
+      reason: "quick stop",
+      cert_chain: cert,
+    },
+  ]);
+
+  await assert.rejects(
+    () =>
+      client.sendScoped("agent-1", {
+        op: "scoped",
+        agent_id: "agent-2",
+        request: { op: "health" },
+      }),
     WardlineError,
   );
 });

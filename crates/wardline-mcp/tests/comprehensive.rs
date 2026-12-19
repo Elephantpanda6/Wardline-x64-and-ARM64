@@ -194,7 +194,7 @@ fn read_line_bounded_drains_multi_buffer_oversized_line_and_rejects_invalid_utf8
 }
 
 // =========================================================================
-// 2. McpServer JSON-RPC 2.0 protocol & 14-tool catalog tests
+// 2. McpServer JSON-RPC 2.0 protocol & 17-tool catalog tests
 // =========================================================================
 
 #[test]
@@ -217,13 +217,13 @@ fn mcp_server_initialize_and_ping_responses() {
 }
 
 #[test]
-fn mcp_server_tools_list_exposes_all_14_os_neutral_tools_with_valid_schemas() {
+fn mcp_server_tools_list_exposes_all_17_os_neutral_tools_with_valid_schemas() {
     let mut srv = McpServer::new(MockTransport::with_ok_replies(0));
     let resp = srv
         .handle_json_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
         .expect("tools/list response");
     let tools = resp["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 14);
+    assert_eq!(tools.len(), 17);
 
     let expected = [
         "wardline_exec",
@@ -240,6 +240,9 @@ fn mcp_server_tools_list_exposes_all_14_os_neutral_tools_with_valid_schemas() {
         "wardline_escrow_commit",
         "wardline_escrow_rollback",
         "wardline_policy_reload",
+        "wardline_subagent_spawn",
+        "wardline_subagent_list",
+        "wardline_subagent_revoke",
     ];
     let names: BTreeSet<&str> = tools
         .iter()
@@ -1705,4 +1708,266 @@ fn b_m6_operator_bound_cert_and_pop_attach_to_mutating_control_tools() {
             other => panic!("expected Authenticated wrapper for ctrl call #{i}, got {other:?}"),
         }
     }
+}
+
+// =========================================================================
+// 7. v1.1 Subagent MCP tools, agent_id scoping, PoP & HTTP slice helper tests
+// =========================================================================
+
+#[test]
+fn mcp_server_routes_subagent_spawn_list_revoke_and_scoped_tool_calls_with_pop() {
+    let root = CertAuthority::generate();
+    let holder_seed = [0x99u8; 32];
+    let holder = CertAuthority::from_seed(holder_seed);
+    let now = test_unix_now_secs();
+    let cert = root
+        .issue_root(
+            "org/mcp/subagent-op",
+            holder.public_key_bytes(),
+            now - 10,
+            now + 600,
+            IsolationLevel::L1,
+            None,
+            2,
+            vec![
+                CapabilityScope::FsRead { root: ".".into() },
+                CapabilityScope::Exec { binary: "*".into() },
+            ],
+        )
+        .expect("issue subagent op cert");
+    let leaf_cert_id = cert.nodes[0].claim.cert_id;
+
+    let (transport, log) = MockTransport::with_ok_replies_and_log(6);
+    let mut srv =
+        McpServer::with_learn(transport).with_operator_cert(cert.clone(), Some(holder_seed));
+
+    let calls = [
+        json!({
+            "name": "wardline_subagent_spawn",
+            "arguments": {
+                "label": "researcher",
+                "parent_agent_id": "root-agent",
+                "max_actions": 25,
+                "initial_phase": "setup",
+                "isolated_escrow": true
+            }
+        }),
+        json!({
+            "name": "wardline_subagent_list",
+            "arguments": {}
+        }),
+        json!({
+            "name": "wardline_fs_read",
+            "arguments": {
+                "path": "src/lib.rs",
+                "agent_id": "agent-123"
+            }
+        }),
+        json!({
+            "name": "wardline_exec",
+            "arguments": {
+                "executable": "cargo",
+                "args": ["check"],
+                "agent_id": "agent-123"
+            }
+        }),
+        json!({
+            "name": "wardline_provenance_status",
+            "arguments": {
+                "agent_id": "agent-123"
+            }
+        }),
+        json!({
+            "name": "wardline_subagent_revoke",
+            "arguments": {
+                "agent_id": "agent-123",
+                "reason": "task complete"
+            }
+        }),
+    ];
+
+    for (idx, params) in calls.into_iter().enumerate() {
+        let resp = srv
+            .handle_json_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": idx + 1,
+                    "method": "tools/call",
+                    "params": params
+                })
+                .to_string(),
+            )
+            .expect("tool resp");
+        assert_eq!(resp["result"]["isError"], false, "call #{idx} failed");
+    }
+
+    // Invalid empty label / empty agent_id rejected with -32602.
+    let bad_spawn = srv
+        .handle_json_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 90,
+                "method": "tools/call",
+                "params": {
+                    "name": "wardline_subagent_spawn",
+                    "arguments": { "label": "   " }
+                }
+            })
+            .to_string(),
+        )
+        .expect("bad spawn");
+    assert_eq!(bad_spawn["error"]["code"], -32602);
+
+    let bad_revoke = srv
+        .handle_json_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 91,
+                "method": "tools/call",
+                "params": {
+                    "name": "wardline_subagent_revoke",
+                    "arguments": { "agent_id": "" }
+                }
+            })
+            .to_string(),
+        )
+        .expect("bad revoke");
+    assert_eq!(bad_revoke["error"]["code"], -32602);
+
+    let sent = log.borrow();
+    assert_eq!(sent.len(), 6);
+
+    // 0: SubagentSpawn wrapped in Authenticated with injected cert_chain and verifiable PoP
+    match &sent[0] {
+        GuardRequest::Authenticated {
+            request,
+            cert_proof,
+        } => {
+            assert!(matches!(
+                request.as_ref(),
+                GuardRequest::SubagentSpawn {
+                    label,
+                    parent_agent_id: Some(parent),
+                    max_actions: Some(25),
+                    initial_phase: Some(SessionPhase::Setup),
+                    isolated_escrow: true,
+                    cert_chain: Some(c),
+                } if label == "researcher" && parent == "root-agent" && c == &cert
+            ));
+            let digest = compute_request_pop_digest(request).expect("digest");
+            verify_request_proof(
+                &holder.public_key_bytes(),
+                leaf_cert_id,
+                &digest,
+                cert_proof,
+                test_unix_now_secs(),
+                60,
+            )
+            .expect("SubagentSpawn PoP must verify");
+        }
+        other => panic!("expected Authenticated(SubagentSpawn), got {other:?}"),
+    }
+
+    // 1: SubagentList wrapped in Authenticated with injected cert_chain
+    match &sent[1] {
+        GuardRequest::Authenticated { request, .. } => {
+            assert!(matches!(
+                request.as_ref(),
+                GuardRequest::SubagentList { cert_chain: Some(c) } if c == &cert
+            ));
+        }
+        other => panic!("expected Authenticated(SubagentList), got {other:?}"),
+    }
+
+    // 2: Scoped BrokerFileRead wrapped in Authenticated (Scoped INSIDE Authenticated!)
+    match &sent[2] {
+        GuardRequest::Authenticated {
+            request,
+            cert_proof,
+        } => {
+            match request.as_ref() {
+                GuardRequest::Scoped {
+                    agent_id,
+                    request: inner,
+                } => {
+                    assert_eq!(agent_id, "agent-123");
+                    assert!(matches!(
+                        inner.as_ref(),
+                        GuardRequest::BrokerFileRead { path, cert_chain: Some(c), .. }
+                            if path == "src/lib.rs" && c == &cert
+                    ));
+                }
+                other => panic!("expected Scoped inside Authenticated, got {other:?}"),
+            }
+            let digest = compute_request_pop_digest(request).expect("digest");
+            verify_request_proof(
+                &holder.public_key_bytes(),
+                leaf_cert_id,
+                &digest,
+                cert_proof,
+                test_unix_now_secs(),
+                60,
+            )
+            .expect("Scoped BrokerFileRead PoP must verify");
+        }
+        other => panic!("expected Authenticated(Scoped(BrokerFileRead)), got {other:?}"),
+    }
+
+    // 3: Scoped RunTool wrapped in Authenticated
+    assert!(matches!(
+        &sent[3],
+        GuardRequest::Authenticated { request, .. }
+            if matches!(
+                request.as_ref(),
+                GuardRequest::Scoped { agent_id, request: inner }
+                    if agent_id == "agent-123"
+                        && matches!(inner.as_ref(), GuardRequest::RunTool { executable, cert_chain: Some(_), .. } if executable == "cargo")
+            )
+    ));
+
+    // 4: Scoped ProvenanceStatus (non-cert-bearing) stays Scoped
+    assert!(matches!(
+        &sent[4],
+        GuardRequest::Scoped { agent_id, request }
+            if agent_id == "agent-123" && matches!(request.as_ref(), GuardRequest::ProvenanceStatus)
+    ));
+
+    // 5: SubagentRevoke wrapped in Authenticated with injected cert_chain
+    match &sent[5] {
+        GuardRequest::Authenticated { request, .. } => {
+            assert!(matches!(
+                request.as_ref(),
+                GuardRequest::SubagentRevoke {
+                    agent_id,
+                    reason: Some(r),
+                    cert_chain: Some(c),
+                } if agent_id == "agent-123" && r == "task complete" && c == &cert
+            ));
+        }
+        other => panic!("expected Authenticated(SubagentRevoke), got {other:?}"),
+    }
+
+    // LearnRecorder must have recursed through Authenticated -> Scoped to record cargo & src/
+    let diff = srv.render_learn_diff_toml(None).expect("learn diff");
+    assert!(diff.contains("cargo"));
+    assert!(diff.contains("workspace_read"));
+}
+
+#[test]
+fn http_parse_request_slice_decodes_valid_and_chunked_and_rejects_smuggling() {
+    let raw = b"POST /mcp?v=1 HTTP/1.1\r\nHost: 127.0.0.1:8788\r\nContent-Length: 4\r\n\r\nping";
+    let (method, path, headers, body) =
+        wardline_mcp::http::parse_http_request_slice(raw, 1024).expect("valid request");
+    assert_eq!(method, "POST");
+    assert_eq!(path, "/mcp");
+    assert_eq!(headers.len(), 2);
+    assert_eq!(body, b"ping");
+
+    let chunked = b"POST /mcp HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+    let (_, _, _, chunked_body) =
+        wardline_mcp::http::parse_http_request_slice(chunked, 1024).expect("valid chunked");
+    assert_eq!(chunked_body, b"hello");
+
+    let smuggled = b"POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+    assert!(wardline_mcp::http::parse_http_request_slice(smuggled, 1024).is_err());
 }

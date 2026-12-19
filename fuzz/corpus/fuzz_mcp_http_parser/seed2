@@ -1,0 +1,8 @@
+POST /mcp HTTP/1.1
+Host: 127.0.0.1:8788
+Transfer-Encoding: chunked
+
+3a
+{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}
+0
+

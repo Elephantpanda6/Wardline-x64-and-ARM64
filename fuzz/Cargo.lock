@@ -1269,8 +1269,10 @@ dependencies = [
 name = "wardline-cert"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "ciborium",
  "ed25519-dalek",
+ "hex",
  "rand",
  "redb",
  "serde",
@@ -1330,6 +1332,7 @@ dependencies = [
  "wardline-log",
  "wardline-mcp",
  "wardline-policy",
+ "wardline-vault",
 ]
 
 [[package]]
@@ -1392,6 +1395,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64",
+ "blake3",
  "ciborium",
  "clap",
  "hex",

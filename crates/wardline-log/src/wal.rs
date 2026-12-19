@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -170,6 +172,27 @@ pub enum AuditEvent {
         server_name: String,
         isolation: String,
         pid: u32,
+    },
+    SubagentSpawned {
+        session_id: String,
+        agent_id: String,
+        parent_agent_id: String,
+        label: String,
+        depth: u32,
+        max_actions: Option<u64>,
+        isolated_escrow: bool,
+    },
+    SubagentRevoked {
+        session_id: String,
+        root_agent_id: String,
+        revoked_agent_ids: Vec<String>,
+        reason: String,
+    },
+    AnomalyTripped {
+        session_id: String,
+        action: String,
+        reason: String,
+        cooldown_until_unix_s: u64,
     },
 }
 

@@ -334,7 +334,7 @@ fn streamable_http_session_lifecycle_json_sse_notifications_batch_and_delete() {
         Some("application/json")
     );
     let list_val: Value = serde_json::from_str(&list_json_resp.body).expect("tools/list JSON");
-    assert_eq!(list_val["result"]["tools"].as_array().unwrap().len(), 14);
+    assert_eq!(list_val["result"]["tools"].as_array().unwrap().len(), 17);
 
     // 4. tools/list in text/event-stream SSE mode.
     let list_sse_resp = send_http(
@@ -364,7 +364,7 @@ fn streamable_http_session_lifecycle_json_sse_notifications_batch_and_delete() {
         .expect("SSE data line");
     let sse_val: Value = serde_json::from_str(data_line).expect("SSE JSON payload");
     assert_eq!(sse_val["id"], 2);
-    assert_eq!(sse_val["result"]["tools"].as_array().unwrap().len(), 14);
+    assert_eq!(sse_val["result"]["tools"].as_array().unwrap().len(), 17);
 
     // 5. JSON-RPC batch array mixing request + notification + tools/call.
     let batch_req = br#"[

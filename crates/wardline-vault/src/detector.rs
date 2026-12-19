@@ -95,13 +95,16 @@ const NON_SECRET_PREFIXES: &[&[u8]] = &[
 #[serde(rename_all = "snake_case")]
 pub enum SecretKind {
     AwsAccessKeyId,
+    #[serde(rename = "github_token")]
     GitHubToken,
     StripeSecretKey,
     AnthropicApiKey,
+    #[serde(rename = "openai_api_key")]
     OpenAiApiKey,
     SlackToken,
     GoogleApiKey,
     NpmToken,
+    #[serde(rename = "pypi_token")]
     PyPiToken,
     PemPrivateKey,
     JwtToken,

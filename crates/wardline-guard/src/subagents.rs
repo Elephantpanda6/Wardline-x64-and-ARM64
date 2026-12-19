@@ -1,0 +1,601 @@
+#![forbid(unsafe_code)]
+
+//! Hierarchical multi-agent / subagent isolation manager.
+//!
+//! Each spawned subagent executes with:
+//! - An unpredictable CSPRNG identifier (`sa_<24 hex chars>`).
+//! - Monotone provenance taint & session-phase inheritance from root and all ancestors
+//!   (both at spawn time and ratcheted downward before every scoped request).
+//! - Strictly isolated [`OpaqueHandleRegistry`] so handles never leak across siblings or root.
+//! - Optional isolated transactional [`ActiveEscrow`] when spawned with `isolated_escrow = true`.
+//! - Fail-closed action quota caps that cannot exceed any ancestor's remaining quota.
+//! - Cascading kill-switch revocation (`revoke_subtree`) that revokes the target and every
+//!   transitive descendant, purges all opaque handles, and rolls back active isolated escrows.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use rand::rngs::OsRng;
+use rand::RngCore;
+use wardline_core::ProvenanceLabel;
+use wardline_policy::{SessionPhase, SessionState};
+
+use crate::pe_och::{ActiveEscrow, OpaqueHandleRegistry};
+use crate::protocol::SubagentSummary;
+
+pub const MAX_SUBAGENT_DEPTH: u32 = 8;
+pub const MAX_ACTIVE_SUBAGENTS: usize = 64;
+pub const ROOT_AGENT_ID: &str = "root";
+pub const MAX_SUBAGENT_LABEL_LEN: usize = 64;
+
+/// Validates a subagent label: non-empty (not whitespace-only), <= 64 ASCII characters,
+/// limited to ASCII alphanumeric plus `-`, `_`, `.`, `/`, `:`, and space.
+pub fn validate_subagent_label(label: &str) -> Result<(), String> {
+    if label.trim().is_empty() {
+        return Err("subagent label must not be empty or whitespace-only".into());
+    }
+    if label.len() > MAX_SUBAGENT_LABEL_LEN {
+        return Err(format!(
+            "subagent label exceeds maximum length of {MAX_SUBAGENT_LABEL_LEN} characters"
+        ));
+    }
+    if !label
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b' '))
+    {
+        return Err(
+            "subagent label contains forbidden characters (allowed: ASCII alphanumeric, '-', '_', '.', '/', ':', space)"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Isolated execution state swapped into `GuardEngine` while handling a `GuardRequest::Scoped`.
+pub struct SubagentExecState {
+    pub session_state: SessionState,
+    pub provenance: ProvenanceLabel,
+    pub opaque_registry: OpaqueHandleRegistry,
+    pub active_escrow: Option<ActiveEscrow>,
+}
+
+/// Result returned by [`SubagentManager::revoke_subtree`].
+pub struct RevokeSubtreeOutcome {
+    pub revoked_agent_ids: Vec<String>,
+    pub rolled_back_escrows: Vec<(String, String)>,
+    pub purged_handles: usize,
+}
+
+/// Runtime state and isolation boundary for a single spawned subagent.
+pub struct SubagentContext {
+    pub agent_id: String,
+    pub parent_agent_id: String,
+    pub label: String,
+    pub depth: u32,
+    pub active: bool,
+    pub revoked: bool,
+    pub revoke_reason: Option<String>,
+    pub created_unix_s: u64,
+    pub actions_used: u64,
+    pub max_actions: Option<u64>,
+    pub isolated_escrow: bool,
+    exec: Option<SubagentExecState>,
+}
+
+impl SubagentContext {
+    fn summary(&mut self, now_unix_s: u64) -> SubagentSummary {
+        let (session_phase, provenance, provenance_digest_hex, active_handles, escrow_active) =
+            if let Some(ref mut exec) = self.exec {
+                exec.opaque_registry.sweep_expired(now_unix_s);
+                (
+                    exec.session_state.current(),
+                    exec.provenance.clone(),
+                    exec.provenance.digest_hex(),
+                    exec.opaque_registry.active_len(),
+                    exec.active_escrow.is_some(),
+                )
+            } else {
+                let empty = ProvenanceLabel::new_trusted();
+                let digest = empty.digest_hex();
+                (SessionPhase::Run, empty, digest, 0, false)
+            };
+        SubagentSummary {
+            agent_id: self.agent_id.clone(),
+            parent_agent_id: self.parent_agent_id.clone(),
+            label: self.label.clone(),
+            depth: self.depth,
+            active: self.active,
+            revoked: self.revoked,
+            revoke_reason: self.revoke_reason.clone(),
+            created_unix_s: self.created_unix_s,
+            actions_used: self.actions_used,
+            max_actions: self.max_actions,
+            session_phase,
+            provenance,
+            provenance_digest_hex,
+            active_handles,
+            isolated_escrow: self.isolated_escrow,
+            escrow_active,
+        }
+    }
+}
+
+/// Manages the hierarchy of spawned subagents attached to a [`crate::GuardEngine`] session.
+pub struct SubagentManager {
+    agents: HashMap<String, SubagentContext>,
+    order: Vec<String>,
+}
+
+impl Default for SubagentManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for SubagentManager {
+    fn drop(&mut self) {
+        let _ = self.rollback_all_escrows();
+    }
+}
+
+impl SubagentManager {
+    pub fn new() -> Self {
+        Self {
+            agents: HashMap::new(),
+            order: Vec::new(),
+        }
+    }
+
+    fn generate_agent_id(&self) -> String {
+        loop {
+            let mut bytes = [0u8; 12];
+            OsRng.fill_bytes(&mut bytes);
+            let candidate = format!("sa_{}", hex::encode(bytes));
+            if !self.agents.contains_key(&candidate) {
+                return candidate;
+            }
+        }
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.agents
+            .values()
+            .filter(|a| a.active && !a.revoked)
+            .count()
+    }
+
+    pub fn is_isolated_escrow(&self, agent_id: &str) -> Option<bool> {
+        self.agents.get(agent_id).map(|a| a.isolated_escrow)
+    }
+
+    /// Collects the lineage chain from `agent_id` up to (excluding) `"root"`.
+    /// Fails closed if `agent_id` or any ancestor is unknown or revoked.
+    fn collect_active_lineage(&self, agent_id: &str) -> Result<Vec<String>, String> {
+        if agent_id == ROOT_AGENT_ID {
+            return Err(
+                "cannot target 'root' as a scoped subagent; submit root requests directly".into(),
+            );
+        }
+        let mut chain = Vec::new();
+        let mut cur = agent_id.to_string();
+        let mut visited = HashSet::new();
+        while cur != ROOT_AGENT_ID {
+            if !visited.insert(cur.clone()) || chain.len() > (MAX_SUBAGENT_DEPTH as usize + 1) {
+                return Err(format!(
+                    "corrupt subagent lineage detected for '{agent_id}'"
+                ));
+            }
+            let ctx = self
+                .agents
+                .get(&cur)
+                .ok_or_else(|| format!("unknown subagent '{cur}'"))?;
+            if ctx.revoked || !ctx.active {
+                let detail = ctx
+                    .revoke_reason
+                    .as_deref()
+                    .map(|r| format!(" ({r})"))
+                    .unwrap_or_default();
+                if cur == agent_id {
+                    return Err(format!("subagent '{agent_id}' has been revoked{detail}"));
+                }
+                return Err(format!(
+                    "subagent '{agent_id}' blocked because ancestor '{cur}' is revoked{detail}"
+                ));
+            }
+            let parent = ctx.parent_agent_id.clone();
+            chain.push(cur);
+            cur = parent;
+        }
+        Ok(chain)
+    }
+
+    /// Verifies `agent_id` and every ancestor up to `"root"` is active, then ratchets
+    /// provenance labels and session phases monotonically downward from root -> ancestors -> target.
+    pub fn sync_lineage(
+        &mut self,
+        agent_id: &str,
+        root_provenance: &ProvenanceLabel,
+        root_phase: SessionPhase,
+    ) -> Result<(), String> {
+        let chain = self.collect_active_lineage(agent_id)?;
+        let mut running_prov = root_provenance.clone();
+        let mut running_phase = root_phase;
+        for id in chain.iter().rev() {
+            let ctx = self
+                .agents
+                .get_mut(id)
+                .ok_or_else(|| format!("unknown subagent '{id}'"))?;
+            let exec = ctx
+                .exec
+                .as_mut()
+                .ok_or_else(|| format!("subagent '{id}' execution state is currently borrowed"))?;
+            exec.provenance.join(&running_prov);
+            if running_phase == SessionPhase::Run {
+                let _ = exec.session_state.advance_to_run();
+            }
+            running_prov = exec.provenance.clone();
+            running_phase = exec.session_state.current();
+        }
+        Ok(())
+    }
+
+    /// Spawns a new subagent with monotone provenance, phase, and action quota inheritance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn(
+        &mut self,
+        label: String,
+        parent_agent_id: Option<String>,
+        max_actions: Option<u64>,
+        initial_phase: Option<SessionPhase>,
+        isolated_escrow: bool,
+        root_provenance: &ProvenanceLabel,
+        root_phase: SessionPhase,
+        now_unix_s: u64,
+    ) -> Result<SubagentSummary, String> {
+        validate_subagent_label(&label)?;
+        if matches!(max_actions, Some(0)) {
+            return Err("max_actions must be at least 1 when specified".into());
+        }
+        if self.active_count() >= MAX_ACTIVE_SUBAGENTS {
+            return Err(format!(
+                "maximum active subagents ({MAX_ACTIVE_SUBAGENTS}) reached; revoke unused subagents before spawning more"
+            ));
+        }
+
+        let parent_id = match parent_agent_id.as_deref().map(str::trim) {
+            None | Some("") | Some(ROOT_AGENT_ID) => ROOT_AGENT_ID.to_string(),
+            Some(other) => other.to_string(),
+        };
+
+        let (depth, parent_prov, parent_phase, min_ancestor_remaining) = if parent_id
+            == ROOT_AGENT_ID
+        {
+            (1u32, root_provenance.clone(), root_phase, None)
+        } else {
+            self.sync_lineage(&parent_id, root_provenance, root_phase)?;
+            let lineage = self.collect_active_lineage(&parent_id)?;
+            let mut min_rem: Option<u64> = None;
+            for anc_id in &lineage {
+                if let Some(rem) = self.agents.get(anc_id).and_then(|anc| {
+                    anc.max_actions
+                        .map(|cap| cap.saturating_sub(anc.actions_used))
+                }) {
+                    min_rem = Some(min_rem.map_or(rem, |cur| cur.min(rem)));
+                }
+            }
+            let parent = self
+                .agents
+                .get(&parent_id)
+                .ok_or_else(|| format!("unknown parent subagent '{parent_id}'"))?;
+            let next_depth = parent.depth.saturating_add(1);
+            if next_depth > MAX_SUBAGENT_DEPTH {
+                return Err(format!(
+                        "subagent depth {next_depth} exceeds maximum nesting depth ({MAX_SUBAGENT_DEPTH})"
+                    ));
+            }
+            let p_exec = parent
+                .exec
+                .as_ref()
+                .ok_or_else(|| format!("parent subagent '{parent_id}' execution state is busy"))?;
+            (
+                next_depth,
+                p_exec.provenance.clone(),
+                p_exec.session_state.current(),
+                min_rem,
+            )
+        };
+
+        let effective_phase = match initial_phase {
+            Some(SessionPhase::Setup) if parent_phase == SessionPhase::Run => {
+                return Err(
+                    "subagent cannot start in earlier 'setup' phase when parent is already in 'run' phase"
+                        .into(),
+                );
+            }
+            Some(phase) => phase,
+            None => parent_phase,
+        };
+
+        let effective_max_actions = match (min_ancestor_remaining, max_actions) {
+            (Some(0), _) => {
+                return Err(format!(
+                    "parent subagent '{parent_id}' has exhausted its action quota and cannot spawn children"
+                ));
+            }
+            (Some(rem), Some(req)) if req > rem => {
+                return Err(format!(
+                    "requested max_actions ({req}) exceeds parent subagent '{parent_id}' remaining quota ({rem})"
+                ));
+            }
+            (Some(_), Some(req)) => Some(req),
+            (Some(rem), None) => Some(rem),
+            (None, req) => req,
+        };
+
+        let mut child_prov = ProvenanceLabel::new_trusted();
+        child_prov.join(&parent_prov);
+
+        let agent_id = self.generate_agent_id();
+        let mut ctx = SubagentContext {
+            agent_id: agent_id.clone(),
+            parent_agent_id: parent_id,
+            label,
+            depth,
+            active: true,
+            revoked: false,
+            revoke_reason: None,
+            created_unix_s: now_unix_s,
+            actions_used: 0,
+            max_actions: effective_max_actions,
+            isolated_escrow,
+            exec: Some(SubagentExecState {
+                session_state: SessionState::new(effective_phase),
+                provenance: child_prov,
+                opaque_registry: OpaqueHandleRegistry::new(),
+                active_escrow: None,
+            }),
+        };
+        let summary = ctx.summary(now_unix_s);
+        self.agents.insert(agent_id.clone(), ctx);
+        self.order.push(agent_id);
+        Ok(summary)
+    }
+
+    /// Checks action quotas across `agent_id` and any capped ancestors, then increments
+    /// `actions_used` on `agent_id` and every capped ancestor on attempt.
+    pub fn check_and_charge_action(&mut self, agent_id: &str) -> Result<(), String> {
+        let lineage = self.collect_active_lineage(agent_id)?;
+        for id in &lineage {
+            let ctx = self
+                .agents
+                .get(id)
+                .ok_or_else(|| format!("unknown subagent '{id}'"))?;
+            if let Some(limit) = ctx.max_actions {
+                if ctx.actions_used >= limit {
+                    if id == agent_id {
+                        return Err(format!(
+                            "subagent '{agent_id}' action quota exhausted ({}/{limit})",
+                            ctx.actions_used
+                        ));
+                    }
+                    return Err(format!(
+                        "subagent '{agent_id}' blocked: ancestor '{id}' action quota exhausted ({}/{limit})",
+                        ctx.actions_used
+                    ));
+                }
+            }
+        }
+        for (idx, id) in lineage.iter().enumerate() {
+            if let Some(ctx) = self.agents.get_mut(id) {
+                if idx == 0 || ctx.max_actions.is_some() {
+                    ctx.actions_used = ctx.actions_used.saturating_add(1);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes the isolated execution state of `agent_id` for the duration of a `Scoped` call.
+    pub fn take_exec_state(&mut self, agent_id: &str) -> Result<SubagentExecState, String> {
+        let ctx = self
+            .agents
+            .get_mut(agent_id)
+            .ok_or_else(|| format!("unknown subagent '{agent_id}'"))?;
+        ctx.exec
+            .take()
+            .ok_or_else(|| format!("subagent '{agent_id}' execution state is currently borrowed"))
+    }
+
+    /// Restores the isolated execution state of `agent_id` immediately after a `Scoped` call.
+    pub fn restore_exec_state(&mut self, agent_id: &str, state: SubagentExecState) {
+        if let Some(ctx) = self.agents.get_mut(agent_id) {
+            ctx.exec = Some(state);
+        } else if let Some(escrow) = state.active_escrow {
+            let _ = escrow.shadow.rollback();
+        }
+    }
+
+    /// Cascading kill-switch: revokes `root_agent_id` and every transitive descendant,
+    /// purging all opaque handles and rolling back every active isolated escrow.
+    /// Idempotent when called again on an already-revoked subagent.
+    pub fn revoke_subtree(
+        &mut self,
+        root_agent_id: &str,
+        reason: &str,
+    ) -> Result<RevokeSubtreeOutcome, String> {
+        if root_agent_id == ROOT_AGENT_ID {
+            return Err(
+                "cannot revoke the root session agent; use panic freeze or shutdown instead".into(),
+            );
+        }
+        if !self.agents.contains_key(root_agent_id) {
+            return Err(format!("unknown subagent '{root_agent_id}'"));
+        }
+
+        let mut queue = VecDeque::new();
+        let mut subtree = Vec::new();
+        let mut visited = HashSet::new();
+        queue.push_back(root_agent_id.to_string());
+        visited.insert(root_agent_id.to_string());
+
+        while let Some(cur) = queue.pop_front() {
+            subtree.push(cur.clone());
+            for id in &self.order {
+                if self
+                    .agents
+                    .get(id)
+                    .is_some_and(|a| a.parent_agent_id == cur)
+                    && visited.insert(id.clone())
+                {
+                    queue.push_back(id.clone());
+                }
+            }
+        }
+
+        let mut revoked_agent_ids = Vec::new();
+        let mut rolled_back_escrows = Vec::new();
+        let mut purged_handles = 0usize;
+
+        for id in subtree {
+            if let Some(agent) = self.agents.get_mut(&id) {
+                let newly_revoked = !agent.revoked || agent.active;
+                agent.active = false;
+                agent.revoked = true;
+                if newly_revoked {
+                    agent.revoke_reason = Some(reason.to_string());
+                }
+                if let Some(ref mut exec) = agent.exec {
+                    let count = exec.opaque_registry.active_len();
+                    if count > 0 {
+                        purged_handles = purged_handles.saturating_add(count);
+                    }
+                    exec.opaque_registry = OpaqueHandleRegistry::new();
+                    if let Some(escrow) = exec.active_escrow.take() {
+                        let tx_id = escrow.tx_id.clone();
+                        let _ = escrow.shadow.rollback();
+                        rolled_back_escrows.push((id.clone(), tx_id));
+                    }
+                }
+                if newly_revoked {
+                    revoked_agent_ids.push(id);
+                }
+            }
+        }
+
+        Ok(RevokeSubtreeOutcome {
+            revoked_agent_ids,
+            rolled_back_escrows,
+            purged_handles,
+        })
+    }
+
+    /// Returns creation-ordered summaries of all tracked subagents, syncing active lineages first.
+    pub fn list_summaries(
+        &mut self,
+        root_provenance: &ProvenanceLabel,
+        root_phase: SessionPhase,
+        now_unix_s: u64,
+    ) -> Vec<SubagentSummary> {
+        let ids = self.order.clone();
+        for id in &ids {
+            let is_active = self
+                .agents
+                .get(id)
+                .is_some_and(|a| a.active && !a.revoked && a.exec.is_some());
+            if is_active {
+                let _ = self.sync_lineage(id, root_provenance, root_phase);
+            }
+        }
+        let mut out = Vec::with_capacity(ids.len());
+        for id in &ids {
+            if let Some(agent) = self.agents.get_mut(id) {
+                out.push(agent.summary(now_unix_s));
+            }
+        }
+        out
+    }
+
+    /// Rolls back all remaining active subagent escrows (called during `GuardEngine::drop`).
+    pub fn rollback_all_escrows(&mut self) -> Vec<(String, String)> {
+        let mut rolled_back = Vec::new();
+        for id in &self.order {
+            if let Some(escrow) = self
+                .agents
+                .get_mut(id)
+                .and_then(|a| a.exec.as_mut())
+                .and_then(|e| e.active_escrow.take())
+            {
+                let tx_id = escrow.tx_id.clone();
+                let _ = escrow.shadow.rollback();
+                rolled_back.push((id.clone(), tx_id));
+            }
+        }
+        rolled_back
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wardline_core::IntegrityLevel;
+
+    #[test]
+    fn label_validation_rejects_empty_long_and_control_chars() {
+        assert!(validate_subagent_label("worker-1_a.b/c:d ok").is_ok());
+        assert!(validate_subagent_label("").is_err());
+        assert!(validate_subagent_label("   ").is_err());
+        assert!(validate_subagent_label("bad\nline").is_err());
+        assert!(validate_subagent_label("bad\0nul").is_err());
+        assert!(validate_subagent_label("bad\ttab").is_err());
+        assert!(validate_subagent_label(&"a".repeat(MAX_SUBAGENT_LABEL_LEN)).is_ok());
+        assert!(validate_subagent_label(&"a".repeat(MAX_SUBAGENT_LABEL_LEN + 1)).is_err());
+    }
+
+    #[test]
+    fn enforces_max_depth_and_monotone_taint_inheritance() {
+        let mut mgr = SubagentManager::new();
+        let mut root_prov = ProvenanceLabel::new_trusted();
+        let mut parent: Option<String> = None;
+        for d in 1..=MAX_SUBAGENT_DEPTH {
+            let s = mgr
+                .spawn(
+                    format!("lvl-{d}"),
+                    parent.clone(),
+                    None,
+                    None,
+                    false,
+                    &root_prov,
+                    SessionPhase::Setup,
+                    1000,
+                )
+                .unwrap();
+            assert_eq!(s.depth, d);
+            assert_eq!(s.provenance.integrity, IntegrityLevel::Trusted);
+            parent = Some(s.agent_id);
+        }
+        // Depth 9 fails closed.
+        assert!(mgr
+            .spawn(
+                "lvl-9".into(),
+                parent.clone(),
+                None,
+                None,
+                false,
+                &root_prov,
+                SessionPhase::Setup,
+                1000,
+            )
+            .is_err());
+
+        // Root gets tainted -> syncing deepest descendant ratchets entire chain.
+        root_prov.integrity = IntegrityLevel::Untrusted;
+        root_prov.record_source("http:untrusted");
+        let leaf = parent.unwrap();
+        mgr.sync_lineage(&leaf, &root_prov, SessionPhase::Run)
+            .unwrap();
+        let summaries = mgr.list_summaries(&root_prov, SessionPhase::Run, 1001);
+        assert!(summaries
+            .iter()
+            .all(|s| s.provenance.integrity == IntegrityLevel::Untrusted
+                && s.session_phase == SessionPhase::Run));
+    }
+}

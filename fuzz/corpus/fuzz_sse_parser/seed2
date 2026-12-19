@@ -1,0 +1,4 @@
+﻿: keepalive
+event: pingdata: line1
+data: line2
+

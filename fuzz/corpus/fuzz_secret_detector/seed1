@@ -1,0 +1,4 @@
+# Clean config fixture
+endpoint = "https://api.example.com/v1"
+api_key = "REPLACE_ME_PLACEHOLDER"
+mode = "balanced"

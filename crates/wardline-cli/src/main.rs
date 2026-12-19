@@ -48,7 +48,10 @@ use wardline_mcp::http::{start_mcp_http_server, McpHttpConfig, MCP_HTTP_PROTOCOL
 use wardline_mcp::learn::LearnRecorder;
 use wardline_mcp::registry::{check_server_entry, McpRegistry, McpServerEntry};
 use wardline_mcp::wrap::{WrapConfig, WrappedMcpProxy};
-use wardline_mcp::{McpServer, NamedPipeTransport};
+use wardline_mcp::{
+    read_line_bounded, GatewayServerConfig, McpGateway, McpServer, NamedPipeTransport,
+    ToolPinStore, UpstreamMcpBackend, MAX_RPC_FRAME_BYTES,
+};
 use wardline_policy::replay::{replay_records, semantic_diff_policies, ReplayAction, ReplayRecord};
 use wardline_policy::{
     diff_policies, evaluate_action, evaluate_action_explained, generate_policy_schema_json,
@@ -199,6 +202,60 @@ struct McpServeHttpArgs {
     json: bool,
 }
 
+#[derive(Debug, Clone, clap::Args)]
+struct PolicySignArgs {
+    #[arg(long)]
+    policy: PathBuf,
+    #[arg(long, conflicts_with = "signing_key_file")]
+    signing_key_hex: Option<String>,
+    #[arg(long, conflicts_with = "signing_key_hex")]
+    signing_key_file: Option<PathBuf>,
+    #[arg(long)]
+    subject: String,
+    #[arg(long)]
+    cedar: Option<PathBuf>,
+    #[arg(long)]
+    ttl_secs: Option<u64>,
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Clone, clap::Args)]
+struct AuditBundleCreateArgs {
+    #[arg(long)]
+    log: PathBuf,
+    #[arg(long)]
+    out: PathBuf,
+    #[arg(long, conflicts_with = "signing_key_file")]
+    signing_key_hex: Option<String>,
+    #[arg(long, conflicts_with = "signing_key_hex")]
+    signing_key_file: Option<PathBuf>,
+    #[arg(long)]
+    policy: Option<PathBuf>,
+    #[arg(long)]
+    seal_pubkey_hex: Option<String>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Clone, clap::Args)]
+struct McpGatewayArgs {
+    #[arg(long, default_value = "schemas/wardline.v1.toml")]
+    policy: PathBuf,
+    #[arg(long, default_value = "wardline-mcp-pins.json")]
+    pins: PathBuf,
+    #[arg(long, default_value_t = false)]
+    strict_pins: bool,
+    #[arg(long, default_value_t = false)]
+    allow_poisoned: bool,
+    #[arg(long = "server")]
+    servers: Vec<String>,
+    #[arg(long)]
+    config: Option<PathBuf>,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Scan a workspace and host capabilities to generate a tailored, self-validated wardline.v1.toml policy.
@@ -236,6 +293,12 @@ enum Commands {
         seal_key: Option<String>,
         #[arg(long)]
         revocation_file: Option<PathBuf>,
+        #[arg(long)]
+        policy_pubkey: Option<String>,
+        #[arg(long)]
+        policy_sig: Option<PathBuf>,
+        #[arg(long)]
+        cedar: Option<PathBuf>,
         #[arg(long, value_enum)]
         isolation: Option<CliIsolation>,
         #[arg(long, default_value_t = false)]
@@ -353,6 +416,12 @@ enum Commands {
         seal_key: Option<String>,
         #[arg(long)]
         revocation_file: Option<PathBuf>,
+        #[arg(long)]
+        policy_pubkey: Option<String>,
+        #[arg(long)]
+        policy_sig: Option<PathBuf>,
+        #[arg(long)]
+        cedar: Option<PathBuf>,
         #[arg(long, default_value_t = false)]
         background: bool,
         #[arg(long, default_value_t = false)]
@@ -381,6 +450,22 @@ enum Commands {
     /// Manage monotonic session phases on a running Guard daemon.
     #[command(subcommand)]
     Session(SessionCmd),
+    /// Scan a workspace directory for hardcoded secrets and private keys (never prints raw values).
+    Scan {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[arg(long, default_value_t = 10_000)]
+        max_files: usize,
+        #[arg(long, default_value_t = 1024 * 1024)]
+        max_file_bytes: usize,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = false)]
+        fail_on_findings: bool,
+    },
+    /// Manage scoped subagent sessions on a running Guard daemon.
+    #[command(subcommand)]
+    Subagent(SubagentCmd),
     /// Generate shell completion scripts for bash, zsh, fish, powershell, or elvish.
     Completion {
         #[arg(value_enum)]
@@ -388,6 +473,57 @@ enum Commands {
     },
     /// Run a self-contained offline cross-pillar security and hardware capability demonstration.
     Demo {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SubagentCmd {
+    /// Spawn a scoped subagent session with optional action budget, phase, and isolated escrow.
+    Spawn {
+        #[arg(long)]
+        label: String,
+        #[arg(long, alias = "parent-agent-id")]
+        parent: Option<String>,
+        #[arg(long)]
+        max_actions: Option<u64>,
+        #[arg(long)]
+        phase: Option<String>,
+        #[arg(long, default_value_t = false)]
+        isolated_escrow: bool,
+        #[arg(long, default_value = DEFAULT_PIPE_NAME)]
+        pipe: String,
+        #[arg(long = "cert-file", alias = "cert")]
+        cert_file: Option<PathBuf>,
+        #[arg(long = "holder-key-file", alias = "holder-key")]
+        holder_key_file: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List active subagent sessions registered on the Guard daemon.
+    List {
+        #[arg(long, default_value = DEFAULT_PIPE_NAME)]
+        pipe: String,
+        #[arg(long = "cert-file", alias = "cert")]
+        cert_file: Option<PathBuf>,
+        #[arg(long = "holder-key-file", alias = "holder-key")]
+        holder_key_file: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke an active subagent session (and any child subagents) on the Guard daemon.
+    Revoke {
+        #[arg(long)]
+        agent_id: String,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long, default_value = DEFAULT_PIPE_NAME)]
+        pipe: String,
+        #[arg(long = "cert-file", alias = "cert")]
+        cert_file: Option<PathBuf>,
+        #[arg(long = "holder-key-file", alias = "holder-key")]
+        holder_key_file: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -564,6 +700,31 @@ enum PolicyCmd {
         cert: Option<PathBuf>,
         #[arg(long)]
         holder_key: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a declarative TOML unit-test suite against a policy manifest.
+    Test {
+        #[arg(long)]
+        policy: PathBuf,
+        #[arg(long)]
+        suite: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Sign a policy TOML manifest (and optional Cedar file) with Ed25519.
+    Sign(Box<PolicySignArgs>),
+    /// Verify a detached Ed25519 signature envelope for a policy TOML manifest.
+    #[command(name = "verify-sig")]
+    VerifySig {
+        #[arg(long)]
+        policy: PathBuf,
+        #[arg(long)]
+        pubkey_hex: String,
+        #[arg(long)]
+        sig: Option<PathBuf>,
+        #[arg(long)]
+        cedar: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -877,7 +1038,7 @@ enum AuditCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Export an audit log as JSON, JSONL, or CSV with optional filtering.
+    /// Export an audit log as JSON, JSONL, CSV, CEF, OCSF, OTLP, or Syslog with optional filtering.
     Export {
         #[arg(long)]
         log: PathBuf,
@@ -943,6 +1104,26 @@ enum AuditCmd {
         raw: bool,
         #[arg(long, default_value_t = false)]
         no_color: bool,
+    },
+    /// Create or verify Ed25519-signed forensic incident evidence bundles from audit logs.
+    Bundle {
+        #[command(subcommand)]
+        action: AuditBundleCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuditBundleCmd {
+    /// Create an Ed25519-signed forensic incident evidence bundle from a verified WAL log.
+    Create(Box<AuditBundleCreateArgs>),
+    /// Verify an Ed25519-signed forensic incident evidence bundle completely offline.
+    Verify {
+        #[arg(long)]
+        bundle: PathBuf,
+        #[arg(long)]
+        pubkey_hex: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1034,6 +1215,35 @@ enum McpSubcommand {
     Servers {
         #[command(subcommand)]
         action: McpServersAction,
+    },
+    /// Inspect or clear pinned MCP tool schema digests (rug-pull protection lockfile).
+    Pins {
+        #[command(subcommand)]
+        action: McpPinsAction,
+    },
+    /// Serve the unified multi-server MCP Gateway with tool-poisoning firewall and schema pinning.
+    Gateway(Box<McpGatewayArgs>),
+}
+
+#[derive(Subcommand)]
+enum McpPinsAction {
+    /// List pinned MCP tool schema digests from a lockfile.
+    List {
+        #[arg(long, default_value = "wardline-mcp-pins.json")]
+        file: PathBuf,
+        #[arg(long)]
+        server: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Clear pinned MCP tool schema digests (all servers or a single --server).
+    Clear {
+        #[arg(long, default_value = "wardline-mcp-pins.json")]
+        file: PathBuf,
+        #[arg(long)]
+        server: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1456,6 +1666,66 @@ fn read_seed_bytes(path: &Path) -> Result<[u8; 32]> {
 fn read_seed_authority(path: &Path) -> Result<CertAuthority> {
     let seed = read_seed_bytes(path)?;
     Ok(CertAuthority::from_seed(seed))
+}
+
+fn load_signing_seed_hex_or_file(
+    signing_key_hex: Option<&str>,
+    signing_key_file: Option<&Path>,
+) -> Result<[u8; 32]> {
+    match (signing_key_hex, signing_key_file) {
+        (Some(hex_str), None) => decode_hex_32(hex_str, "signing-key-hex"),
+        (None, Some(path)) => read_seed_bytes(path),
+        (Some(_), Some(_)) => bail!("specify only one of --signing-key-hex or --signing-key-file"),
+        (None, None) => bail!("must specify either --signing-key-hex or --signing-key-file"),
+    }
+}
+
+fn verify_policy_file_signature(
+    policy_path: &Path,
+    pubkey_hex: &str,
+    sig_path: Option<&Path>,
+    cedar_path: Option<&Path>,
+) -> Result<wardline_cert::VerifiedPolicySignature> {
+    let trusted_pk = decode_hex_32(pubkey_hex, "policy-pubkey")?;
+    let policy_bytes = std::fs::read(policy_path)
+        .with_context(|| format!("reading policy '{}'", policy_path.display()))?;
+    let cedar_bytes = cedar_path
+        .map(|p| {
+            std::fs::read(p)
+                .with_context(|| format!("reading companion Cedar policy '{}'", p.display()))
+        })
+        .transpose()?;
+    let resolved_sig = sig_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| wardline_cert::default_policy_sig_path(policy_path));
+    let envelope = wardline_cert::read_policy_envelope(&resolved_sig).with_context(|| {
+        format!(
+            "reading policy signature envelope '{}'",
+            resolved_sig.display()
+        )
+    })?;
+    wardline_cert::verify_policy_bytes(
+        &policy_bytes,
+        cedar_bytes.as_deref(),
+        &envelope,
+        &trusted_pk,
+        unix_now_secs(),
+    )
+    .with_context(|| {
+        format!(
+            "policy signature verification failed for '{}' using envelope '{}'",
+            policy_path.display(),
+            resolved_sig.display()
+        )
+    })
+}
+
+fn parse_cli_session_phase(raw: &str) -> Result<SessionPhase> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "setup" | "plan" => Ok(SessionPhase::Setup),
+        "run" | "execute" | "verify" => Ok(SessionPhase::Run),
+        other => bail!("invalid session phase '{other}'; expected 'setup' or 'run'"),
+    }
 }
 
 fn handle_doctor(json_out: bool) -> Result<()> {
@@ -2120,6 +2390,127 @@ fn handle_policy(cmd: PolicyCmd) -> Result<()> {
             let resp = send_pipe_request(&pipe, &req)?;
             print_guard_response(resp, json)?;
         }
+        PolicyCmd::Test {
+            policy,
+            suite,
+            json,
+        } => {
+            let policy_raw = std::fs::read_to_string(&policy)
+                .with_context(|| format!("reading policy '{}'", policy.display()))?;
+            let compiled = CompiledPolicy::from_toml_str(&policy_raw)?;
+            let suite_raw = std::fs::read_to_string(&suite)
+                .with_context(|| format!("reading policy test suite '{}'", suite.display()))?;
+            let parsed_suite = wardline_policy::parse_test_suite_toml(&suite_raw)?;
+            let report = wardline_policy::run_policy_test_suite(&compiled, &parsed_suite);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", report.render_text());
+            }
+            if !report.all_passed() {
+                flush_stdio();
+                std::process::exit(EXIT_RUNTIME_ERROR);
+            }
+        }
+        PolicyCmd::Sign(args) => {
+            let args = *args;
+            let seed = load_signing_seed_hex_or_file(
+                args.signing_key_hex.as_deref(),
+                args.signing_key_file.as_deref(),
+            )?;
+            let policy_bytes = std::fs::read(&args.policy)
+                .with_context(|| format!("reading policy '{}'", args.policy.display()))?;
+            let cedar_bytes = args
+                .cedar
+                .as_deref()
+                .map(|p| {
+                    std::fs::read(p)
+                        .with_context(|| format!("reading Cedar policy '{}'", p.display()))
+                })
+                .transpose()?;
+            let now = unix_now_secs();
+            let expires_unix_s = args.ttl_secs.map(|ttl| now.saturating_add(ttl));
+            let envelope = wardline_cert::sign_policy_bytes(
+                &policy_bytes,
+                cedar_bytes.as_deref(),
+                seed,
+                args.subject,
+                now,
+                expires_unix_s,
+            )?;
+            let out_path = args
+                .out
+                .unwrap_or_else(|| wardline_cert::default_policy_sig_path(&args.policy));
+            wardline_cert::write_policy_envelope(&out_path, &envelope)?;
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "sig_path": out_path,
+                        "envelope": envelope,
+                    }))?
+                );
+            } else {
+                println!(
+                    "signed policy '{}' -> {} (subject='{}', pubkey={}, blake3={})",
+                    args.policy.display(),
+                    out_path.display(),
+                    envelope.signer_subject,
+                    envelope.signer_pubkey_hex,
+                    envelope.policy_blake3_hex
+                );
+            }
+        }
+        PolicyCmd::VerifySig {
+            policy,
+            pubkey_hex,
+            sig,
+            cedar,
+            json,
+        } => match verify_policy_file_signature(
+            &policy,
+            &pubkey_hex,
+            sig.as_deref(),
+            cedar.as_deref(),
+        ) {
+            Ok(verified) => {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "valid": true,
+                            "policy_blake3_hex": verified.policy_blake3_hex,
+                            "cedar_blake3_hex": verified.cedar_blake3_hex,
+                            "signer_subject": verified.signer_subject,
+                            "signer_pubkey_hex": verified.signer_pubkey_hex,
+                            "issued_unix_s": verified.issued_unix_s,
+                            "expires_unix_s": verified.expires_unix_s,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "VALID POLICY SIGNATURE: subject='{}' pubkey={} blake3={}",
+                        verified.signer_subject,
+                        verified.signer_pubkey_hex,
+                        verified.policy_blake3_hex
+                    );
+                }
+            }
+            Err(err) => {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "valid": false,
+                            "error": format!("{err:#}"),
+                        }))?
+                    );
+                    flush_stdio();
+                    std::process::exit(EXIT_RUNTIME_ERROR);
+                }
+                return Err(err);
+            }
+        },
     }
     Ok(())
 }
@@ -2846,7 +3237,13 @@ fn handle_audit(cmd: AuditCmd) -> Result<()> {
                 "json" => ExportFormat::Json,
                 "jsonl" => ExportFormat::Jsonl,
                 "csv" => ExportFormat::Csv,
-                other => bail!("unsupported export format '{other}'; expected json, jsonl, or csv"),
+                "cef" => ExportFormat::Cef,
+                "ocsf" => ExportFormat::Ocsf,
+                "otlp" => ExportFormat::Otlp,
+                "syslog" => ExportFormat::Syslog,
+                other => bail!(
+                    "unsupported export format '{other}'; expected json, jsonl, csv, cef, ocsf, otlp, or syslog"
+                ),
             };
             let now = unix_now_ms();
             let since_ms = since
@@ -2934,6 +3331,204 @@ fn handle_audit(cmd: AuditCmd) -> Result<()> {
             };
             let mut stdout = std::io::stdout().lock();
             let _summary = tail_audit_log(&log, &opts, &mut stdout)?;
+        }
+        AuditCmd::Bundle { action } => match action {
+            AuditBundleCmd::Create(args) => {
+                let args = *args;
+                let seed = load_signing_seed_hex_or_file(
+                    args.signing_key_hex.as_deref(),
+                    args.signing_key_file.as_deref(),
+                )?;
+                let bundle = wardline_verify::create_signed_incident_bundle(
+                    &args.log,
+                    seed,
+                    args.policy.as_deref(),
+                    args.seal_pubkey_hex.as_deref(),
+                    unix_now_ms(),
+                )?;
+                wardline_verify::write_signed_incident_bundle(&args.out, &bundle)?;
+                if args.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "bundle_path": args.out,
+                            "format_version": bundle.payload.format_version,
+                            "total_frames": bundle.payload.total_frames,
+                            "incident_proofs": bundle.payload.incident_proofs.len(),
+                            "merkle_root_hex": bundle.payload.merkle_root_hex,
+                            "head_hash_hex": bundle.payload.head_hash_hex,
+                            "policy_digest_blake3_hex": bundle.payload.policy_digest_blake3_hex,
+                            "signer_pubkey_hex": bundle.signer_pubkey_hex,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "wrote signed incident bundle -> {} (frames={}, proofs={}, signer_pubkey={})",
+                        args.out.display(),
+                        bundle.payload.total_frames,
+                        bundle.payload.incident_proofs.len(),
+                        bundle.signer_pubkey_hex
+                    );
+                }
+            }
+            AuditBundleCmd::Verify {
+                bundle,
+                pubkey_hex,
+                json,
+            } => {
+                let verify_res =
+                    wardline_verify::read_signed_incident_bundle(&bundle).and_then(|loaded| {
+                        wardline_verify::verify_signed_incident_bundle(
+                            &loaded,
+                            pubkey_hex.as_deref(),
+                        )
+                    });
+                match verify_res {
+                    Ok(report) => {
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&report)?);
+                        } else {
+                            println!(
+                                "VALID BUNDLE: frames={} proofs={} frozen={} head_hash={} merkle_root={} signer={}",
+                                report.total_frames,
+                                report.incident_proofs_verified,
+                                report.frozen,
+                                report.head_hash_hex,
+                                report.merkle_root_hex,
+                                report.signer_pubkey_hex
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "valid": false,
+                                    "error": format!("{err:#}"),
+                                }))?
+                            );
+                            flush_stdio();
+                            std::process::exit(EXIT_RUNTIME_ERROR);
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+        },
+    }
+    Ok(())
+}
+
+fn handle_scan(
+    path: PathBuf,
+    max_files: usize,
+    max_file_bytes: usize,
+    json: bool,
+    fail_on_findings: bool,
+) -> Result<()> {
+    let report = wardline_vault::scan_workspace_dir(&path, max_files, max_file_bytes)
+        .with_context(|| format!("scanning workspace '{}'", path.display()))?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Wardline Secret Scan: root={} files_scanned={} files_skipped={} findings={}",
+            path.display(),
+            report.files_scanned,
+            report.files_skipped,
+            report.findings.len()
+        );
+        for item in &report.findings {
+            println!(
+                "  {}:{} [{}] {}",
+                item.rel_path, item.finding.line, item.finding.kind, item.finding.redacted_preview
+            );
+        }
+    }
+    if fail_on_findings && !report.findings.is_empty() {
+        flush_stdio();
+        std::process::exit(EXIT_DENIED);
+    }
+    Ok(())
+}
+
+fn handle_subagent(cmd: SubagentCmd) -> Result<()> {
+    match cmd {
+        SubagentCmd::Spawn {
+            label,
+            parent,
+            max_actions,
+            phase,
+            isolated_escrow,
+            pipe,
+            cert_file,
+            holder_key_file,
+            json,
+        } => {
+            if label.trim().is_empty() {
+                bail!("--label cannot be empty");
+            }
+            let initial_phase = phase.as_deref().map(parse_cli_session_phase).transpose()?;
+            let cert_chain = load_cert_optional(cert_file.as_deref())?;
+            let base_req = GuardRequest::SubagentSpawn {
+                label,
+                parent_agent_id: parent,
+                max_actions,
+                initial_phase,
+                isolated_escrow,
+                cert_chain: cert_chain.clone(),
+            };
+            let req = maybe_wrap_authenticated_request(
+                base_req,
+                cert_chain.as_ref(),
+                holder_key_file.as_deref(),
+            )?;
+            let resp = send_pipe_request(&pipe, &req)?;
+            print_guard_response(resp, json)?;
+        }
+        SubagentCmd::List {
+            pipe,
+            cert_file,
+            holder_key_file,
+            json,
+        } => {
+            let cert_chain = load_cert_optional(cert_file.as_deref())?;
+            let base_req = GuardRequest::SubagentList {
+                cert_chain: cert_chain.clone(),
+            };
+            let req = maybe_wrap_authenticated_request(
+                base_req,
+                cert_chain.as_ref(),
+                holder_key_file.as_deref(),
+            )?;
+            let resp = send_pipe_request(&pipe, &req)?;
+            print_guard_response(resp, json)?;
+        }
+        SubagentCmd::Revoke {
+            agent_id,
+            reason,
+            pipe,
+            cert_file,
+            holder_key_file,
+            json,
+        } => {
+            if agent_id.trim().is_empty() {
+                bail!("--agent-id cannot be empty");
+            }
+            let cert_chain = load_cert_optional(cert_file.as_deref())?;
+            let base_req = GuardRequest::SubagentRevoke {
+                agent_id,
+                reason,
+                cert_chain: cert_chain.clone(),
+            };
+            let req = maybe_wrap_authenticated_request(
+                base_req,
+                cert_chain.as_ref(),
+                holder_key_file.as_deref(),
+            )?;
+            let resp = send_pipe_request(&pipe, &req)?;
+            print_guard_response(resp, json)?;
         }
     }
     Ok(())
@@ -3617,7 +4212,363 @@ fn handle_mcp(
                 Ok(())
             }
         },
+        Some(McpSubcommand::Pins { action }) => match action {
+            McpPinsAction::List { file, server, json } => {
+                let store = ToolPinStore::load(&file, false).map_err(anyhow::Error::msg)?;
+                let pins: Vec<_> = store
+                    .list_pins()
+                    .into_iter()
+                    .filter(|p| server.as_ref().is_none_or(|s| s == &p.server_name))
+                    .collect();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&pins)?);
+                } else if pins.is_empty() {
+                    println!("no MCP tool pins in '{}'", file.display());
+                } else {
+                    for p in &pins {
+                        println!(
+                            "{}::{} blake3={} first_seen={}",
+                            p.server_name, p.tool_name, p.digest_blake3, p.first_seen_unix_s
+                        );
+                    }
+                }
+                Ok(())
+            }
+            McpPinsAction::Clear { file, server, json } => {
+                let mut store = ToolPinStore::load(&file, false).map_err(anyhow::Error::msg)?;
+                let removed = match server {
+                    Some(ref srv) => store.remove_server_pins(srv),
+                    None => store.clear(),
+                };
+                if removed > 0 || file.exists() {
+                    store.save().map_err(anyhow::Error::msg)?;
+                }
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "file": file.display().to_string(),
+                            "removed": removed,
+                            "remaining": store.list_pins().len(),
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "cleared {} MCP tool pin(s) from '{}' ({} remaining)",
+                        removed,
+                        file.display(),
+                        store.list_pins().len()
+                    );
+                }
+                Ok(())
+            }
+        },
+        Some(McpSubcommand::Gateway(args)) => handle_mcp_gateway(*args),
     }
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+struct GatewayUpstreamSpec {
+    name: String,
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    working_dir: Option<String>,
+    #[serde(default)]
+    trusted: bool,
+    #[serde(default)]
+    allowed_tools: Vec<String>,
+    #[serde(default)]
+    allow_when_tainted: bool,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+struct GatewayConfigFile {
+    #[serde(default)]
+    servers: Vec<GatewayUpstreamSpec>,
+}
+
+fn parse_gateway_server_spec(raw: &str) -> Result<GatewayUpstreamSpec> {
+    let (name_raw, cmd_raw) = raw
+        .split_once('=')
+        .ok_or_else(|| anyhow::anyhow!("invalid --server '{raw}'; expected <name>=<command>"))?;
+    let name = name_raw.trim();
+    if name.is_empty() {
+        bail!("invalid --server '{raw}': server name cannot be empty");
+    }
+    let parts: Vec<String> = cmd_raw
+        .split([' ', '\t'])
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    let (command, args) = parts
+        .split_first()
+        .ok_or_else(|| anyhow::anyhow!("invalid --server '{raw}': command cannot be empty"))?;
+    Ok(GatewayUpstreamSpec {
+        name: name.to_string(),
+        command: command.clone(),
+        args: args.to_vec(),
+        working_dir: None,
+        trusted: false,
+        allowed_tools: Vec::new(),
+        allow_when_tainted: false,
+    })
+}
+
+struct StdioUpstreamProcess {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+    next_id: u64,
+}
+
+impl Drop for StdioUpstreamProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct StdioUpstreamBackend {
+    spec: GatewayUpstreamSpec,
+    proc: Option<StdioUpstreamProcess>,
+}
+
+impl StdioUpstreamBackend {
+    fn new(spec: GatewayUpstreamSpec) -> Self {
+        Self { spec, proc: None }
+    }
+
+    fn ensure_started(&mut self) -> std::result::Result<&mut StdioUpstreamProcess, String> {
+        if self.proc.is_none() {
+            let mut cmd = Command::new(&self.spec.command);
+            cmd.args(&self.spec.args)
+                .env_clear()
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            if let Some(wd) = self
+                .spec
+                .working_dir
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                cmd.current_dir(wd);
+            }
+            for var in ["PATH", "SystemRoot", "TEMP", "TMP", "HOME", "USER"] {
+                if let Ok(val) = std::env::var(var) {
+                    cmd.env(var, val);
+                }
+            }
+            let mut child = cmd.spawn().map_err(|e| {
+                format!(
+                    "failed spawning upstream MCP server '{}' ({}): {e}",
+                    self.spec.name, self.spec.command
+                )
+            })?;
+            let stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| "upstream MCP child stdin unavailable".to_string())?;
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| "upstream MCP child stdout unavailable".to_string())?;
+            let mut proc = StdioUpstreamProcess {
+                child,
+                stdin,
+                stdout: std::io::BufReader::new(stdout),
+                next_id: 2,
+            };
+            let init_req = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": MCP_HTTP_PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": {
+                        "name": "wardline-mcp-gateway",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }
+            });
+            let init_line =
+                serde_json::to_string(&init_req).map_err(|e| format!("encode initialize: {e}"))?;
+            writeln!(proc.stdin, "{init_line}")
+                .and_then(|()| proc.stdin.flush())
+                .map_err(|e| format!("write initialize to upstream '{}': {e}", self.spec.name))?;
+            let _ = Self::read_rpc_response(&mut proc, &self.spec.name)?;
+            let notif = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+            writeln!(proc.stdin, "{notif}")
+                .and_then(|()| proc.stdin.flush())
+                .map_err(|e| {
+                    format!(
+                        "write initialized notification to upstream '{}': {e}",
+                        self.spec.name
+                    )
+                })?;
+            self.proc = Some(proc);
+        }
+        self.proc
+            .as_mut()
+            .ok_or_else(|| "upstream process unavailable".to_string())
+    }
+
+    fn read_rpc_response(
+        proc: &mut StdioUpstreamProcess,
+        server_name: &str,
+    ) -> std::result::Result<serde_json::Value, String> {
+        loop {
+            let Some(line) = read_line_bounded(&mut proc.stdout, MAX_RPC_FRAME_BYTES)
+                .map_err(|e| format!("read from upstream '{server_name}': {e}"))?
+            else {
+                return Err(format!("upstream MCP server '{server_name}' closed stdout"));
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let val: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
+                format!("invalid JSON-RPC frame from upstream '{server_name}': {e}")
+            })?;
+            if val.get("id").is_none() {
+                continue;
+            }
+            if let Some(err) = val.get("error") {
+                return Err(format!("upstream '{server_name}' JSON-RPC error: {err}"));
+            }
+            return Ok(val
+                .get("result")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null));
+        }
+    }
+
+    fn rpc_call(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> std::result::Result<serde_json::Value, String> {
+        let server_name = self.spec.name.clone();
+        let proc = self.ensure_started()?;
+        let id = proc.next_id;
+        proc.next_id = proc.next_id.saturating_add(1);
+        let payload = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        let encoded =
+            serde_json::to_string(&payload).map_err(|e| format!("encode RPC request: {e}"))?;
+        writeln!(proc.stdin, "{encoded}")
+            .and_then(|()| proc.stdin.flush())
+            .map_err(|e| format!("write RPC '{method}' to upstream '{server_name}': {e}"))?;
+        Self::read_rpc_response(proc, &server_name)
+    }
+}
+
+impl UpstreamMcpBackend for StdioUpstreamBackend {
+    fn list_tools(&mut self) -> std::result::Result<Vec<serde_json::Value>, String> {
+        let res = self.rpc_call("tools/list", serde_json::json!({}))?;
+        res.get("tools")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .ok_or_else(|| {
+                format!(
+                    "upstream '{}' tools/list response missing 'tools' array",
+                    self.spec.name
+                )
+            })
+    }
+
+    fn call_tool(
+        &mut self,
+        tool_name: &str,
+        arguments: &serde_json::Value,
+    ) -> std::result::Result<serde_json::Value, String> {
+        self.rpc_call(
+            "tools/call",
+            serde_json::json!({
+                "name": tool_name,
+                "arguments": arguments,
+            }),
+        )
+    }
+}
+
+fn handle_mcp_gateway(args: McpGatewayArgs) -> Result<()> {
+    let policy_raw = std::fs::read_to_string(&args.policy)
+        .with_context(|| format!("reading gateway policy '{}'", args.policy.display()))?;
+    let compiled = CompiledPolicy::from_toml_str(&policy_raw)?;
+    let pin_store = ToolPinStore::load(&args.pins, args.strict_pins).map_err(anyhow::Error::msg)?;
+
+    let mut specs = Vec::new();
+    if let Some(ref cfg_path) = args.config {
+        let cfg_raw = std::fs::read_to_string(cfg_path)
+            .with_context(|| format!("reading gateway config '{}'", cfg_path.display()))?;
+        let cfg_file: GatewayConfigFile = serde_json::from_str(&cfg_raw)
+            .with_context(|| format!("parsing gateway config '{}'", cfg_path.display()))?;
+        specs.extend(cfg_file.servers);
+    }
+    for raw_srv in &args.servers {
+        specs.push(parse_gateway_server_spec(raw_srv)?);
+    }
+
+    let mut gateway = McpGateway::new(compiled.clone(), pin_store)
+        .with_block_poisoned_tools(!args.allow_poisoned);
+
+    for spec in specs {
+        if spec.command.trim().is_empty() || spec.command.contains('\0') {
+            bail!(
+                "invalid upstream command for gateway server '{}'",
+                spec.name
+            );
+        }
+        let resolved = resolve_exec_for_eval(&spec.command);
+        let binary_info = inspect_binary_file(&resolved).ok();
+        let pe_class = binary_info
+            .as_ref()
+            .map(|b| b.to_pe_class())
+            .unwrap_or(PeClass::NotPe);
+        let explained = evaluate_action_explained(
+            &compiled,
+            &ActionRequest::ProcessExec {
+                executable: resolved.to_string_lossy().into_owned(),
+                args: spec.args.clone(),
+            },
+            Some(ExecContext {
+                host_os: TargetOs::host(),
+                host_arch: TargetArch::host(),
+                pe_class,
+                binary_info,
+            }),
+        );
+        if let Decision::Deny { reason } = explained.decision {
+            bail!(
+                "gateway upstream server '{}' command '{}' denied by policy ({}): {reason}",
+                spec.name,
+                spec.command,
+                explained.matched_rule
+            );
+        }
+        let srv_cfg = GatewayServerConfig {
+            name: spec.name.clone(),
+            trusted: spec.trusted,
+            allowed_tools: spec.allowed_tools.clone(),
+            allow_when_tainted: spec.allow_when_tainted,
+        };
+        gateway
+            .register_backend(srv_cfg, Box::new(StdioUpstreamBackend::new(spec)))
+            .map_err(anyhow::Error::msg)?;
+    }
+
+    let stdin = std::io::stdin().lock();
+    let stdout = std::io::stdout().lock();
+    gateway.run_stdio_loop(stdin, stdout)?;
+    Ok(())
 }
 
 fn bind_addr_is_loopback(bind: &str) -> bool {
@@ -4261,6 +5212,9 @@ fn run_main() -> Result<()> {
             holder_key,
             seal_key,
             revocation_file,
+            policy_pubkey,
+            policy_sig,
+            cedar,
             isolation,
             dry_run,
             unsafe_no_isolation,
@@ -4275,6 +5229,17 @@ fn run_main() -> Result<()> {
                 if !unsafe_no_isolation {
                     bail!("--isolation unisolated is forbidden unless --unsafe-no-isolation is explicitly set");
                 }
+            }
+            if policy_sig.is_some() && policy_pubkey.is_none() {
+                bail!("--policy-sig requires --policy-pubkey");
+            }
+            if let Some(ref pubkey_hex) = policy_pubkey {
+                verify_policy_file_signature(
+                    &policy,
+                    pubkey_hex,
+                    policy_sig.as_deref(),
+                    cedar.as_deref(),
+                )?;
             }
             let compiled = CompiledPolicy::from_toml_str(&std::fs::read_to_string(&policy)?)?;
             if !allow_workspace_control_files {
@@ -4297,6 +5262,17 @@ fn run_main() -> Result<()> {
                         base_dir.as_deref(),
                         &compiled,
                     )?;
+                }
+                if let Some(ref ps) = policy_sig {
+                    reject_control_file_in_workspace(
+                        "policy-sig",
+                        ps,
+                        base_dir.as_deref(),
+                        &compiled,
+                    )?;
+                }
+                if let Some(ref cp) = cedar {
+                    reject_control_file_in_workspace("cedar", cp, base_dir.as_deref(), &compiled)?;
                 }
             }
             let baseline_manifest = compiled.manifest.clone();
@@ -4513,9 +5489,23 @@ fn run_main() -> Result<()> {
             require_holder_pop,
             seal_key,
             revocation_file,
+            policy_pubkey,
+            policy_sig,
+            cedar,
             background,
             allow_workspace_control_files,
         } => {
+            if policy_sig.is_some() && policy_pubkey.is_none() {
+                bail!("--policy-sig requires --policy-pubkey");
+            }
+            if let Some(ref pubkey_hex) = policy_pubkey {
+                verify_policy_file_signature(
+                    &policy,
+                    pubkey_hex,
+                    policy_sig.as_deref(),
+                    cedar.as_deref(),
+                )?;
+            }
             if !allow_workspace_control_files {
                 let compiled = CompiledPolicy::from_toml_str(&std::fs::read_to_string(&policy)?)?;
                 reject_control_files_in_workspace(&policy, base_dir.as_deref(), &compiled)?;
@@ -4526,6 +5516,17 @@ fn run_main() -> Result<()> {
                         base_dir.as_deref(),
                         &compiled,
                     )?;
+                }
+                if let Some(ref ps) = policy_sig {
+                    reject_control_file_in_workspace(
+                        "policy-sig",
+                        ps,
+                        base_dir.as_deref(),
+                        &compiled,
+                    )?;
+                }
+                if let Some(ref cp) = cedar {
+                    reject_control_file_in_workspace("cedar", cp, base_dir.as_deref(), &compiled)?;
                 }
             }
             if background {
@@ -4556,6 +5557,15 @@ fn run_main() -> Result<()> {
                 }
                 if let Some(ref rf) = revocation_file {
                     cmd.arg("--revocation-file").arg(rf);
+                }
+                if let Some(ref ppk) = policy_pubkey {
+                    cmd.arg("--policy-pubkey").arg(ppk);
+                }
+                if let Some(ref ps) = policy_sig {
+                    cmd.arg("--policy-sig").arg(ps);
+                }
+                if let Some(ref cp) = cedar {
+                    cmd.arg("--cedar").arg(cp);
                 }
                 if allow_workspace_control_files {
                     cmd.arg("--allow-workspace-control-files");
@@ -4598,6 +5608,14 @@ fn run_main() -> Result<()> {
         } => handle_mcp(action, pipe, cert, holder_key, learn, policy, learn_out)?,
         Commands::Escrow(cmd) => handle_escrow(cmd)?,
         Commands::Session(cmd) => handle_session(cmd)?,
+        Commands::Scan {
+            path,
+            max_files,
+            max_file_bytes,
+            json,
+            fail_on_findings,
+        } => handle_scan(path, max_files, max_file_bytes, json, fail_on_findings)?,
+        Commands::Subagent(cmd) => handle_subagent(cmd)?,
         Commands::Completion { shell } => {
             let mut cmd = Cli::command();
             clap_complete::generate(shell, &mut cmd, "wardline", &mut std::io::stdout());
@@ -5517,5 +6535,216 @@ workspace_write = ["."]
                 path: "./out/report.txt".into(),
             }
         );
+    }
+
+    #[test]
+    fn cli_parses_v11_scan_subagent_policy_sig_test_bundle_siem_and_mcp_gateway_subcommands() {
+        for argv in [
+            vec![
+                "wardline",
+                "scan",
+                ".",
+                "--max-files",
+                "100",
+                "--max-file-bytes",
+                "65536",
+                "--json",
+                "--fail-on-findings",
+            ],
+            vec![
+                "wardline",
+                "policy",
+                "test",
+                "--policy",
+                "p.toml",
+                "--suite",
+                "tests.toml",
+                "--json",
+            ],
+            vec![
+                "wardline",
+                "policy",
+                "sign",
+                "--policy",
+                "p.toml",
+                "--signing-key-file",
+                "sign.seed",
+                "--subject",
+                "org-sec",
+                "--cedar",
+                "rules.cedar",
+                "--ttl-secs",
+                "3600",
+                "--out",
+                "p.toml.sig.json",
+                "--json",
+            ],
+            vec![
+                "wardline",
+                "policy",
+                "verify-sig",
+                "--policy",
+                "p.toml",
+                "--pubkey-hex",
+                "00",
+                "--sig",
+                "p.toml.sig.json",
+                "--cedar",
+                "rules.cedar",
+                "--json",
+            ],
+            vec![
+                "wardline",
+                "run",
+                "--policy",
+                "p.toml",
+                "--policy-pubkey",
+                "00",
+                "--policy-sig",
+                "p.toml.sig.json",
+                "--dry-run",
+                "whoami.exe",
+            ],
+            vec![
+                "wardline",
+                "guard-serve",
+                "--policy",
+                "p.toml",
+                "--policy-pubkey",
+                "00",
+                "--policy-sig",
+                "p.toml.sig.json",
+            ],
+            vec![
+                "wardline", "audit", "export", "--log", "a.wlog", "--format", "cef",
+            ],
+            vec![
+                "wardline", "audit", "export", "--log", "a.wlog", "--format", "ocsf",
+            ],
+            vec![
+                "wardline", "audit", "export", "--log", "a.wlog", "--format", "otlp",
+            ],
+            vec![
+                "wardline", "audit", "export", "--log", "a.wlog", "--format", "syslog",
+            ],
+            vec![
+                "wardline",
+                "audit",
+                "bundle",
+                "create",
+                "--log",
+                "a.wlog",
+                "--out",
+                "b.json",
+                "--signing-key-file",
+                "sign.seed",
+                "--policy",
+                "p.toml",
+                "--seal-pubkey-hex",
+                "00",
+                "--json",
+            ],
+            vec![
+                "wardline",
+                "audit",
+                "bundle",
+                "verify",
+                "--bundle",
+                "b.json",
+                "--pubkey-hex",
+                "00",
+                "--json",
+            ],
+            vec![
+                "wardline",
+                "subagent",
+                "spawn",
+                "--label",
+                "worker-1",
+                "--parent",
+                "root",
+                "--max-actions",
+                "50",
+                "--phase",
+                "setup",
+                "--isolated-escrow",
+                "--cert-file",
+                "c.json",
+                "--holder-key-file",
+                "h.seed",
+                "--json",
+            ],
+            vec![
+                "wardline",
+                "subagent",
+                "list",
+                "--cert-file",
+                "c.json",
+                "--holder-key-file",
+                "h.seed",
+                "--json",
+            ],
+            vec![
+                "wardline",
+                "subagent",
+                "revoke",
+                "--agent-id",
+                "sub-1",
+                "--reason",
+                "done",
+                "--cert-file",
+                "c.json",
+                "--holder-key-file",
+                "h.seed",
+                "--json",
+            ],
+            vec![
+                "wardline",
+                "mcp",
+                "pins",
+                "list",
+                "--file",
+                "pins.json",
+                "--server",
+                "docs",
+                "--json",
+            ],
+            vec![
+                "wardline",
+                "mcp",
+                "pins",
+                "clear",
+                "--file",
+                "pins.json",
+                "--server",
+                "docs",
+            ],
+            vec![
+                "wardline",
+                "mcp",
+                "gateway",
+                "--policy",
+                "p.toml",
+                "--pins",
+                "pins.json",
+                "--strict-pins",
+                "--allow-poisoned",
+                "--server",
+                "docs=node server.js",
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(argv.clone()).is_ok(),
+                "failed parsing v1.1 command {argv:?}"
+            );
+        }
+
+        let spec = parse_gateway_server_spec("docs=node srv.js --port 8080").unwrap();
+        assert_eq!(spec.name, "docs");
+        assert_eq!(spec.command, "node");
+        assert_eq!(spec.args, vec!["srv.js", "--port", "8080"]);
+        assert!(parse_gateway_server_spec("no_equals").is_err());
+        assert!(parse_gateway_server_spec("=node").is_err());
+        assert!(parse_gateway_server_spec("docs=   ").is_err());
     }
 }

@@ -2,6 +2,27 @@
 
 All notable changes to **Wardline (Multi-OS `x86_64` & `ARM64`)** are documented in this file.
 
+## [1.1.0] — Multi-Agent Containment, MCP Tool-Poisoning Firewall, Enterprise SIEM & Forensic Bundles
+
+### Hierarchical Multi-Agent / Subagent Isolation & 4-SDK Parity
+- **Scoped Subagent Sessions (`wardline-guard`)**: Added `SubagentSpawn`, `SubagentList`, `SubagentRevoke`, and `Scoped` IPC wire operations with bounded lineage depth, per-subagent action budgets, isolated PE-OCH taint/opaque-handle spaces, optional isolated CoW shadow escrow, and cascading subtree revocation (rolling back active child escrows and purging handles across all descendants).
+- **CLI & MCP Parity (`14 -> 17` Built-In MCP Tools)**: Added `wardline subagent spawn|list|revoke`, exposed `wardline_subagent_spawn`, `wardline_subagent_list`, and `wardline_subagent_revoke` over MCP stdio and Streamable HTTP (`2025-03-26`), and enabled `agent_id` scoping on action tools.
+- **4-SDK Subagent Parity**: Added `subagent_spawn` / `subagentSpawn` / `SubagentSpawn`, `subagent_list` / `subagentList` / `SubagentList`, `subagent_revoke` / `subagentRevoke` / `SubagentRevoke`, and `send_scoped` / `sendScoped` / `SendScoped` across Python, TypeScript, Go, and Rust (`#![forbid(unsafe_code)]`, typed `GuardRequest`) SDKs, verified live end-to-end in `clients/contract_test_all.py`.
+
+### MCP Tool-Poisoning Firewall, BLAKE3 Tool Pinning & Multi-Server Gateway
+- **Tool-Poisoning Scanner & Lockfile (`wardline-mcp`)**: Added deterministic scanning of MCP `name`, `description`, `inputSchema`, and `annotations` for zero-width/BiDi/Unicode Tag-plane smuggling, hidden override directives, credential exfiltration lures, invalid tool names, and description padding bombs, plus canonical domain-separated BLAKE3 schema digest pinning (`ToolPinStore`, `wardline mcp pins list|clear`) detecting mid-session rug-pulls fail-closed.
+- **Unified Multi-Server MCP Gateway (`wardline mcp gateway`)**: Aggregates multiple named upstream MCP backends under `<server>__<tool>` routing with automatic tool-poisoning filtering, schema pinning, cross-server provenance taint tracking (blocking untrusted-to-privileged confused-deputy pivots), policy argument inspection, and vault response secret scrubbing.
+
+### Pure-Rust Secret Pattern Detector, Behavioral Circuit Breaker & Signed Policy Envelopes
+- **12-Format Secret Detector & Workspace Scanner (`wardline-vault`, `wardline scan`)**: Added an `O(N)` zero-regex deterministic byte scanner (`scan_bytes`, `redact_detected_secrets`, `scan_workspace_dir`) covering AWS, GitHub, Stripe, Anthropic, OpenAI, Slack, Google, npm, PyPI, PEM private keys, JWTs, and high-entropy assignments with `[WARDLINE_REDACTED]`/`wl://cap/...` suppression and symlink/binary skip safety.
+- **Sliding-Window Behavioral Anomaly Circuit Breaker (`wardline-policy`, `wardline-guard`)**: Tracks denials and secret-scrub hits in a bounded `MAX_EVENTS = 1024` sliding ring buffer to detect deny bursts, identical retry loops, denied-host SSRF sprays, and secret-leak bursts, escalating to approval or locking down compromised sessions automatically (surfaced in `ConsoleSnapshot`).
+- **Ed25519 Signed Policy Envelopes & Declarative Policy Unit Tests (`wardline-cert`, `wardline-policy`)**: Added `wardline policy sign` / `wardline policy verify-sig` (`SignedPolicyEnvelope` binding policy TOML + optional Cedar digests with expiry windows) and `wardline policy test` for deterministic TOML test suites (`exec`, `fs_read`, `fs_write`, `http`) in CI.
+
+### Enterprise SIEM Exporters, Signed Forensic Bundles & Fuzzing Expansion (`11 -> 15` Targets)
+- **SIEM Exporters (`wardline-log`)**: Extended `wardline audit export --format` with `cef`, `ocsf` (v1.3.0), `otlp` (JSON logs), and RFC 5424 `syslog` alongside `json`, `jsonl`, and `csv`.
+- **Signed Forensic Incident Bundles (`wardline-verify`)**: Added `wardline audit bundle create|verify` producing self-contained Ed25519-signed evidence packages embedding verified `.wlog` frames, RFC-6962 BLAKE3 Merkle inclusion proofs for high-interest incidents, and policy digests for offline verification.
+- **15 libFuzzer Targets & 75 Corpus Seeds (`fuzz/`)**: Added `#![forbid(unsafe_code)]` targets `fuzz_sse_parser`, `fuzz_mcp_http_parser`, `fuzz_mcp_tool_poisoning`, and `fuzz_secret_detector` with 20 new corpus seeds (`55 -> 75`) verified deterministically in `crates/wardline-core/tests/fuzz_corpus_regression.rs`.
+
 ## [1.0.0] — Production Multi-OS & Multi-Arch Release (`win`/`linux`/`macos`/`freebsd` × `x64`/`arm64`)
 
 ### Transparent Egress Proxy, SSE Streaming & MCP Streamable HTTP (`2025-03-26`)

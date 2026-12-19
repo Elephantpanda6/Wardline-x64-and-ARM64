@@ -442,6 +442,8 @@ impl GuardEngine {
             timeout_ms: timeout_ms.unwrap_or(u64::from(policy.manifest.execution.timeout_ms)),
         };
 
+        let had_registered_scrub = self.cfg.vault.is_some() || !extra_scrub_secrets.is_empty();
+
         let egress_res = execute_egress_with_cert_budgets(
             &policy,
             self.cfg.vault.as_ref(),
@@ -458,7 +460,37 @@ impl GuardEngine {
         }
 
         match egress_res {
-            Ok(resp) => {
+            Ok(mut resp) => {
+                let mut scrub_hits = 0usize;
+                if had_registered_scrub {
+                    scrub_hits = scrub_hits.saturating_add(
+                        resp.body_utf8_lossy.matches("[WARDLINE_REDACTED:").count(),
+                    );
+                    for (k, v) in &resp.headers {
+                        scrub_hits = scrub_hits
+                            .saturating_add(k.matches("[WARDLINE_REDACTED:").count())
+                            .saturating_add(v.matches("[WARDLINE_REDACTED:").count());
+                    }
+                }
+                if self.redact_unregistered_secrets {
+                    let (redacted_body, body_findings) =
+                        wardline_vault::redact_detected_secrets(resp.body_utf8_lossy.as_bytes());
+                    if !body_findings.is_empty() {
+                        resp.body_utf8_lossy = String::from_utf8_lossy(&redacted_body).into_owned();
+                        scrub_hits = scrub_hits.saturating_add(body_findings.len());
+                    }
+                    for (_, v) in &mut resp.headers {
+                        let (redacted_val, val_findings) =
+                            wardline_vault::redact_detected_secrets(v.as_bytes());
+                        if !val_findings.is_empty() {
+                            *v = String::from_utf8_lossy(&redacted_val).into_owned();
+                            scrub_hits = scrub_hits.saturating_add(val_findings.len());
+                        }
+                    }
+                }
+                if scrub_hits > 0 {
+                    self.record_behavioral_secret_scrub(scrub_hits);
+                }
                 if policy.manifest.provenance.enabled
                     && policy.manifest.provenance.taint_external_http
                     && !policy.is_trusted_http_source(&url)

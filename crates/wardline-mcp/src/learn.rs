@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -74,7 +76,9 @@ impl LearnRecorder {
 
     pub fn record_guard_request(&mut self, req: &GuardRequest) {
         match req {
-            GuardRequest::Authenticated { request, .. } => self.record_guard_request(request),
+            GuardRequest::Authenticated { request, .. } | GuardRequest::Scoped { request, .. } => {
+                self.record_guard_request(request)
+            }
             GuardRequest::RunTool {
                 executable, args, ..
             } => self.record_executable(executable, args),
@@ -94,7 +98,10 @@ impl LearnRecorder {
             | GuardRequest::PolicyReload { .. }
             | GuardRequest::ConsoleSnapshot { .. }
             | GuardRequest::ApprovalDecide { .. }
-            | GuardRequest::CertRevokeList { .. } => {}
+            | GuardRequest::CertRevokeList { .. }
+            | GuardRequest::SubagentSpawn { .. }
+            | GuardRequest::SubagentList { .. }
+            | GuardRequest::SubagentRevoke { .. } => {}
         }
     }
 

@@ -1,0 +1,6 @@
+event: message
+id: evt-001
+retry: 1500
+data: {"delta":"hello "}
+data: {"delta":"world"}
+

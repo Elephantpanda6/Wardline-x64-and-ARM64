@@ -22,6 +22,7 @@ wardline-guest-agent = { path = "../crates/wardline-guest-agent" }
 wardline-log = { path = "../crates/wardline-log" }
 wardline-mcp = { path = "../crates/wardline-mcp" }
 wardline-policy = { path = "../crates/wardline-policy" }
+wardline-vault = { path = "../crates/wardline-vault" }
 
 [[bin]]
 name = "fuzz_policy_toml"
@@ -76,4 +77,24 @@ doc = false
 [[bin]]
 name = "fuzz_guard_ipc_frame"
 path = "fuzz_targets/fuzz_guard_ipc_frame.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_sse_parser"
+path = "fuzz_targets/fuzz_sse_parser.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_mcp_http_parser"
+path = "fuzz_targets/fuzz_mcp_http_parser.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_mcp_tool_poisoning"
+path = "fuzz_targets/fuzz_mcp_tool_poisoning.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_secret_detector"
+path = "fuzz_targets/fuzz_secret_detector.rs"
 doc = false

@@ -1,0 +1,5 @@
+DELETE /mcp HTTP/1.1
+Host: localhost:8788
+Authorization: Bearer fuzz-test-token
+Mcp-Session-Id: 11111111-1111-1111-1111-111111111111
+

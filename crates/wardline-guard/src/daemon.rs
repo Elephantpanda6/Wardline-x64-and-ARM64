@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use uuid::Uuid;
-use wardline_approval::ApprovalStore;
+use wardline_approval::{compute_bound_action_digest, ApprovalStore};
 use wardline_cert::{
     chain_budget_constraints, verify_cert_chain_with_revocations, verify_request_proof, CertProof,
     CrlStore, RevocationList, WardCertChain,
@@ -25,7 +25,10 @@ use wardline_core::{
 use wardline_egress::BudgetStore;
 use wardline_log::{compute_argv_digest_hex, AuditEvent, WalWriter};
 use wardline_policy::manifest::WorkspaceMode;
-use wardline_policy::{CompiledPolicy, SessionPhase, SessionState};
+use wardline_policy::{
+    AnomalyAction, BehavioralConfig, BehavioralGuard, BehavioralStatus, CompiledPolicy,
+    SessionPhase, SessionState,
+};
 use wardline_sandbox::{engine_identity, probe_capabilities};
 use wardline_vault::{StreamingScrubber, VaultStore};
 use zeroize::Zeroizing;
@@ -36,9 +39,11 @@ use crate::file_broker::{broker_read, broker_write_with_host_base, BrokerError};
 use crate::pe_och::{ActiveEscrow, OpaqueHandleRegistry};
 use crate::protocol::{
     compute_request_pop_digest, CapabilityLearnPayload, FileReadPayload, FileWritePayload,
-    GuardRequest, GuardResponse, HealthPayload, ProvenanceStatusPayload,
+    GuardRequest, GuardResponse, HealthPayload, ProvenanceStatusPayload, SubagentListPayload,
+    SubagentRevokePayload, SubagentSpawnPayload,
 };
 use crate::reload::PolicyReloader;
+use crate::subagents::{SubagentManager, ROOT_AGENT_ID};
 
 pub(crate) fn unix_now_secs() -> u64 {
     SystemTime::now()
@@ -192,8 +197,12 @@ fn cert_scope_allows(
         | GuardRequest::EscrowRollback { .. }
         | GuardRequest::SessionAdvancePhase { .. }
         | GuardRequest::ConsoleSnapshot { .. }
-        | GuardRequest::CertRevokeList { .. } => Ok(()),
-        GuardRequest::ApprovalDecide { .. } | GuardRequest::PolicyReload { .. } => {
+        | GuardRequest::CertRevokeList { .. }
+        | GuardRequest::SubagentSpawn { .. }
+        | GuardRequest::SubagentList { .. } => Ok(()),
+        GuardRequest::ApprovalDecide { .. }
+        | GuardRequest::PolicyReload { .. }
+        | GuardRequest::SubagentRevoke { .. } => {
             if scopes
                 .iter()
                 .any(|s| matches!(s, CapabilityScope::OperatorAdmin))
@@ -205,6 +214,18 @@ fn cert_scope_allows(
                         .into(),
                 )
             }
+        }
+        GuardRequest::Scoped {
+            agent_id: _,
+            request,
+        } => {
+            if is_disallowed_scoped_inner(request) {
+                return Err(
+                    "nested Scoped, Authenticated, or operator-control requests are not allowed inside Scoped"
+                        .into(),
+                );
+            }
+            cert_scope_allows(scopes, request, base_dir, default_working_dir)
         }
         GuardRequest::Authenticated { .. } => {
             Err("nested Authenticated request wrapper is not allowed".into())
@@ -372,6 +393,191 @@ fn cert_scope_allows(
     }
 }
 
+fn is_disallowed_scoped_inner(req: &GuardRequest) -> bool {
+    matches!(
+        req,
+        GuardRequest::Scoped { .. }
+            | GuardRequest::Authenticated { .. }
+            | GuardRequest::PolicyReload { .. }
+            | GuardRequest::ApprovalDecide { .. }
+            | GuardRequest::SubagentRevoke { .. }
+    )
+}
+
+fn extract_cert_chain(req: &GuardRequest) -> Option<&WardCertChain> {
+    match req {
+        GuardRequest::BrokerFileRead { cert_chain, .. }
+        | GuardRequest::BrokerFileWrite { cert_chain, .. }
+        | GuardRequest::RunTool { cert_chain, .. }
+        | GuardRequest::HttpFetch { cert_chain, .. }
+        | GuardRequest::OpaqueMint { cert_chain, .. }
+        | GuardRequest::EscrowBegin { cert_chain, .. }
+        | GuardRequest::EscrowCommit { cert_chain, .. }
+        | GuardRequest::EscrowRollback { cert_chain }
+        | GuardRequest::SessionAdvancePhase { cert_chain, .. }
+        | GuardRequest::PolicyReload { cert_chain }
+        | GuardRequest::ConsoleSnapshot { cert_chain }
+        | GuardRequest::ApprovalDecide { cert_chain, .. }
+        | GuardRequest::CertRevokeList { cert_chain }
+        | GuardRequest::SubagentSpawn { cert_chain, .. }
+        | GuardRequest::SubagentList { cert_chain }
+        | GuardRequest::SubagentRevoke { cert_chain, .. } => cert_chain.as_ref(),
+        GuardRequest::Scoped { request, .. } => {
+            if is_disallowed_scoped_inner(request) {
+                None
+            } else {
+                extract_cert_chain(request)
+            }
+        }
+        GuardRequest::Health
+        | GuardRequest::CapabilityLearn
+        | GuardRequest::ProvenanceStatus
+        | GuardRequest::OpaqueInspect { .. }
+        | GuardRequest::EscrowStatus
+        | GuardRequest::Authenticated { .. } => None,
+    }
+}
+
+fn request_supports_cert(req: &GuardRequest) -> bool {
+    match req {
+        GuardRequest::BrokerFileRead { .. }
+        | GuardRequest::BrokerFileWrite { .. }
+        | GuardRequest::RunTool { .. }
+        | GuardRequest::HttpFetch { .. }
+        | GuardRequest::OpaqueMint { .. }
+        | GuardRequest::EscrowBegin { .. }
+        | GuardRequest::EscrowCommit { .. }
+        | GuardRequest::EscrowRollback { .. }
+        | GuardRequest::SessionAdvancePhase { .. }
+        | GuardRequest::PolicyReload { .. }
+        | GuardRequest::ConsoleSnapshot { .. }
+        | GuardRequest::ApprovalDecide { .. }
+        | GuardRequest::CertRevokeList { .. }
+        | GuardRequest::SubagentSpawn { .. }
+        | GuardRequest::SubagentList { .. }
+        | GuardRequest::SubagentRevoke { .. } => true,
+        GuardRequest::Scoped { request, .. } => {
+            !is_disallowed_scoped_inner(request) && request_supports_cert(request)
+        }
+        GuardRequest::Health
+        | GuardRequest::CapabilityLearn
+        | GuardRequest::ProvenanceStatus
+        | GuardRequest::OpaqueInspect { .. }
+        | GuardRequest::EscrowStatus
+        | GuardRequest::Authenticated { .. } => false,
+    }
+}
+
+fn is_behavioral_gated_request(req: &GuardRequest) -> bool {
+    matches!(
+        req,
+        GuardRequest::RunTool { .. }
+            | GuardRequest::HttpFetch { .. }
+            | GuardRequest::BrokerFileRead { .. }
+            | GuardRequest::BrokerFileWrite { .. }
+            | GuardRequest::OpaqueMint { .. }
+            | GuardRequest::EscrowBegin { .. }
+            | GuardRequest::EscrowCommit { .. }
+            | GuardRequest::SubagentSpawn { .. }
+            | GuardRequest::Scoped { .. }
+    )
+}
+
+fn is_operator_control_request(req: &GuardRequest) -> bool {
+    matches!(
+        req,
+        GuardRequest::Health
+            | GuardRequest::CapabilityLearn
+            | GuardRequest::ProvenanceStatus
+            | GuardRequest::EscrowStatus
+            | GuardRequest::PolicyReload { .. }
+            | GuardRequest::ConsoleSnapshot { .. }
+            | GuardRequest::ApprovalDecide { .. }
+            | GuardRequest::CertRevokeList { .. }
+            | GuardRequest::SubagentList { .. }
+            | GuardRequest::SubagentRevoke { .. }
+    )
+}
+
+fn action_key_and_host(req: &GuardRequest) -> (String, Option<String>) {
+    match req {
+        GuardRequest::RunTool { executable, .. } => (format!("exec:{executable}"), None),
+        GuardRequest::HttpFetch { method, url, .. } => {
+            let host = parse_canonical_destination(url)
+                .ok()
+                .map(|(_, h, _, _)| h)
+                .or_else(|| {
+                    url::Url::parse(url)
+                        .ok()
+                        .and_then(|u| u.host_str().map(ToOwned::to_owned))
+                });
+            (format!("net:{method:?}:{url}"), host)
+        }
+        GuardRequest::BrokerFileRead { path, .. } => (format!("fs_read:{path}"), None),
+        GuardRequest::BrokerFileWrite { path, .. } => (format!("fs_write:{path}"), None),
+        GuardRequest::OpaqueMint { .. } => ("opaque_mint".into(), None),
+        GuardRequest::OpaqueInspect { handle } => (format!("opaque_inspect:{handle}"), None),
+        GuardRequest::EscrowBegin { .. } => ("escrow_begin".into(), None),
+        GuardRequest::EscrowCommit { .. } => ("escrow_commit".into(), None),
+        GuardRequest::EscrowRollback { .. } => ("escrow_rollback".into(), None),
+        GuardRequest::SessionAdvancePhase { .. } => ("session_advance_phase".into(), None),
+        GuardRequest::SubagentSpawn { label, .. } => (format!("subagent_spawn:{label}"), None),
+        GuardRequest::SubagentRevoke { agent_id, .. } => {
+            (format!("subagent_revoke:{agent_id}"), None)
+        }
+        GuardRequest::Scoped { request, .. } => {
+            if is_disallowed_scoped_inner(request) {
+                ("scoped:disallowed".into(), None)
+            } else {
+                action_key_and_host(request)
+            }
+        }
+        _ => ("control".into(), None),
+    }
+}
+
+fn request_approval_ticket_slot(req: &mut GuardRequest) -> Option<&mut Option<Uuid>> {
+    match req {
+        GuardRequest::RunTool {
+            approval_ticket_id, ..
+        }
+        | GuardRequest::HttpFetch {
+            approval_ticket_id, ..
+        }
+        | GuardRequest::BrokerFileWrite {
+            approval_ticket_id, ..
+        }
+        | GuardRequest::EscrowCommit {
+            approval_ticket_id, ..
+        } => Some(approval_ticket_id),
+        GuardRequest::Scoped { request, .. } => {
+            if is_disallowed_scoped_inner(request) {
+                None
+            } else {
+                request_approval_ticket_slot(request)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn count_marker_occurrences(bytes: &[u8], marker: &[u8]) -> usize {
+    if marker.is_empty() || bytes.len() < marker.len() {
+        return 0;
+    }
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i + marker.len() <= bytes.len() {
+        if &bytes[i..i + marker.len()] == marker {
+            count = count.saturating_add(1);
+            i += marker.len();
+        } else {
+            i += 1;
+        }
+    }
+    count
+}
+
 #[derive(Debug, Clone)]
 pub struct VerifiedCertInfo {
     pub leaf_cert_id: Uuid,
@@ -413,10 +619,22 @@ pub struct GuardEngine {
     pub(crate) require_holder_pop: bool,
     pub(crate) allow_unauthenticated_ipc_approval_decide: bool,
     pub(crate) seen_pop_nonces: HashMap<(Uuid, [u8; 16]), u64>,
+    pub(crate) subagents: SubagentManager,
+    pub(crate) behavioral_guard: Option<BehavioralGuard>,
+    pub(crate) redact_unregistered_secrets: bool,
+    pub(crate) escrow_disallowed_in_scope: bool,
 }
 
 impl Drop for GuardEngine {
     fn drop(&mut self) {
+        let subagent_rollbacks = self.subagents.rollback_all_escrows();
+        for (agent_id, tx_id) in subagent_rollbacks {
+            self.log_event(AuditEvent::EscrowRolledBack {
+                session_id: self.session_id.clone(),
+                tx_id,
+                reason: format!("guard engine dropped before subagent '{agent_id}' escrow commit"),
+            });
+        }
         if let Some(escrow) = self.active_escrow.take() {
             let tx_id = escrow.tx_id.clone();
             let _ = escrow.shadow.rollback();
@@ -446,6 +664,10 @@ impl GuardEngine {
             require_holder_pop: false,
             allow_unauthenticated_ipc_approval_decide: false,
             seen_pop_nonces: HashMap::new(),
+            subagents: SubagentManager::new(),
+            behavioral_guard: None,
+            redact_unregistered_secrets: true,
+            escrow_disallowed_in_scope: false,
         };
         let (arch, _) = engine_identity();
         engine.log_event(AuditEvent::SessionStarted {
@@ -469,6 +691,33 @@ impl GuardEngine {
     pub fn with_require_holder_pop(mut self, require: bool) -> Self {
         self.require_holder_pop = require;
         self
+    }
+
+    /// Arms the sliding-window behavioral anomaly circuit breaker on this guard engine.
+    pub fn with_behavioral_config(mut self, config: BehavioralConfig) -> Self {
+        self.behavioral_guard = Some(BehavioralGuard::new(config));
+        self
+    }
+
+    /// Configures whether unregistered high-precision secret patterns (AWS keys, GitHub/Stripe
+    /// tokens, JWTs, PEM keys, etc.) are scrubbed in addition to registered vault secrets.
+    /// Defaults to `true`.
+    pub fn with_redact_unregistered_secrets(mut self, enabled: bool) -> Self {
+        self.redact_unregistered_secrets = enabled;
+        self
+    }
+
+    /// Returns the live behavioral anomaly circuit breaker status if armed.
+    pub fn behavioral_status(&mut self) -> Option<BehavioralStatus> {
+        let now = unix_now_secs();
+        self.behavioral_guard.as_mut().map(|bg| bg.check_state(now))
+    }
+
+    /// Explicitly resets a tripped behavioral circuit breaker (operator recovery control).
+    pub fn reset_behavioral_guard(&mut self) {
+        if let Some(ref mut bg) = self.behavioral_guard {
+            bg.reset();
+        }
     }
 
     /// Explicitly opt-in to allowing unauthenticated IPC `ApprovalDecide` requests when no
@@ -645,17 +894,202 @@ impl GuardEngine {
         });
     }
 
-    pub(crate) fn scrub_output(&self, raw: &[u8]) -> String {
-        let Some(ref vault) = self.cfg.vault else {
-            return String::from_utf8_lossy(raw).into_owned();
+    pub(crate) fn scrub_output_with_hits(&self, raw: &[u8]) -> (String, usize) {
+        let mut vault_hits = 0usize;
+        let scrubbed_bytes: Vec<u8> = if let Some(ref vault) = self.cfg.vault {
+            match vault.all_secrets_for_scrubbing() {
+                Ok(all) => {
+                    let mut scrubber = StreamingScrubber::from_secret_bytes(all);
+                    let mut scrubbed = scrubber.push_chunk(raw);
+                    scrubbed.extend_from_slice(&scrubber.finish());
+                    if scrubbed != raw {
+                        let before = count_marker_occurrences(raw, b"[WARDLINE_REDACTED:");
+                        let after = count_marker_occurrences(&scrubbed, b"[WARDLINE_REDACTED:");
+                        vault_hits = after.saturating_sub(before).max(1);
+                    }
+                    scrubbed
+                }
+                Err(_) => return ("[WARDLINE:OUTPUT_REDACTED_VAULT_ERROR]".to_string(), 1),
+            }
+        } else {
+            raw.to_vec()
         };
-        let Ok(all) = vault.all_secrets_for_scrubbing() else {
-            return "[WARDLINE:OUTPUT_REDACTED_VAULT_ERROR]".to_string();
+
+        if self.redact_unregistered_secrets {
+            let (pattern_scrubbed, findings) =
+                wardline_vault::redact_detected_secrets(&scrubbed_bytes);
+            let total_hits = vault_hits.saturating_add(findings.len());
+            (
+                String::from_utf8_lossy(&pattern_scrubbed).into_owned(),
+                total_hits,
+            )
+        } else {
+            (
+                String::from_utf8_lossy(&scrubbed_bytes).into_owned(),
+                vault_hits,
+            )
+        }
+    }
+
+    pub(crate) fn record_behavioral_deny(&mut self, action_key: &str, denied_host: Option<&str>) {
+        let now = unix_now_secs();
+        let newly_tripped = {
+            let Some(ref mut bg) = self.behavioral_guard else {
+                return;
+            };
+            let was_tripped = bg.check_state(now).tripped;
+            let status = bg.record_deny(now, action_key, denied_host);
+            (!was_tripped && status.tripped).then_some(status)
         };
-        let mut scrubber = StreamingScrubber::from_secret_bytes(all);
-        let mut scrubbed = scrubber.push_chunk(raw);
-        scrubbed.extend_from_slice(&scrubber.finish());
-        String::from_utf8_lossy(&scrubbed).into_owned()
+        if let Some(status) = newly_tripped {
+            let action_str = status
+                .action
+                .map(|a| a.to_string())
+                .unwrap_or_else(|| "lockdown".to_string());
+            let reason_str = status
+                .reason
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| "behavioral anomaly threshold exceeded".to_string());
+            let cooldown_until = status.cooldown_until_unix_s.unwrap_or(now);
+            self.log_event(AuditEvent::AnomalyTripped {
+                session_id: self.session_id.clone(),
+                action: action_str,
+                reason: reason_str,
+                cooldown_until_unix_s: cooldown_until,
+            });
+        }
+    }
+
+    pub(crate) fn record_behavioral_secret_scrub(&mut self, hits: usize) {
+        if hits == 0 {
+            return;
+        }
+        let now = unix_now_secs();
+        let newly_tripped = {
+            let Some(ref mut bg) = self.behavioral_guard else {
+                return;
+            };
+            let was_tripped = bg.check_state(now).tripped;
+            let status = bg.record_secret_scrub_hit(now, hits);
+            (!was_tripped && status.tripped).then_some(status)
+        };
+        if let Some(status) = newly_tripped {
+            let action_str = status
+                .action
+                .map(|a| a.to_string())
+                .unwrap_or_else(|| "lockdown".to_string());
+            let reason_str = status
+                .reason
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| "secret leak burst detected".to_string());
+            let cooldown_until = status.cooldown_until_unix_s.unwrap_or(now);
+            self.log_event(AuditEvent::AnomalyTripped {
+                session_id: self.session_id.clone(),
+                action: action_str,
+                reason: reason_str,
+                cooldown_until_unix_s: cooldown_until,
+            });
+        }
+    }
+
+    fn check_behavioral_gate(
+        &mut self,
+        req: &mut GuardRequest,
+        action_key: &str,
+    ) -> Option<GuardResponse> {
+        let now = unix_now_secs();
+        let status = {
+            let bg = self.behavioral_guard.as_mut()?;
+            bg.check_state(now)
+        };
+        if !status.tripped {
+            return None;
+        }
+        let reason_detail = status
+            .reason
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "behavioral anomaly threshold exceeded".to_string());
+        let cooldown_until = status.cooldown_until_unix_s.unwrap_or(now);
+
+        match status.action.unwrap_or(AnomalyAction::Lockdown) {
+            AnomalyAction::Lockdown => Some(GuardResponse::denied(
+                format!("behavioral anomaly circuit breaker tripped (lockdown): {reason_detail}"),
+                Some(format!(
+                    "Session locked down until unix timestamp {cooldown_until}; operator may reload policy or reset guard."
+                )),
+            )),
+            AnomalyAction::EscalateToApproval => {
+                let Some(ref store) = self.cfg.approvals else {
+                    return Some(GuardResponse::denied(
+                        format!(
+                            "behavioral anomaly circuit breaker tripped (escalate_to_approval) without active ApprovalStore: {reason_detail}"
+                        ),
+                        Some(
+                            "Configure ApprovalStore, wait for cooldown expiry, or reset behavioral guard."
+                                .into(),
+                        ),
+                    ));
+                };
+                let policy_name = self.cfg.policy.manifest.name.clone();
+                let ttl = self.cfg.policy.manifest.approvals.default_ttl_secs;
+                let scope_key = format!("anomaly:{action_key}");
+                let synthetic = ActionRequest::ProcessExec {
+                    executable: "__behavioral_anomaly__".into(),
+                    args: vec![action_key.to_string()],
+                };
+                let digest = match compute_bound_action_digest(
+                    &synthetic,
+                    &policy_name,
+                    &scope_key,
+                    b"behavioral_anomaly",
+                ) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        return Some(GuardResponse::Error {
+                            code: "digest_error".into(),
+                            message: e.to_string(),
+                        });
+                    }
+                };
+                if let Some(slot) = request_approval_ticket_slot(req) {
+                    if let Some(tid) = *slot {
+                        match store.consume(tid, digest, now) {
+                            Ok(_) => {
+                                *slot = None;
+                                return None;
+                            }
+                            Err(e) => {
+                                return Some(GuardResponse::denied(
+                                    format!("behavioral anomaly escalation approval invalid: {e}"),
+                                    Some(
+                                        "Obtain a fresh operator approval ticket or wait for cooldown expiry."
+                                            .into(),
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+                let reason = format!(
+                    "behavioral anomaly circuit breaker tripped (escalate_to_approval): {reason_detail}"
+                );
+                match store.submit_request(digest, &scope_key, &reason, now, ttl) {
+                    Ok(ticket) => Some(GuardResponse::ApprovalRequired {
+                        ticket_id: ticket.ticket_id,
+                        action_digest_hex: ticket.action_digest_hex,
+                        scope_key,
+                        reason,
+                    }),
+                    Err(e) => Some(GuardResponse::Error {
+                        code: "approval_store_error".into(),
+                        message: e.to_string(),
+                    }),
+                }
+            }
+        }
     }
 
     fn verify_request_cert(
@@ -796,7 +1230,7 @@ impl GuardEngine {
 
     pub fn handle_request(&mut self, req: GuardRequest) -> GuardResponse {
         // Unwrap single Authenticated envelope; reject nested Authenticated wrappers fail-closed.
-        let (req, cert_proof) = match req {
+        let (mut req, cert_proof) = match req {
             GuardRequest::Authenticated {
                 request,
                 cert_proof,
@@ -823,6 +1257,29 @@ impl GuardEngine {
             other => (other, None),
         };
 
+        // Reject nested Scoped, Authenticated, or operator-control requests inside Scoped immediately.
+        if let GuardRequest::Scoped { ref request, .. } = req {
+            if is_disallowed_scoped_inner(request) {
+                let reason =
+                    "nested Scoped, Authenticated, or operator-control requests are not allowed inside Scoped"
+                        .to_string();
+                self.log_event(AuditEvent::PolicyDecision {
+                    action: "scoped_check".into(),
+                    decision: "deny".into(),
+                    reason: reason.clone(),
+                    rule_id: Some("subagent.disallowed_inner".into()),
+                    cert_id: None,
+                });
+                return GuardResponse::denied(
+                    reason,
+                    Some(
+                        "Issue operator-control requests directly against the root guard session."
+                            .into(),
+                    ),
+                );
+            }
+        }
+
         // Automatic fail-closed policy hot-reload check before evaluating any request.
         if !matches!(req, GuardRequest::PolicyReload { .. }) {
             let _ = self.maybe_reload_policy(false);
@@ -836,6 +1293,8 @@ impl GuardEngine {
                     | GuardRequest::PolicyReload { .. }
                     | GuardRequest::ConsoleSnapshot { .. }
                     | GuardRequest::CertRevokeList { .. }
+                    | GuardRequest::SubagentList { .. }
+                    | GuardRequest::SubagentRevoke { .. }
             )
         {
             return GuardResponse::denied(
@@ -847,71 +1306,414 @@ impl GuardEngine {
             );
         }
 
-        let verified_cert: Option<VerifiedCertInfo> = match &req {
-            GuardRequest::BrokerFileRead { cert_chain, .. }
-            | GuardRequest::BrokerFileWrite { cert_chain, .. }
-            | GuardRequest::RunTool { cert_chain, .. }
-            | GuardRequest::HttpFetch { cert_chain, .. }
-            | GuardRequest::OpaqueMint { cert_chain, .. }
-            | GuardRequest::EscrowBegin { cert_chain, .. }
-            | GuardRequest::EscrowCommit { cert_chain, .. }
-            | GuardRequest::EscrowRollback { cert_chain }
-            | GuardRequest::SessionAdvancePhase { cert_chain, .. }
-            | GuardRequest::PolicyReload { cert_chain }
-            | GuardRequest::ConsoleSnapshot { cert_chain }
-            | GuardRequest::ApprovalDecide { cert_chain, .. }
-            | GuardRequest::CertRevokeList { cert_chain } => {
-                let claimed_cert_id = cert_chain
-                    .as_ref()
-                    .and_then(|c| c.nodes.last())
-                    .map(|n| n.claim.cert_id.to_string());
-                match self.verify_request_cert(cert_chain.as_ref(), cert_proof.as_ref(), &req) {
-                    Ok(info) => info,
-                    Err((reason, rule_id)) => {
-                        self.log_event(AuditEvent::PolicyDecision {
-                            action: "cert_check".into(),
-                            decision: "deny".into(),
-                            reason: reason.clone(),
-                            rule_id: Some(rule_id.to_string()),
-                            cert_id: claimed_cert_id,
-                        });
-                        return GuardResponse::denied(
-                            reason,
-                            Some("Present a non-revoked WardCert chain signed by the configured authority.".into()),
-                        );
-                    }
-                }
-            }
-            GuardRequest::Health
-            | GuardRequest::CapabilityLearn
-            | GuardRequest::ProvenanceStatus
-            | GuardRequest::OpaqueInspect { .. }
-            | GuardRequest::EscrowStatus => {
-                if cert_proof.is_some() {
-                    let reason =
-                        "cert_proof presented on request without a WardCert chain".to_string();
+        let (action_key, denied_host) = action_key_and_host(&req);
+        let behavioral_gated = is_behavioral_gated_request(&req);
+        let operator_control = is_operator_control_request(&req);
+
+        let verified_cert: Option<VerifiedCertInfo> = if matches!(
+            req,
+            GuardRequest::Authenticated { .. }
+        ) {
+            return GuardResponse::denied(
+                "nested Authenticated request wrapper is not allowed",
+                None,
+            );
+        } else if request_supports_cert(&req) {
+            let cert_chain = extract_cert_chain(&req).cloned();
+            let claimed_cert_id = cert_chain
+                .as_ref()
+                .and_then(|c| c.nodes.last())
+                .map(|n| n.claim.cert_id.to_string());
+            match self.verify_request_cert(cert_chain.as_ref(), cert_proof.as_ref(), &req) {
+                Ok(info) => info,
+                Err((reason, rule_id)) => {
                     self.log_event(AuditEvent::PolicyDecision {
                         action: "cert_check".into(),
                         decision: "deny".into(),
                         reason: reason.clone(),
-                        rule_id: Some("cert.pop_missing_cert".into()),
-                        cert_id: None,
+                        rule_id: Some(rule_id.to_string()),
+                        cert_id: claimed_cert_id,
                     });
+                    if behavioral_gated {
+                        self.record_behavioral_deny(&action_key, denied_host.as_deref());
+                    }
                     return GuardResponse::denied(
                         reason,
-                        Some("Only cert-bearing requests may carry a holder cert_proof.".into()),
+                        Some("Present a non-revoked WardCert chain signed by the configured authority.".into()),
                     );
                 }
-                None
             }
-            GuardRequest::Authenticated { .. } => {
+        } else {
+            if cert_proof.is_some() {
+                let reason = "cert_proof presented on request without a WardCert chain".to_string();
+                self.log_event(AuditEvent::PolicyDecision {
+                    action: "cert_check".into(),
+                    decision: "deny".into(),
+                    reason: reason.clone(),
+                    rule_id: Some("cert.pop_missing_cert".into()),
+                    cert_id: None,
+                });
                 return GuardResponse::denied(
-                    "nested Authenticated request wrapper is not allowed",
-                    None,
+                    reason,
+                    Some("Only cert-bearing requests may carry a holder cert_proof.".into()),
                 );
             }
+            None
         };
 
+        // Sliding-window behavioral circuit breaker gate before action requests.
+        if behavioral_gated {
+            if let Some(gate_resp) = self.check_behavioral_gate(&mut req, &action_key) {
+                return gate_resp;
+            }
+        }
+
+        let resp = match req {
+            GuardRequest::SubagentSpawn {
+                label,
+                parent_agent_id,
+                max_actions,
+                initial_phase,
+                isolated_escrow,
+                ..
+            } => self.handle_subagent_spawn(
+                label,
+                parent_agent_id,
+                max_actions,
+                initial_phase,
+                isolated_escrow,
+                verified_cert.as_ref(),
+            ),
+            GuardRequest::SubagentList { .. } => self.handle_subagent_list(),
+            GuardRequest::SubagentRevoke {
+                agent_id, reason, ..
+            } => self.handle_subagent_revoke(agent_id, reason, verified_cert.as_ref()),
+            GuardRequest::Scoped { agent_id, request } => {
+                self.handle_scoped(agent_id, *request, verified_cert.as_ref())
+            }
+            other => self.dispatch_inner_request(other, verified_cert.as_ref()),
+        };
+
+        if matches!(resp, GuardResponse::Denied { .. }) && !operator_control {
+            self.record_behavioral_deny(&action_key, denied_host.as_deref());
+        }
+        resp
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_subagent_spawn(
+        &mut self,
+        label: String,
+        parent_agent_id: Option<String>,
+        max_actions: Option<u64>,
+        initial_phase: Option<SessionPhase>,
+        isolated_escrow: bool,
+        verified_cert: Option<&VerifiedCertInfo>,
+    ) -> GuardResponse {
+        let root_phase = self.current_session_phase();
+        let now = unix_now_secs();
+        match self.subagents.spawn(
+            label,
+            parent_agent_id,
+            max_actions,
+            initial_phase,
+            isolated_escrow,
+            &self.provenance,
+            root_phase,
+            now,
+        ) {
+            Ok(summary) => {
+                self.log_event(AuditEvent::SubagentSpawned {
+                    session_id: self.session_id.clone(),
+                    agent_id: summary.agent_id.clone(),
+                    parent_agent_id: summary.parent_agent_id.clone(),
+                    label: summary.label.clone(),
+                    depth: summary.depth,
+                    max_actions: summary.max_actions,
+                    isolated_escrow: summary.isolated_escrow,
+                });
+                let payload = SubagentSpawnPayload { subagent: summary };
+                GuardResponse::Ok {
+                    payload: serde_json::to_value(payload).unwrap_or_default(),
+                }
+            }
+            Err(reason) => {
+                self.log_event(AuditEvent::PolicyDecision {
+                    action: "subagent_spawn".into(),
+                    decision: "deny".into(),
+                    reason: reason.clone(),
+                    rule_id: Some("subagent.spawn_denied".into()),
+                    cert_id: verified_cert.map(|c| c.leaf_cert_id.to_string()),
+                });
+                GuardResponse::denied(
+                    reason,
+                    Some(
+                        "Ensure label is valid, nesting depth <= 8, active subagents < 64, phase is monotone, and quota does not exceed parent."
+                            .into(),
+                    ),
+                )
+            }
+        }
+    }
+
+    fn handle_subagent_list(&mut self) -> GuardResponse {
+        let now = unix_now_secs();
+        let root_phase = self.current_session_phase();
+        let subagents = self
+            .subagents
+            .list_summaries(&self.provenance, root_phase, now);
+        let payload = SubagentListPayload {
+            root_session_id: self.session_id.clone(),
+            subagents,
+        };
+        GuardResponse::Ok {
+            payload: serde_json::to_value(payload).unwrap_or_default(),
+        }
+    }
+
+    fn handle_subagent_revoke(
+        &mut self,
+        agent_id: String,
+        reason: Option<String>,
+        verified_cert: Option<&VerifiedCertInfo>,
+    ) -> GuardResponse {
+        if let Some(cert) = verified_cert {
+            if !cert.is_operator_admin {
+                let msg = "WardCert lacks required operator:admin scope for subagent revocation";
+                self.log_event(AuditEvent::PolicyDecision {
+                    action: format!("subagent_revoke:{agent_id}"),
+                    decision: "deny".into(),
+                    reason: msg.to_string(),
+                    rule_id: Some("cert.scope_denied".into()),
+                    cert_id: Some(cert.leaf_cert_id.to_string()),
+                });
+                return GuardResponse::denied(
+                    msg,
+                    Some("Present a WardCert carrying the operator:admin scope.".into()),
+                );
+            }
+        }
+        let clean_reason = reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("operator kill-switch")
+            .to_string();
+
+        match self.subagents.revoke_subtree(&agent_id, &clean_reason) {
+            Ok(outcome) => {
+                for (sub_id, tx_id) in &outcome.rolled_back_escrows {
+                    self.log_event(AuditEvent::EscrowRolledBack {
+                        session_id: self.session_id.clone(),
+                        tx_id: tx_id.clone(),
+                        reason: format!("subagent '{sub_id}' revoked: {clean_reason}"),
+                    });
+                }
+                if !outcome.revoked_agent_ids.is_empty() {
+                    self.log_event(AuditEvent::SubagentRevoked {
+                        session_id: self.session_id.clone(),
+                        root_agent_id: agent_id.clone(),
+                        revoked_agent_ids: outcome.revoked_agent_ids.clone(),
+                        reason: clean_reason.clone(),
+                    });
+                }
+                let payload = SubagentRevokePayload {
+                    root_agent_id: agent_id,
+                    revoked_agent_ids: outcome.revoked_agent_ids,
+                    rolled_back_escrows: outcome.rolled_back_escrows.len(),
+                    purged_handles: outcome.purged_handles,
+                    reason: clean_reason,
+                };
+                GuardResponse::Ok {
+                    payload: serde_json::to_value(payload).unwrap_or_default(),
+                }
+            }
+            Err(msg) => {
+                self.log_event(AuditEvent::PolicyDecision {
+                    action: format!("subagent_revoke:{agent_id}"),
+                    decision: "deny".into(),
+                    reason: msg.clone(),
+                    rule_id: Some("subagent.revoke_denied".into()),
+                    cert_id: verified_cert.map(|c| c.leaf_cert_id.to_string()),
+                });
+                GuardResponse::denied(
+                    msg,
+                    Some("Provide a valid non-root subagent agent_id from subagent_list.".into()),
+                )
+            }
+        }
+    }
+
+    fn handle_scoped(
+        &mut self,
+        agent_id: String,
+        inner: GuardRequest,
+        verified_cert: Option<&VerifiedCertInfo>,
+    ) -> GuardResponse {
+        if is_disallowed_scoped_inner(&inner) {
+            return GuardResponse::denied(
+                "nested Scoped, Authenticated, or operator-control requests are not allowed inside Scoped",
+                Some("Issue operator-control requests directly against the root guard session.".into()),
+            );
+        }
+        if agent_id == ROOT_AGENT_ID {
+            return GuardResponse::denied(
+                "cannot use Scoped wrapper for 'root'; submit root requests directly",
+                None,
+            );
+        }
+
+        let root_phase = self.current_session_phase();
+        if let Err(reason) = self
+            .subagents
+            .sync_lineage(&agent_id, &self.provenance, root_phase)
+        {
+            self.log_event(AuditEvent::PolicyDecision {
+                action: format!("scoped:{agent_id}"),
+                decision: "deny".into(),
+                reason: reason.clone(),
+                rule_id: Some("subagent.revoked_or_unknown".into()),
+                cert_id: verified_cert.map(|c| c.leaf_cert_id.to_string()),
+            });
+            return GuardResponse::denied(
+                reason,
+                Some("Target subagent is unknown or revoked; spawn a new active subagent.".into()),
+            );
+        }
+
+        let isolated_escrow = self
+            .subagents
+            .is_isolated_escrow(&agent_id)
+            .unwrap_or(false);
+        if !isolated_escrow
+            && matches!(
+                inner,
+                GuardRequest::EscrowBegin { .. }
+                    | GuardRequest::EscrowCommit { .. }
+                    | GuardRequest::EscrowRollback { .. }
+            )
+        {
+            let reason = format!(
+                "subagent '{agent_id}' was spawned with isolated_escrow=false and cannot use escrow operations"
+            );
+            self.log_event(AuditEvent::PolicyDecision {
+                action: format!("scoped:{agent_id}:escrow"),
+                decision: "deny".into(),
+                reason: reason.clone(),
+                rule_id: Some("subagent.escrow_not_isolated".into()),
+                cert_id: verified_cert.map(|c| c.leaf_cert_id.to_string()),
+            });
+            return GuardResponse::denied(
+                reason,
+                Some(
+                    "Spawn subagent with isolated_escrow=true to use transactional escrow.".into(),
+                ),
+            );
+        }
+
+        let billable = matches!(
+            inner,
+            GuardRequest::RunTool { .. }
+                | GuardRequest::HttpFetch { .. }
+                | GuardRequest::BrokerFileRead { .. }
+                | GuardRequest::BrokerFileWrite { .. }
+                | GuardRequest::OpaqueMint { .. }
+                | GuardRequest::EscrowBegin { .. }
+                | GuardRequest::EscrowCommit { .. }
+        );
+        if billable {
+            if let Err(reason) = self.subagents.check_and_charge_action(&agent_id) {
+                self.log_event(AuditEvent::PolicyDecision {
+                    action: format!("scoped:{agent_id}"),
+                    decision: "deny".into(),
+                    reason: reason.clone(),
+                    rule_id: Some("subagent.quota_exceeded".into()),
+                    cert_id: verified_cert.map(|c| c.leaf_cert_id.to_string()),
+                });
+                return GuardResponse::denied(
+                    reason,
+                    Some(
+                        "Subagent action quota exhausted; revoke or spawn a new subagent with a higher cap."
+                            .into(),
+                    ),
+                );
+            }
+        }
+
+        // Control/inspection requests that operate on subagent registry without swapping root state.
+        match inner {
+            GuardRequest::SubagentSpawn {
+                label,
+                parent_agent_id,
+                max_actions,
+                initial_phase,
+                isolated_escrow: child_isolated_escrow,
+                ..
+            } => {
+                if parent_agent_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|p| !p.is_empty() && p != agent_id)
+                {
+                    return GuardResponse::denied(
+                        "scoped subagent may only spawn children under its own agent_id",
+                        None,
+                    );
+                }
+                self.handle_subagent_spawn(
+                    label,
+                    Some(agent_id),
+                    max_actions,
+                    initial_phase,
+                    child_isolated_escrow,
+                    verified_cert,
+                )
+            }
+            GuardRequest::SubagentList { .. } => self.handle_subagent_list(),
+            other @ (GuardRequest::Health
+            | GuardRequest::CapabilityLearn
+            | GuardRequest::ConsoleSnapshot { .. }
+            | GuardRequest::CertRevokeList { .. }) => {
+                self.dispatch_inner_request(other, verified_cert)
+            }
+            other => {
+                let mut sub_state = match self.subagents.take_exec_state(&agent_id) {
+                    Ok(s) => s,
+                    Err(reason) => return GuardResponse::denied(reason, None),
+                };
+
+                let saved_session_state = self.cfg.session_state.take();
+                self.cfg.session_state = Some(sub_state.session_state);
+                std::mem::swap(&mut self.provenance, &mut sub_state.provenance);
+                std::mem::swap(&mut self.opaque_registry, &mut sub_state.opaque_registry);
+                std::mem::swap(&mut self.active_escrow, &mut sub_state.active_escrow);
+                let prev_escrow_disallowed = self.escrow_disallowed_in_scope;
+                self.escrow_disallowed_in_scope = !isolated_escrow;
+
+                let resp = self.dispatch_inner_request(other, verified_cert);
+
+                self.escrow_disallowed_in_scope = prev_escrow_disallowed;
+                std::mem::swap(&mut self.active_escrow, &mut sub_state.active_escrow);
+                std::mem::swap(&mut self.opaque_registry, &mut sub_state.opaque_registry);
+                std::mem::swap(&mut self.provenance, &mut sub_state.provenance);
+                sub_state.session_state = self
+                    .cfg
+                    .session_state
+                    .take()
+                    .unwrap_or_else(|| SessionState::new(SessionPhase::Run));
+                self.cfg.session_state = saved_session_state;
+                self.subagents.restore_exec_state(&agent_id, sub_state);
+
+                resp
+            }
+        }
+    }
+
+    fn dispatch_inner_request(
+        &mut self,
+        req: GuardRequest,
+        verified_cert: Option<&VerifiedCertInfo>,
+    ) -> GuardResponse {
         match req {
             GuardRequest::Health => match probe_capabilities() {
                 Ok(caps) => {
@@ -986,16 +1788,16 @@ impl GuardEngine {
                 allowed_hosts,
                 allow_fs_write,
                 ttl_secs,
-                verified_cert.as_ref(),
+                verified_cert,
             ),
             GuardRequest::OpaqueInspect { handle } => self.handle_opaque_inspect(handle),
             GuardRequest::EscrowBegin { label, .. } => {
-                self.handle_escrow_begin(label, verified_cert.as_ref())
+                self.handle_escrow_begin(label, verified_cert)
             }
             GuardRequest::EscrowStatus => self.handle_escrow_status(),
             GuardRequest::EscrowCommit {
                 approval_ticket_id, ..
-            } => self.handle_escrow_commit(approval_ticket_id, verified_cert.as_ref()),
+            } => self.handle_escrow_commit(approval_ticket_id, verified_cert),
             GuardRequest::EscrowRollback { .. } => self.handle_escrow_rollback(),
             GuardRequest::PolicyReload { .. } => self.handle_policy_reload(),
             GuardRequest::ConsoleSnapshot { .. } => self.handle_console_snapshot(),
@@ -1004,7 +1806,7 @@ impl GuardEngine {
                 approve,
                 approver,
                 ..
-            } => self.handle_approval_decide(ticket_id, approve, approver, verified_cert.as_ref()),
+            } => self.handle_approval_decide(ticket_id, approve, approver, verified_cert),
             GuardRequest::CertRevokeList { .. } => self.handle_cert_revoke_list(),
             GuardRequest::BrokerFileRead {
                 path,
@@ -1019,7 +1821,7 @@ impl GuardEngine {
                 as_opaque_handle,
                 allowed_hosts,
                 allow_fs_write,
-                verified_cert.as_ref(),
+                verified_cert,
             ),
             GuardRequest::BrokerFileWrite {
                 path,
@@ -1032,7 +1834,7 @@ impl GuardEngine {
                 content_b64,
                 append,
                 approval_ticket_id,
-                verified_cert.as_ref(),
+                verified_cert,
             ),
             GuardRequest::RunTool {
                 executable,
@@ -1046,7 +1848,7 @@ impl GuardEngine {
                 args,
                 working_dir,
                 env_overrides,
-                verified_cert.as_ref(),
+                verified_cert,
                 approval_ticket_id,
             ),
             GuardRequest::HttpFetch {
@@ -1066,11 +1868,16 @@ impl GuardEngine {
                 grant_id,
                 timeout_ms,
                 approval_ticket_id,
-                verified_cert.as_ref(),
+                verified_cert,
             ),
-            GuardRequest::Authenticated { .. } => {
-                GuardResponse::denied("nested Authenticated request wrapper is not allowed", None)
-            }
+            GuardRequest::SubagentSpawn { .. }
+            | GuardRequest::SubagentList { .. }
+            | GuardRequest::SubagentRevoke { .. }
+            | GuardRequest::Scoped { .. }
+            | GuardRequest::Authenticated { .. } => GuardResponse::denied(
+                "unexpected control wrapper inside inner request dispatch",
+                None,
+            ),
         }
     }
 

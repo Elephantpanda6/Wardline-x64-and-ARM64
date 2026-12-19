@@ -1,0 +1,5 @@
+barefield
+event:
+retry: notanumber
+: comment line
+data: trailing-unterminated-eof

@@ -134,6 +134,34 @@ pub enum GuardRequest {
         #[serde(default)]
         cert_chain: Option<WardCertChain>,
     },
+    SubagentSpawn {
+        label: String,
+        #[serde(default)]
+        parent_agent_id: Option<String>,
+        #[serde(default)]
+        max_actions: Option<u64>,
+        #[serde(default)]
+        initial_phase: Option<SessionPhase>,
+        #[serde(default)]
+        isolated_escrow: bool,
+        #[serde(default)]
+        cert_chain: Option<WardCertChain>,
+    },
+    SubagentList {
+        #[serde(default)]
+        cert_chain: Option<WardCertChain>,
+    },
+    SubagentRevoke {
+        agent_id: String,
+        #[serde(default)]
+        reason: Option<String>,
+        #[serde(default)]
+        cert_chain: Option<WardCertChain>,
+    },
+    Scoped {
+        agent_id: String,
+        request: Box<GuardRequest>,
+    },
     Authenticated {
         request: Box<GuardRequest>,
         cert_proof: CertProof,
@@ -347,6 +375,48 @@ pub struct PendingApprovalSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubagentSummary {
+    pub agent_id: String,
+    pub parent_agent_id: String,
+    pub label: String,
+    pub depth: u32,
+    pub active: bool,
+    pub revoked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoke_reason: Option<String>,
+    pub created_unix_s: u64,
+    pub actions_used: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_actions: Option<u64>,
+    pub session_phase: SessionPhase,
+    pub provenance: ProvenanceLabel,
+    pub provenance_digest_hex: String,
+    pub active_handles: usize,
+    pub isolated_escrow: bool,
+    pub escrow_active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubagentSpawnPayload {
+    pub subagent: SubagentSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubagentListPayload {
+    pub root_session_id: String,
+    pub subagents: Vec<SubagentSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubagentRevokePayload {
+    pub root_agent_id: String,
+    pub revoked_agent_ids: Vec<String>,
+    pub rolled_back_escrows: usize,
+    pub purged_handles: usize,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConsoleSnapshotPayload {
     pub distro: String,
     pub policy_name: String,
@@ -363,6 +433,10 @@ pub struct ConsoleSnapshotPayload {
     pub revoked_cert_count: usize,
     pub revoked_prefix_count: usize,
     pub panic_frozen: bool,
+    #[serde(default)]
+    pub subagents: Vec<SubagentSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behavioral_status: Option<wardline_policy::BehavioralStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

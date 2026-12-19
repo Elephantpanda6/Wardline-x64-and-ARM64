@@ -57,6 +57,59 @@ pub fn encode_base64(input: &[u8]) -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum GuardRequest {
+    Health,
+    CapabilityLearn,
+    ProvenanceStatus,
+    SessionAdvancePhase {
+        target_phase: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cert_chain: Option<Value>,
+    },
+    PolicyReload {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cert_chain: Option<Value>,
+    },
+    ConsoleSnapshot {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cert_chain: Option<Value>,
+    },
+    CertRevokeList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cert_chain: Option<Value>,
+    },
+    SubagentSpawn {
+        label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_agent_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_actions: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial_phase: Option<String>,
+        #[serde(default)]
+        isolated_escrow: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cert_chain: Option<Value>,
+    },
+    SubagentList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cert_chain: Option<Value>,
+    },
+    SubagentRevoke {
+        agent_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cert_chain: Option<Value>,
+    },
+    Scoped {
+        agent_id: String,
+        request: Box<Value>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum GuardResponse {
     Ok {
@@ -268,6 +321,67 @@ pub(crate) fn build_authenticated_request(
         "op": "authenticated",
         "request": inner_request,
         "cert_proof": cert_proof,
+    }))
+}
+
+pub(crate) fn build_subagent_spawn_request(
+    label: &str,
+    parent_agent_id: Option<&str>,
+    max_actions: Option<u64>,
+    initial_phase: Option<&str>,
+    isolated_escrow: bool,
+    cert_chain: Option<&Value>,
+) -> Value {
+    let mut req = serde_json::json!({
+        "op": "subagent_spawn",
+        "label": label,
+        "isolated_escrow": isolated_escrow,
+    });
+    if let Some(parent) = parent_agent_id {
+        req["parent_agent_id"] = Value::String(parent.to_string());
+    }
+    if let Some(limit) = max_actions {
+        req["max_actions"] = Value::from(limit);
+    }
+    if let Some(phase) = initial_phase {
+        req["initial_phase"] = Value::String(phase.to_string());
+    }
+    with_cert_chain(req, cert_chain)
+}
+
+pub(crate) fn build_subagent_list_request(cert_chain: Option<&Value>) -> Value {
+    with_cert_chain(serde_json::json!({ "op": "subagent_list" }), cert_chain)
+}
+
+pub(crate) fn build_subagent_revoke_request(
+    agent_id: &str,
+    reason: Option<&str>,
+    cert_chain: Option<&Value>,
+) -> Value {
+    let mut req = serde_json::json!({
+        "op": "subagent_revoke",
+        "agent_id": agent_id,
+    });
+    if let Some(why) = reason {
+        req["reason"] = Value::String(why.to_string());
+    }
+    with_cert_chain(req, cert_chain)
+}
+
+pub(crate) fn build_scoped_request(
+    agent_id: &str,
+    inner_request: Value,
+) -> Result<Value, ClientError> {
+    if inner_request.get("op").and_then(Value::as_str) == Some("scoped") {
+        return Err(ClientError::GuardError {
+            code: "invalid_request".to_string(),
+            message: "nested Scoped request wrapper is not allowed".to_string(),
+        });
+    }
+    Ok(serde_json::json!({
+        "op": "scoped",
+        "agent_id": agent_id,
+        "request": inner_request,
     }))
 }
 
@@ -638,6 +752,50 @@ impl WardlineClient {
         let wrapped = build_authenticated_request(inner_request, cert_proof)?;
         unwrap_checked(self.pipe_request(&wrapped)?)
     }
+
+    pub fn subagent_spawn(
+        &self,
+        label: &str,
+        parent_agent_id: Option<&str>,
+        max_actions: Option<u64>,
+        initial_phase: Option<&str>,
+        isolated_escrow: bool,
+        cert_chain: Option<&Value>,
+    ) -> Result<Value, ClientError> {
+        unwrap_checked(self.pipe_request(&build_subagent_spawn_request(
+            label,
+            parent_agent_id,
+            max_actions,
+            initial_phase,
+            isolated_escrow,
+            cert_chain,
+        ))?)
+    }
+
+    pub fn subagent_list(&self, cert_chain: Option<&Value>) -> Result<Value, ClientError> {
+        unwrap_checked(self.pipe_request(&build_subagent_list_request(cert_chain))?)
+    }
+
+    pub fn subagent_revoke(
+        &self,
+        agent_id: &str,
+        reason: Option<&str>,
+        cert_chain: Option<&Value>,
+    ) -> Result<Value, ClientError> {
+        unwrap_checked(
+            self.pipe_request(&build_subagent_revoke_request(agent_id, reason, cert_chain))?,
+        )
+    }
+
+    pub fn send_scoped(
+        &self,
+        agent_id: &str,
+        request: impl Serialize,
+    ) -> Result<Value, ClientError> {
+        let inner = serde_json::to_value(request)?;
+        let wrapped = build_scoped_request(agent_id, inner)?;
+        unwrap_checked(self.pipe_request(&wrapped)?)
+    }
 }
 
 #[cfg(test)]
@@ -893,6 +1051,102 @@ mod tests {
     }
 
     #[test]
+    fn subagent_and_scoped_wire_serialization() {
+        let cert = serde_json::json!({"nodes": []});
+
+        let spawn_bare = GuardRequest::SubagentSpawn {
+            label: "worker-a".to_string(),
+            parent_agent_id: None,
+            max_actions: None,
+            initial_phase: None,
+            isolated_escrow: false,
+            cert_chain: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&spawn_bare).unwrap(),
+            build_subagent_spawn_request("worker-a", None, None, None, false, None)
+        );
+        assert_eq!(
+            serde_json::to_value(&spawn_bare).unwrap(),
+            serde_json::json!({
+                "op": "subagent_spawn",
+                "label": "worker-a",
+                "isolated_escrow": false
+            })
+        );
+
+        let spawn_full = GuardRequest::SubagentSpawn {
+            label: "worker-b".to_string(),
+            parent_agent_id: Some("parent-1".to_string()),
+            max_actions: Some(10),
+            initial_phase: Some("run".to_string()),
+            isolated_escrow: true,
+            cert_chain: Some(cert.clone()),
+        };
+        let spawn_full_val = serde_json::to_value(&spawn_full).unwrap();
+        assert_eq!(
+            spawn_full_val,
+            build_subagent_spawn_request(
+                "worker-b",
+                Some("parent-1"),
+                Some(10),
+                Some("run"),
+                true,
+                Some(&cert),
+            )
+        );
+        assert_eq!(
+            serde_json::from_value::<GuardRequest>(spawn_full_val).unwrap(),
+            spawn_full
+        );
+
+        let list_req = GuardRequest::SubagentList {
+            cert_chain: Some(cert.clone()),
+        };
+        assert_eq!(
+            serde_json::to_value(&list_req).unwrap(),
+            build_subagent_list_request(Some(&cert))
+        );
+        assert_eq!(
+            build_subagent_list_request(None),
+            serde_json::json!({"op": "subagent_list"})
+        );
+
+        let revoke_req = GuardRequest::SubagentRevoke {
+            agent_id: "agent-1".to_string(),
+            reason: Some("done".to_string()),
+            cert_chain: Some(cert.clone()),
+        };
+        let revoke_val = serde_json::to_value(&revoke_req).unwrap();
+        assert_eq!(
+            revoke_val,
+            build_subagent_revoke_request("agent-1", Some("done"), Some(&cert))
+        );
+        assert_eq!(
+            serde_json::from_value::<GuardRequest>(revoke_val).unwrap(),
+            revoke_req
+        );
+
+        let scoped_req = GuardRequest::Scoped {
+            agent_id: "agent-1".to_string(),
+            request: Box::new(serde_json::to_value(GuardRequest::ProvenanceStatus).unwrap()),
+        };
+        let scoped_val = serde_json::to_value(&scoped_req).unwrap();
+        assert_eq!(
+            scoped_val,
+            build_scoped_request("agent-1", build_provenance_status_request()).unwrap()
+        );
+        assert_eq!(
+            serde_json::from_value::<GuardRequest>(scoped_val.clone()).unwrap(),
+            scoped_req
+        );
+        assert!(matches!(
+            build_scoped_request("agent-2", scoped_val),
+            Err(ClientError::GuardError { .. })
+        ));
+    }
+
+    #[test]
     fn live_contract_pipe() {
         let Ok(pipe) = std::env::var("WARDLINE_LIVE_TEST_PIPE") else {
             return;
@@ -983,6 +1237,41 @@ mod tests {
         assert!(
             matches!(fetch_err, ClientError::Denied { .. }),
             "expected ClientError::Denied from blocked http_fetch, got: {fetch_err:?}"
+        );
+
+        let spawned = client
+            .subagent_spawn("rust-live-worker", None, Some(10), None, false, None)
+            .expect("subagent_spawn failed");
+        let agent_id = spawned
+            .get("agent_id")
+            .or_else(|| spawned.get("subagent").and_then(|s| s.get("agent_id")))
+            .and_then(Value::as_str)
+            .expect("missing agent_id in subagent_spawn payload")
+            .to_string();
+        assert!(!agent_id.is_empty(), "empty agent_id: {spawned}");
+
+        let listed = client.subagent_list(None).expect("subagent_list failed");
+        assert!(
+            listed.to_string().contains(&agent_id),
+            "spawned subagent {agent_id} missing from subagent_list payload: {listed}"
+        );
+
+        let scoped_prov = client
+            .send_scoped(&agent_id, GuardRequest::ProvenanceStatus)
+            .expect("send_scoped(provenance_status) failed");
+        assert!(
+            scoped_prov.get("session_phase").is_some() || scoped_prov.get("phase").is_some(),
+            "unexpected scoped provenance payload: {scoped_prov}"
+        );
+
+        let _ = client
+            .subagent_revoke(&agent_id, Some("rust contract cleanup"), None)
+            .expect("subagent_revoke failed");
+
+        let post_revoke = client.send_scoped(&agent_id, GuardRequest::ProvenanceStatus);
+        assert!(
+            post_revoke.is_err(),
+            "expected revoked subagent {agent_id} scoped call to fail closed"
         );
     }
 }

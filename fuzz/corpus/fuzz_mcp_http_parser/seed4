@@ -1,0 +1,6 @@
+POST /mcp	bad HTTP/1.1
+Host: 127.0.0.1:8788
+Content-Length: 2
+Content-Length: 4
+
+{}

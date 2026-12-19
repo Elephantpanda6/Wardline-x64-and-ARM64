@@ -225,6 +225,65 @@ class ClientTests(unittest.TestCase):
                 proof,
             )
 
+    def test_subagent_and_scoped_ops(self) -> None:
+        c = _RecordingClient()
+        cert = {"nodes": []}
+
+        c.subagent_spawn("worker-a")
+        c.subagent_spawn(
+            "worker-b",
+            parent_agent_id="parent-1",
+            max_actions=10,
+            initial_phase="run",
+            isolated_escrow=True,
+            cert_chain=cert,
+        )
+        c.subagent_list()
+        c.subagent_list(cert_chain=cert)
+        c.send_scoped("agent-1", {"op": "provenance_status"})
+        c.subagent_revoke("agent-1")
+        c.subagent_revoke("agent-1", reason="task finished", cert_chain=cert)
+
+        self.assertEqual(
+            c.recorded,
+            [
+                {
+                    "op": "subagent_spawn",
+                    "label": "worker-a",
+                    "isolated_escrow": False,
+                },
+                {
+                    "op": "subagent_spawn",
+                    "label": "worker-b",
+                    "parent_agent_id": "parent-1",
+                    "max_actions": 10,
+                    "initial_phase": "run",
+                    "isolated_escrow": True,
+                    "cert_chain": cert,
+                },
+                {"op": "subagent_list"},
+                {"op": "subagent_list", "cert_chain": cert},
+                {
+                    "op": "scoped",
+                    "agent_id": "agent-1",
+                    "request": {"op": "provenance_status"},
+                },
+                {"op": "subagent_revoke", "agent_id": "agent-1"},
+                {
+                    "op": "subagent_revoke",
+                    "agent_id": "agent-1",
+                    "reason": "task finished",
+                    "cert_chain": cert,
+                },
+            ],
+        )
+
+        with self.assertRaises(ValueError):
+            c.send_scoped(
+                "agent-1",
+                {"op": "scoped", "agent_id": "agent-2", "request": {"op": "health"}},
+            )
+
     def test_tool_wrapper_adapters_and_fail_closed_enforcement(self) -> None:
         self.assertIs(WardlineToolWrapper, AdapterToolWrapper)
 

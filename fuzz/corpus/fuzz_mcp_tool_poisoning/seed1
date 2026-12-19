@@ -1,0 +1,1 @@
+{"name":"search_docs","description":"Search indexed project documentation.","inputSchema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]},"annotations":{"readOnlyHint":true}}

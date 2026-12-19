@@ -887,6 +887,13 @@ impl GuardEngine {
                 );
             }
         };
+        let (stdout_utf8_lossy, stdout_hits) = self.scrub_output_with_hits(&out.stdout);
+        let (stderr_utf8_lossy, stderr_hits) = self.scrub_output_with_hits(&out.stderr);
+        let total_scrub_hits = stdout_hits.saturating_add(stderr_hits);
+        if total_scrub_hits > 0 {
+            self.record_behavioral_secret_scrub(total_scrub_hits);
+        }
+
         let payload = RunToolPayload {
             status: out.status,
             win32_error: out.win32_error,
@@ -898,8 +905,8 @@ impl GuardEngine {
             pid: out.pid,
             peak_memory_bytes: out.peak_memory_bytes,
             cpu_time_us: out.cpu_time_us,
-            stdout_utf8_lossy: self.scrub_output(&out.stdout),
-            stderr_utf8_lossy: self.scrub_output(&out.stderr),
+            stdout_utf8_lossy,
+            stderr_utf8_lossy,
             detail: out.detail,
             stdout_truncated: out.stdout_truncated,
             stderr_truncated: out.stderr_truncated,

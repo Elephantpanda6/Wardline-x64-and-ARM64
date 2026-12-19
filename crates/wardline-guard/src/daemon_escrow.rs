@@ -193,6 +193,7 @@ impl GuardEngine {
                 ),
             )
         } else {
+            self.reset_behavioral_guard();
             GuardResponse::Ok {
                 payload: serde_json::to_value(payload).unwrap_or_default(),
             }
@@ -314,6 +315,12 @@ impl GuardEngine {
         &mut self,
         label: Option<String>,
     ) -> Result<EscrowBeginPayload, GuardResponse> {
+        if self.escrow_disallowed_in_scope {
+            return Err(GuardResponse::denied(
+                "subagent was spawned with isolated_escrow=false and cannot open transactional escrow",
+                Some("Spawn subagent with isolated_escrow=true to use transactional escrow.".into()),
+            ));
+        }
         if self.active_escrow.is_some() {
             return Err(GuardResponse::Error {
                 code: "escrow_already_active".into(),
@@ -1253,10 +1260,16 @@ impl GuardEngine {
             }
         };
 
+        let root_phase = self.current_session_phase();
+        let subagents = self
+            .subagents
+            .list_summaries(&self.provenance, root_phase, now);
+        let behavioral_status = self.behavioral_guard.as_mut().map(|bg| bg.check_state(now));
+
         let payload = ConsoleSnapshotPayload {
             distro: arch.distro_tag().to_string(),
             policy_name: self.cfg.policy.manifest.name.clone(),
-            session_phase: self.current_session_phase(),
+            session_phase: root_phase,
             provenance: self.provenance.clone(),
             provenance_digest_hex: self.provenance.digest_hex(),
             active_handles: self.opaque_registry.active_len(),
@@ -1267,6 +1280,8 @@ impl GuardEngine {
             revoked_cert_count: revoked_certs.len(),
             revoked_prefix_count: revoked_prefixes.len(),
             panic_frozen: self.is_panic_frozen(),
+            subagents,
+            behavioral_status,
         };
         GuardResponse::Ok {
             payload: serde_json::to_value(payload).unwrap_or_default(),

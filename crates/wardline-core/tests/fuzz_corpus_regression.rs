@@ -18,10 +18,14 @@ const EXPECTED_CORPUS_TARGETS: &[&str] = &[
     "fuzz_guard_ipc_frame",
     "fuzz_guest_agent_protocol",
     "fuzz_http_destination",
+    "fuzz_mcp_http_parser",
     "fuzz_mcp_jsonrpc",
+    "fuzz_mcp_tool_poisoning",
     "fuzz_path_normalize",
     "fuzz_pe_och_handles",
     "fuzz_policy_toml",
+    "fuzz_secret_detector",
+    "fuzz_sse_parser",
     "fuzz_wal_frames",
 ];
 
@@ -97,14 +101,20 @@ fn exercise_core_parsers(bytes: &[u8]) {
 }
 
 #[test]
-fn all_eleven_fuzz_corpus_directories_exist_with_minimum_seeds() {
+fn all_fifteen_fuzz_corpus_directories_exist_with_minimum_seeds() {
     let root = corpus_root();
     assert!(
         root.is_dir(),
         "expected fuzz/corpus directory at '{}'",
         root.display()
     );
+    assert_eq!(
+        EXPECTED_CORPUS_TARGETS.len(),
+        15,
+        "expected 15 fuzz corpus targets"
+    );
 
+    let mut total_seeds = 0usize;
     for target in EXPECTED_CORPUS_TARGETS {
         let dir = root.join(target);
         assert!(
@@ -114,8 +124,8 @@ fn all_eleven_fuzz_corpus_directories_exist_with_minimum_seeds() {
         );
         let seeds = load_seed_files(&dir);
         assert!(
-            seeds.len() >= 3,
-            "fuzz corpus '{}' must contain at least 3 seeds, found {}",
+            seeds.len() >= 5,
+            "fuzz corpus '{}' must contain at least 5 seeds, found {}",
             target,
             seeds.len()
         );
@@ -125,7 +135,12 @@ fn all_eleven_fuzz_corpus_directories_exist_with_minimum_seeds() {
                 "fuzz corpus seed '{target}/{name}' must not be empty"
             );
         }
+        total_seeds += seeds.len();
     }
+    assert!(
+        total_seeds >= 75,
+        "expected at least 75 total fuzz corpus seeds across 15 targets, found {total_seeds}"
+    );
 }
 
 #[test]
@@ -144,7 +159,7 @@ fn path_normalize_and_pe_och_corpus_seeds_never_panic() {
         }
     }
 
-    // Also sweep all 11 corpus directories through wardline-core parsers for zero-panic coverage.
+    // Also sweep all 15 corpus directories through wardline-core parsers for zero-panic coverage.
     for target in EXPECTED_CORPUS_TARGETS {
         for (_name, bytes) in load_seed_files(&root.join(target)) {
             exercise_core_parsers(&bytes);
