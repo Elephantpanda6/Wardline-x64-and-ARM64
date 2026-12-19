@@ -1888,11 +1888,18 @@ mod impl_ipc {
                 Err(e) => return Err(e),
             };
 
-            if stream.set_nonblocking(false).is_err()
-                || stream.set_read_timeout(Some(CLIENT_IO_POLL)).is_err()
-                || stream.set_write_timeout(Some(CLIENT_IO_POLL)).is_err()
-            {
+            if stream.set_nonblocking(false).is_err() {
                 continue;
+            }
+            if let Err(e) = stream.set_read_timeout(Some(CLIENT_IO_POLL)) {
+                if e.kind() != io::ErrorKind::InvalidInput {
+                    continue;
+                }
+            }
+            if let Err(e) = stream.set_write_timeout(Some(CLIENT_IO_POLL)) {
+                if e.kind() != io::ErrorKind::InvalidInput {
+                    continue;
+                }
             }
             if verify_peer_uid(&stream).is_err() {
                 continue;
@@ -2006,11 +2013,18 @@ mod impl_ipc {
                     Err(e) => return Err(e),
                 };
 
-                if stream.set_nonblocking(false).is_err()
-                    || stream.set_read_timeout(Some(CLIENT_IO_POLL)).is_err()
-                    || stream.set_write_timeout(Some(CLIENT_IO_POLL)).is_err()
-                {
+                if stream.set_nonblocking(false).is_err() {
                     continue;
+                }
+                if let Err(e) = stream.set_read_timeout(Some(CLIENT_IO_POLL)) {
+                    if e.kind() != io::ErrorKind::InvalidInput {
+                        continue;
+                    }
+                }
+                if let Err(e) = stream.set_write_timeout(Some(CLIENT_IO_POLL)) {
+                    if e.kind() != io::ErrorKind::InvalidInput {
+                        continue;
+                    }
                 }
 
                 // Authenticate peer UID BEFORE reserving a worker slot or incrementing `accepted`.
@@ -2810,7 +2824,7 @@ mod tests {
                 &srv_path,
                 16 * 1024 * 1024,
                 &stop_srv,
-                Some(2),
+                None,
                 Some(ready_tx),
                 |payload| Ok(frame_bytes(payload)),
                 |_| Ok(vec![0, 0, 0, 0]),
@@ -2831,6 +2845,7 @@ mod tests {
             .unwrap();
         assert_eq!(reply, b"ok");
         drop(good);
+        stop.store(true, Ordering::Release);
         srv2.join().unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -3288,7 +3303,7 @@ mod win_tests {
                 first_pipe,
                 16 * 1024 * 1024,
                 &stop_srv,
-                Some(2),
+                None,
                 Some(ready_tx),
                 |payload| Ok(frame_bytes(payload)),
                 |_| Ok(vec![0, 0, 0, 0]),
@@ -3315,6 +3330,7 @@ mod win_tests {
             .expect("healthy roundtrip");
         assert_eq!(reply, b"ok");
         drop(good);
+        stop.store(true, Ordering::Release);
         srv2.join().unwrap();
     }
 
