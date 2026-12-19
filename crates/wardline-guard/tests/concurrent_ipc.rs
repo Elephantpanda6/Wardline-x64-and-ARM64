@@ -368,8 +368,12 @@ fn test_1_slow_run_tool_does_not_block_control_plane_requests() {
             let out: RunToolPayload = serde_json::from_value(payload).unwrap();
             assert!(
                 out.stdout_utf8_lossy.contains(&expected_marker),
-                "expected marker '{expected_marker}' in stdout: {:?}",
-                out.stdout_utf8_lossy
+                "expected marker '{expected_marker}' in stdout: {:?} (status={:?}, exit={}, stderr={:?}, detail={:?})",
+                out.stdout_utf8_lossy,
+                out.status,
+                out.exit_code,
+                out.stderr_utf8_lossy,
+                out.detail
             );
         }
         other => panic!("expected Client 1 RunTool Ok, got {other:?}"),
@@ -466,13 +470,21 @@ fn test_2_two_concurrent_run_tools_execute_in_parallel_with_isolated_outputs() {
 
     assert!(
         out_a.stdout_utf8_lossy.contains(&marker_a) && !out_a.stdout_utf8_lossy.contains(&marker_b),
-        "worker A output was not isolated: {:?}",
-        out_a.stdout_utf8_lossy
+        "worker A output was not isolated: {:?} (status={:?}, exit={}, stderr={:?}, detail={:?})",
+        out_a.stdout_utf8_lossy,
+        out_a.status,
+        out_a.exit_code,
+        out_a.stderr_utf8_lossy,
+        out_a.detail
     );
     assert!(
         out_b.stdout_utf8_lossy.contains(&marker_b) && !out_b.stdout_utf8_lossy.contains(&marker_a),
-        "worker B output was not isolated: {:?}",
-        out_b.stdout_utf8_lossy
+        "worker B output was not isolated: {:?} (status={:?}, exit={}, stderr={:?}, detail={:?})",
+        out_b.stdout_utf8_lossy,
+        out_b.status,
+        out_b.exit_code,
+        out_b.stderr_utf8_lossy,
+        out_b.detail
     );
 
     let sum_individual = dur_a + dur_b;

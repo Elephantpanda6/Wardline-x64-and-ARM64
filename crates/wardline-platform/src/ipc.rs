@@ -2094,7 +2094,15 @@ mod impl_ipc {
             let rem = deadline
                 .saturating_duration_since(now)
                 .max(Duration::from_millis(1));
-            stream.set_read_timeout(Some(rem))?;
+            // On macOS (XNU), setsockopt(SO_RCVTIMEO) returns EINVAL on a Unix domain socket
+            // whose peer has already closed, even while unread reply bytes remain in the kernel
+            // receive buffer. Ignore InvalidInput here (connect_with_timeout already set the
+            // socket timeout) so stream.read() drains buffered bytes and reports UnexpectedEof.
+            if let Err(e) = stream.set_read_timeout(Some(rem)) {
+                if e.kind() != io::ErrorKind::InvalidInput {
+                    return Err(e);
+                }
+            }
             let op_start = Instant::now();
             match stream.read(&mut buf[offset..]) {
                 Ok(0) => {
@@ -2159,7 +2167,11 @@ mod impl_ipc {
             let rem = deadline
                 .saturating_duration_since(now)
                 .max(Duration::from_millis(1));
-            stream.set_write_timeout(Some(rem))?;
+            if let Err(e) = stream.set_write_timeout(Some(rem)) {
+                if e.kind() != io::ErrorKind::InvalidInput {
+                    return Err(e);
+                }
+            }
             let op_start = Instant::now();
             match stream.write(&buf[offset..]) {
                 Ok(0) => {

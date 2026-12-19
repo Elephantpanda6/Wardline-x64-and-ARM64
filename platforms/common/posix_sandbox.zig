@@ -433,10 +433,13 @@ fn applyChildRlimits(req: *const common.WlSpawnRequest) void {
             if (c.getrlimit(.NPROC, &cur_nproc) == 0) {
                 // RLIMIT_NPROC is per-UID across the host; enforce strict cap in single-process
                 // mode and a fork-bomb ceiling otherwise (per-sandbox PID caps use cgroup v2).
+                // On macOS desktop/CI sessions, UID 501 routinely runs 250-600+ LaunchAgents/daemons,
+                // so a 256 per-UID cap breaks legitimate fork() in shells/tools.
+                const multi_proc_floor: u64 = if (builtin.os.tag == .macos) 1536 else 256;
                 const desired: c.rlim_t = if (req.single_process_mode != 0)
                     @intCast(req.max_processes)
                 else
-                    @intCast(@max(req.max_processes, 256));
+                    @intCast(@max(@as(u64, req.max_processes), multi_proc_floor));
                 if (cur_nproc.cur > desired) {
                     const nproc_lim = c.rlimit{
                         .cur = desired,
