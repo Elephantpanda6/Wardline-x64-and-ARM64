@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use uuid::Uuid;
-use wardline_approval::{compute_bound_action_digest, ApprovalStore};
+use wardline_approval::ApprovalStore;
 use wardline_cert::{
     chain_budget_constraints, verify_cert_chain_with_revocations, verify_request_proof, CertProof,
     CrlStore, RevocationList, WardCertChain,
@@ -43,7 +43,7 @@ use crate::protocol::{
     SubagentRevokePayload, SubagentSpawnPayload,
 };
 use crate::reload::PolicyReloader;
-use crate::subagents::{SubagentManager, ROOT_AGENT_ID};
+use crate::subagents::{SubagentExecState, SubagentManager, ROOT_AGENT_ID};
 
 pub(crate) fn unix_now_secs() -> u64 {
     SystemTime::now()
@@ -194,15 +194,22 @@ fn cert_scope_allows(
         | GuardRequest::ProvenanceStatus
         | GuardRequest::OpaqueInspect { .. }
         | GuardRequest::EscrowStatus
-        | GuardRequest::EscrowRollback { .. }
-        | GuardRequest::SessionAdvancePhase { .. }
-        | GuardRequest::ConsoleSnapshot { .. }
-        | GuardRequest::CertRevokeList { .. }
-        | GuardRequest::SubagentSpawn { .. }
         | GuardRequest::SubagentList { .. } => Ok(()),
+        GuardRequest::SubagentSpawn { .. } | GuardRequest::SessionAdvancePhase { .. } => {
+            if scopes.is_empty() {
+                Err(
+                    "WardCert has no capability scopes for session or subagent control operation"
+                        .into(),
+                )
+            } else {
+                Ok(())
+            }
+        }
         GuardRequest::ApprovalDecide { .. }
         | GuardRequest::PolicyReload { .. }
-        | GuardRequest::SubagentRevoke { .. } => {
+        | GuardRequest::SubagentRevoke { .. }
+        | GuardRequest::ConsoleSnapshot { .. }
+        | GuardRequest::CertRevokeList { .. } => {
             if scopes
                 .iter()
                 .any(|s| matches!(s, CapabilityScope::OperatorAdmin))
@@ -213,6 +220,30 @@ fn cert_scope_allows(
                     "WardCert lacks required operator:admin scope for operator control operation"
                         .into(),
                 )
+            }
+        }
+        GuardRequest::EscrowRollback { .. } => {
+            if scopes
+                .iter()
+                .any(|s| matches!(s, CapabilityScope::OperatorAdmin))
+            {
+                return Ok(());
+            }
+            let base_norm = anchor_scope_path(".", base_dir)?;
+            let ok = scopes.iter().any(|s| match s {
+                CapabilityScope::FsWrite { root } => anchor_scope_path(root, base_dir)
+                    .map(|r| {
+                        is_host_prefix_match(&r, &base_norm) || is_host_prefix_match(&base_norm, &r)
+                    })
+                    .unwrap_or(false),
+                _ => false,
+            });
+            if ok {
+                Ok(())
+            } else {
+                Err(format!(
+                    "WardCert missing operator:admin or FsWrite scope covering workspace '{base_norm}' for EscrowRollback"
+                ))
             }
         }
         GuardRequest::Scoped {
@@ -401,6 +432,9 @@ fn is_disallowed_scoped_inner(req: &GuardRequest) -> bool {
             | GuardRequest::PolicyReload { .. }
             | GuardRequest::ApprovalDecide { .. }
             | GuardRequest::SubagentRevoke { .. }
+            | GuardRequest::ConsoleSnapshot { .. }
+            | GuardRequest::CertRevokeList { .. }
+            | GuardRequest::SubagentList { .. }
     )
 }
 
@@ -476,8 +510,11 @@ fn is_behavioral_gated_request(req: &GuardRequest) -> bool {
             | GuardRequest::BrokerFileRead { .. }
             | GuardRequest::BrokerFileWrite { .. }
             | GuardRequest::OpaqueMint { .. }
+            | GuardRequest::OpaqueInspect { .. }
             | GuardRequest::EscrowBegin { .. }
             | GuardRequest::EscrowCommit { .. }
+            | GuardRequest::EscrowRollback { .. }
+            | GuardRequest::SessionAdvancePhase { .. }
             | GuardRequest::SubagentSpawn { .. }
             | GuardRequest::Scoped { .. }
     )
@@ -499,29 +536,67 @@ fn is_operator_control_request(req: &GuardRequest) -> bool {
     )
 }
 
+fn normalize_denied_host(host: &str) -> String {
+    host.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
 fn action_key_and_host(req: &GuardRequest) -> (String, Option<String>) {
     match req {
-        GuardRequest::RunTool { executable, .. } => (format!("exec:{executable}"), None),
-        GuardRequest::HttpFetch { method, url, .. } => {
-            let host = parse_canonical_destination(url)
-                .ok()
-                .map(|(_, h, _, _)| h)
-                .or_else(|| {
-                    url::Url::parse(url)
-                        .ok()
-                        .and_then(|u| u.host_str().map(ToOwned::to_owned))
-                });
-            (format!("net:{method:?}:{url}"), host)
+        GuardRequest::RunTool { executable, .. } => {
+            let norm_exe = executable.trim().to_ascii_lowercase();
+            (format!("exec:{norm_exe}"), None)
         }
-        GuardRequest::BrokerFileRead { path, .. } => (format!("fs_read:{path}"), None),
-        GuardRequest::BrokerFileWrite { path, .. } => (format!("fs_write:{path}"), None),
+        GuardRequest::HttpFetch { method, url, .. } => {
+            if let Ok((scheme, host, port, path)) = parse_canonical_destination(url) {
+                let norm_host = normalize_denied_host(&host);
+                let norm_path = path.to_ascii_lowercase();
+                let host_opt = (!norm_host.is_empty()).then_some(norm_host.clone());
+                (
+                    format!("net:{method:?}:{scheme}://{norm_host}:{port}{norm_path}"),
+                    host_opt,
+                )
+            } else {
+                let parsed = url::Url::parse(url.trim()).ok();
+                let host = parsed
+                    .as_ref()
+                    .and_then(|u| u.host_str())
+                    .map(normalize_denied_host)
+                    .filter(|h| !h.is_empty());
+                let stripped = url
+                    .trim()
+                    .split(['?', '#'])
+                    .next()
+                    .unwrap_or(url.trim())
+                    .to_ascii_lowercase();
+                (format!("net:{method:?}:{stripped}"), host)
+            }
+        }
+        GuardRequest::BrokerFileRead { path, .. } => {
+            let norm = normalize_host_lexical_path(path.trim())
+                .unwrap_or_else(|_| path.trim().to_string())
+                .to_ascii_lowercase();
+            (format!("fs_read:{norm}"), None)
+        }
+        GuardRequest::BrokerFileWrite { path, .. } => {
+            let norm = normalize_host_lexical_path(path.trim())
+                .unwrap_or_else(|_| path.trim().to_string())
+                .to_ascii_lowercase();
+            (format!("fs_write:{norm}"), None)
+        }
         GuardRequest::OpaqueMint { .. } => ("opaque_mint".into(), None),
         GuardRequest::OpaqueInspect { handle } => (format!("opaque_inspect:{handle}"), None),
         GuardRequest::EscrowBegin { .. } => ("escrow_begin".into(), None),
         GuardRequest::EscrowCommit { .. } => ("escrow_commit".into(), None),
         GuardRequest::EscrowRollback { .. } => ("escrow_rollback".into(), None),
         GuardRequest::SessionAdvancePhase { .. } => ("session_advance_phase".into(), None),
-        GuardRequest::SubagentSpawn { label, .. } => (format!("subagent_spawn:{label}"), None),
+        GuardRequest::SubagentSpawn { label, .. } => (
+            format!("subagent_spawn:{}", label.trim().to_ascii_lowercase()),
+            None,
+        ),
         GuardRequest::SubagentRevoke { agent_id, .. } => {
             (format!("subagent_revoke:{agent_id}"), None)
         }
@@ -561,21 +636,140 @@ fn request_approval_ticket_slot(req: &mut GuardRequest) -> Option<&mut Option<Uu
     }
 }
 
-fn count_marker_occurrences(bytes: &[u8], marker: &[u8]) -> usize {
-    if marker.is_empty() || bytes.len() < marker.len() {
-        return 0;
+fn strip_ticket_and_cert_for_anomaly_digest(req: &mut GuardRequest) {
+    match req {
+        GuardRequest::RunTool {
+            cert_chain,
+            approval_ticket_id,
+            ..
+        }
+        | GuardRequest::HttpFetch {
+            cert_chain,
+            approval_ticket_id,
+            ..
+        }
+        | GuardRequest::BrokerFileWrite {
+            cert_chain,
+            approval_ticket_id,
+            ..
+        }
+        | GuardRequest::EscrowCommit {
+            cert_chain,
+            approval_ticket_id,
+        } => {
+            *cert_chain = None;
+            *approval_ticket_id = None;
+        }
+        GuardRequest::BrokerFileRead { cert_chain, .. }
+        | GuardRequest::OpaqueMint { cert_chain, .. }
+        | GuardRequest::EscrowBegin { cert_chain, .. }
+        | GuardRequest::EscrowRollback { cert_chain }
+        | GuardRequest::SessionAdvancePhase { cert_chain, .. }
+        | GuardRequest::PolicyReload { cert_chain }
+        | GuardRequest::ConsoleSnapshot { cert_chain }
+        | GuardRequest::ApprovalDecide { cert_chain, .. }
+        | GuardRequest::CertRevokeList { cert_chain }
+        | GuardRequest::SubagentSpawn { cert_chain, .. }
+        | GuardRequest::SubagentList { cert_chain }
+        | GuardRequest::SubagentRevoke { cert_chain, .. } => {
+            *cert_chain = None;
+        }
+        GuardRequest::Scoped { request, .. } | GuardRequest::Authenticated { request, .. } => {
+            strip_ticket_and_cert_for_anomaly_digest(request);
+        }
+        GuardRequest::Health
+        | GuardRequest::CapabilityLearn
+        | GuardRequest::ProvenanceStatus
+        | GuardRequest::OpaqueInspect { .. }
+        | GuardRequest::EscrowStatus => {}
     }
-    let mut count = 0usize;
-    let mut i = 0usize;
-    while i + marker.len() <= bytes.len() {
-        if &bytes[i..i + marker.len()] == marker {
-            count = count.saturating_add(1);
-            i += marker.len();
-        } else {
-            i += 1;
+}
+
+enum BehavioralGateOutcome {
+    Allow {
+        pending_clear_on_approval: Option<([u8; 32], u64)>,
+    },
+    Block(GuardResponse),
+}
+
+const ANOMALY_ESCALATION_DIGEST_DOMAIN: &[u8] = b"wardline.anomaly.escalate.v1\0";
+const MAX_CLEARED_ANOMALY_DIGESTS: usize = 256;
+
+struct ScopedStateGuard<'a> {
+    engine: &'a mut GuardEngine,
+    agent_id: String,
+    saved_session_state: Option<SessionState>,
+    saved_provenance: Option<ProvenanceLabel>,
+    saved_opaque_registry: Option<OpaqueHandleRegistry>,
+    saved_active_escrow: Option<ActiveEscrow>,
+    prev_escrow_disallowed: bool,
+}
+
+impl<'a> ScopedStateGuard<'a> {
+    fn enter(
+        engine: &'a mut GuardEngine,
+        agent_id: String,
+        sub_state: SubagentExecState,
+        isolated_escrow: bool,
+    ) -> Self {
+        let saved_session_state = engine.cfg.session_state.take();
+        engine.cfg.session_state = Some(sub_state.session_state);
+        let saved_provenance = Some(std::mem::replace(
+            &mut engine.provenance,
+            sub_state.provenance,
+        ));
+        let saved_opaque_registry = Some(std::mem::replace(
+            &mut engine.opaque_registry,
+            sub_state.opaque_registry,
+        ));
+        let saved_active_escrow =
+            std::mem::replace(&mut engine.active_escrow, sub_state.active_escrow);
+        let prev_escrow_disallowed = engine.escrow_disallowed_in_scope;
+        engine.escrow_disallowed_in_scope = !isolated_escrow;
+        Self {
+            engine,
+            agent_id,
+            saved_session_state,
+            saved_provenance,
+            saved_opaque_registry,
+            saved_active_escrow,
+            prev_escrow_disallowed,
         }
     }
-    count
+}
+
+impl Drop for ScopedStateGuard<'_> {
+    fn drop(&mut self) {
+        self.engine.escrow_disallowed_in_scope = self.prev_escrow_disallowed;
+        let sub_active_escrow = std::mem::replace(
+            &mut self.engine.active_escrow,
+            self.saved_active_escrow.take(),
+        );
+        let sub_opaque_registry = match self.saved_opaque_registry.take() {
+            Some(root_reg) => std::mem::replace(&mut self.engine.opaque_registry, root_reg),
+            None => return,
+        };
+        let sub_provenance = match self.saved_provenance.take() {
+            Some(root_prov) => std::mem::replace(&mut self.engine.provenance, root_prov),
+            None => return,
+        };
+        let sub_session_state = self
+            .engine
+            .cfg
+            .session_state
+            .take()
+            .unwrap_or_else(|| SessionState::new(SessionPhase::Run));
+        self.engine.cfg.session_state = self.saved_session_state.take();
+        self.engine.subagents.restore_exec_state(
+            &self.agent_id,
+            SubagentExecState {
+                session_state: sub_session_state,
+                provenance: sub_provenance,
+                opaque_registry: sub_opaque_registry,
+                active_escrow: sub_active_escrow,
+            },
+        );
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -621,6 +815,7 @@ pub struct GuardEngine {
     pub(crate) seen_pop_nonces: HashMap<(Uuid, [u8; 16]), u64>,
     pub(crate) subagents: SubagentManager,
     pub(crate) behavioral_guard: Option<BehavioralGuard>,
+    pub(crate) cleared_anomaly_digests: HashMap<[u8; 32], u64>,
     pub(crate) redact_unregistered_secrets: bool,
     pub(crate) escrow_disallowed_in_scope: bool,
 }
@@ -666,6 +861,7 @@ impl GuardEngine {
             seen_pop_nonces: HashMap::new(),
             subagents: SubagentManager::new(),
             behavioral_guard: None,
+            cleared_anomaly_digests: HashMap::new(),
             redact_unregistered_secrets: true,
             escrow_disallowed_in_scope: false,
         };
@@ -718,6 +914,7 @@ impl GuardEngine {
         if let Some(ref mut bg) = self.behavioral_guard {
             bg.reset();
         }
+        self.cleared_anomaly_digests.clear();
     }
 
     /// Explicitly opt-in to allowing unauthenticated IPC `ApprovalDecide` requests when no
@@ -902,11 +1099,7 @@ impl GuardEngine {
                     let mut scrubber = StreamingScrubber::from_secret_bytes(all);
                     let mut scrubbed = scrubber.push_chunk(raw);
                     scrubbed.extend_from_slice(&scrubber.finish());
-                    if scrubbed != raw {
-                        let before = count_marker_occurrences(raw, b"[WARDLINE_REDACTED:");
-                        let after = count_marker_occurrences(&scrubbed, b"[WARDLINE_REDACTED:");
-                        vault_hits = after.saturating_sub(before).max(1);
-                    }
+                    vault_hits = scrubber.scrubbed_hits();
                     scrubbed
                 }
                 Err(_) => return ("[WARDLINE:OUTPUT_REDACTED_VAULT_ERROR]".to_string(), 1),
@@ -994,18 +1187,74 @@ impl GuardEngine {
         }
     }
 
+    fn compute_anomaly_escalation_digest(
+        &self,
+        req: &GuardRequest,
+        policy_name: &str,
+        scope_key: &str,
+    ) -> Result<[u8; 32], String> {
+        let mut normalized = req.clone();
+        strip_ticket_and_cert_for_anomaly_digest(&mut normalized);
+        let mut cbor_bytes = Vec::with_capacity(256);
+        ciborium::into_writer(&normalized, &mut cbor_bytes)
+            .map_err(|e| format!("CBOR anomaly digest encode error: {e}"))?;
+
+        let escrow_diff_digest: Option<String> = match req {
+            GuardRequest::EscrowCommit { .. } => match self.active_escrow.as_ref() {
+                Some(escrow) => {
+                    let diff = escrow.shadow.diff().map_err(|e| e.to_string())?;
+                    Some(format!("{}:{}", escrow.tx_id, diff.diff_digest_hex))
+                }
+                None => None,
+            },
+            GuardRequest::Scoped { agent_id, request }
+                if matches!(**request, GuardRequest::EscrowCommit { .. }) =>
+            {
+                self.subagents.active_escrow_diff_digest_hex(agent_id)?
+            }
+            _ => None,
+        };
+
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(ANOMALY_ESCALATION_DIGEST_DOMAIN);
+        hasher.update(&(policy_name.len() as u64).to_le_bytes());
+        hasher.update(policy_name.as_bytes());
+        hasher.update(&(scope_key.len() as u64).to_le_bytes());
+        hasher.update(scope_key.as_bytes());
+        hasher.update(&(cbor_bytes.len() as u64).to_le_bytes());
+        hasher.update(&cbor_bytes);
+        match escrow_diff_digest {
+            Some(ref d) => {
+                hasher.update(&[1u8]);
+                hasher.update(&(d.len() as u64).to_le_bytes());
+                hasher.update(d.as_bytes());
+            }
+            None => {
+                hasher.update(&[0u8]);
+            }
+        }
+        Ok(*hasher.finalize().as_bytes())
+    }
+
     fn check_behavioral_gate(
         &mut self,
         req: &mut GuardRequest,
         action_key: &str,
-    ) -> Option<GuardResponse> {
+    ) -> BehavioralGateOutcome {
         let now = unix_now_secs();
-        let status = {
-            let bg = self.behavioral_guard.as_mut()?;
-            bg.check_state(now)
+        self.cleared_anomaly_digests.retain(|_, exp| *exp >= now);
+        let status = match self.behavioral_guard.as_mut() {
+            Some(bg) => bg.check_state(now),
+            None => {
+                return BehavioralGateOutcome::Allow {
+                    pending_clear_on_approval: None,
+                };
+            }
         };
         if !status.tripped {
-            return None;
+            return BehavioralGateOutcome::Allow {
+                pending_clear_on_approval: None,
+            };
         }
         let reason_detail = status
             .reason
@@ -1015,15 +1264,15 @@ impl GuardEngine {
         let cooldown_until = status.cooldown_until_unix_s.unwrap_or(now);
 
         match status.action.unwrap_or(AnomalyAction::Lockdown) {
-            AnomalyAction::Lockdown => Some(GuardResponse::denied(
+            AnomalyAction::Lockdown => BehavioralGateOutcome::Block(GuardResponse::denied(
                 format!("behavioral anomaly circuit breaker tripped (lockdown): {reason_detail}"),
                 Some(format!(
                     "Session locked down until unix timestamp {cooldown_until}; operator may reload policy or reset guard."
                 )),
             )),
             AnomalyAction::EscalateToApproval => {
-                let Some(ref store) = self.cfg.approvals else {
-                    return Some(GuardResponse::denied(
+                if self.cfg.approvals.is_none() {
+                    return BehavioralGateOutcome::Block(GuardResponse::denied(
                         format!(
                             "behavioral anomaly circuit breaker tripped (escalate_to_approval) without active ApprovalStore: {reason_detail}"
                         ),
@@ -1032,40 +1281,65 @@ impl GuardEngine {
                                 .into(),
                         ),
                     ));
-                };
+                }
+
+                // Fail closed on ticketless operations instead of minting unredeemable tickets.
+                if request_approval_ticket_slot(req).is_none() {
+                    return BehavioralGateOutcome::Block(GuardResponse::denied(
+                        format!(
+                            "behavioral anomaly circuit breaker tripped (escalate_to_approval): operation cannot carry an approval ticket during escalation cooldown ({reason_detail})"
+                        ),
+                        Some(format!(
+                            "Wait for cooldown expiry (unix timestamp {cooldown_until}) or ask an operator to reset the behavioral guard."
+                        )),
+                    ));
+                }
+
                 let policy_name = self.cfg.policy.manifest.name.clone();
                 let ttl = self.cfg.policy.manifest.approvals.default_ttl_secs;
                 let scope_key = format!("anomaly:{action_key}");
-                let synthetic = ActionRequest::ProcessExec {
-                    executable: "__behavioral_anomaly__".into(),
-                    args: vec![action_key.to_string()],
-                };
-                let digest = match compute_bound_action_digest(
-                    &synthetic,
-                    &policy_name,
-                    &scope_key,
-                    b"behavioral_anomaly",
-                ) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        return Some(GuardResponse::Error {
-                            code: "digest_error".into(),
-                            message: e.to_string(),
-                        });
-                    }
-                };
+                let digest =
+                    match self.compute_anomaly_escalation_digest(req, &policy_name, &scope_key) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            return BehavioralGateOutcome::Block(GuardResponse::denied(
+                                format!(
+                                    "behavioral anomaly escalation digest failed (fail-closed): {e}"
+                                ),
+                                None,
+                            ));
+                        }
+                    };
+
+                // Single-use bypass for retries carrying a downstream policy/taint approval ticket
+                // after this exact normalized request already cleared the anomaly escalation gate.
+                let has_ticket = request_approval_ticket_slot(req).is_some_and(|s| s.is_some());
+                if has_ticket && self.cleared_anomaly_digests.remove(&digest).is_some() {
+                    return BehavioralGateOutcome::Allow {
+                        pending_clear_on_approval: None,
+                    };
+                }
+
+                let store = self
+                    .cfg
+                    .approvals
+                    .as_ref()
+                    .expect("approvals store checked above");
+
                 if let Some(slot) = request_approval_ticket_slot(req) {
                     if let Some(tid) = *slot {
                         match store.consume(tid, digest, now) {
                             Ok(_) => {
                                 *slot = None;
-                                return None;
+                                return BehavioralGateOutcome::Allow {
+                                    pending_clear_on_approval: Some((digest, cooldown_until)),
+                                };
                             }
                             Err(e) => {
-                                return Some(GuardResponse::denied(
+                                return BehavioralGateOutcome::Block(GuardResponse::denied(
                                     format!("behavioral anomaly escalation approval invalid: {e}"),
                                     Some(
-                                        "Obtain a fresh operator approval ticket or wait for cooldown expiry."
+                                        "Obtain a fresh operator approval ticket for this exact action or wait for cooldown expiry."
                                             .into(),
                                     ),
                                 ));
@@ -1077,13 +1351,13 @@ impl GuardEngine {
                     "behavioral anomaly circuit breaker tripped (escalate_to_approval): {reason_detail}"
                 );
                 match store.submit_request(digest, &scope_key, &reason, now, ttl) {
-                    Ok(ticket) => Some(GuardResponse::ApprovalRequired {
+                    Ok(ticket) => BehavioralGateOutcome::Block(GuardResponse::ApprovalRequired {
                         ticket_id: ticket.ticket_id,
                         action_digest_hex: ticket.action_digest_hex,
                         scope_key,
                         reason,
                     }),
-                    Err(e) => Some(GuardResponse::Error {
+                    Err(e) => BehavioralGateOutcome::Block(GuardResponse::Error {
                         code: "approval_store_error".into(),
                         message: e.to_string(),
                     }),
@@ -1362,11 +1636,16 @@ impl GuardEngine {
         };
 
         // Sliding-window behavioral circuit breaker gate before action requests.
-        if behavioral_gated {
-            if let Some(gate_resp) = self.check_behavioral_gate(&mut req, &action_key) {
-                return gate_resp;
+        let pending_clear_on_approval = if behavioral_gated {
+            match self.check_behavioral_gate(&mut req, &action_key) {
+                BehavioralGateOutcome::Allow {
+                    pending_clear_on_approval,
+                } => pending_clear_on_approval,
+                BehavioralGateOutcome::Block(gate_resp) => return gate_resp,
             }
-        }
+        } else {
+            None
+        };
 
         let resp = match req {
             GuardRequest::SubagentSpawn {
@@ -1393,6 +1672,22 @@ impl GuardEngine {
             }
             other => self.dispatch_inner_request(other, verified_cert.as_ref()),
         };
+
+        if let Some((cleared_digest, exp)) = pending_clear_on_approval {
+            if matches!(resp, GuardResponse::ApprovalRequired { .. }) {
+                if self.cleared_anomaly_digests.len() >= MAX_CLEARED_ANOMALY_DIGESTS {
+                    if let Some(oldest_key) = self
+                        .cleared_anomaly_digests
+                        .iter()
+                        .min_by_key(|(_, &ts)| ts)
+                        .map(|(k, _)| *k)
+                    {
+                        self.cleared_anomaly_digests.remove(&oldest_key);
+                    }
+                }
+                self.cleared_anomaly_digests.insert(cleared_digest, exp);
+            }
+        }
 
         if matches!(resp, GuardResponse::Denied { .. }) && !operator_control {
             self.record_behavioral_deny(&action_key, denied_host.as_deref());
@@ -1611,6 +1906,55 @@ impl GuardEngine {
             );
         }
 
+        // Prevent subagents from bypassing an active root escrow by writing/executing directly on
+        // the live host workspace while the root session is staged inside a shadow workspace.
+        let root_escrow_active = self.active_escrow.is_some();
+        if root_escrow_active
+            && matches!(
+                inner,
+                GuardRequest::BrokerFileWrite { .. } | GuardRequest::RunTool { .. }
+            )
+        {
+            if !isolated_escrow {
+                let reason =
+                    "cannot perform workspace write/exec in non-isolated subagent while root escrow is active"
+                        .to_string();
+                self.log_event(AuditEvent::PolicyDecision {
+                    action: format!("scoped:{agent_id}:root_escrow_guard"),
+                    decision: "deny".into(),
+                    reason: reason.clone(),
+                    rule_id: Some("subagent.root_escrow_active".into()),
+                    cert_id: verified_cert.map(|c| c.leaf_cert_id.to_string()),
+                });
+                return GuardResponse::denied(
+                    reason,
+                    Some(
+                        "Commit/rollback root escrow or use an isolated_escrow=true subagent with its own active escrow."
+                            .into(),
+                    ),
+                );
+            }
+            if !self.subagents.has_active_escrow(&agent_id) {
+                let reason =
+                    "root escrow is active; call escrow_begin inside this isolated subagent before writing or executing"
+                        .to_string();
+                self.log_event(AuditEvent::PolicyDecision {
+                    action: format!("scoped:{agent_id}:root_escrow_guard"),
+                    decision: "deny".into(),
+                    reason: reason.clone(),
+                    rule_id: Some("subagent.root_escrow_active".into()),
+                    cert_id: verified_cert.map(|c| c.leaf_cert_id.to_string()),
+                });
+                return GuardResponse::denied(
+                    reason,
+                    Some(
+                        "Invoke EscrowBegin inside this isolated subagent before performing workspace writes or tool execution."
+                            .into(),
+                    ),
+                );
+            }
+        }
+
         let billable = matches!(
             inner,
             GuardRequest::RunTool { .. }
@@ -1620,6 +1964,7 @@ impl GuardEngine {
                 | GuardRequest::OpaqueMint { .. }
                 | GuardRequest::EscrowBegin { .. }
                 | GuardRequest::EscrowCommit { .. }
+                | GuardRequest::SubagentSpawn { .. }
         );
         if billable {
             if let Err(reason) = self.subagents.check_and_charge_action(&agent_id) {
@@ -1650,15 +1995,20 @@ impl GuardEngine {
                 isolated_escrow: child_isolated_escrow,
                 ..
             } => {
-                if parent_agent_id
-                    .as_deref()
-                    .map(str::trim)
-                    .is_some_and(|p| !p.is_empty() && p != agent_id)
-                {
-                    return GuardResponse::denied(
-                        "scoped subagent may only spawn children under its own agent_id",
-                        None,
-                    );
+                if let Some(ref p) = parent_agent_id {
+                    let trimmed = p.trim();
+                    if trimmed.is_empty() {
+                        return GuardResponse::denied(
+                            "parent_agent_id must not be empty or whitespace-only",
+                            None,
+                        );
+                    }
+                    if trimmed != agent_id {
+                        return GuardResponse::denied(
+                            "scoped subagent may only spawn children under its own agent_id",
+                            None,
+                        );
+                    }
                 }
                 self.handle_subagent_spawn(
                     label,
@@ -1669,41 +2019,17 @@ impl GuardEngine {
                     verified_cert,
                 )
             }
-            GuardRequest::SubagentList { .. } => self.handle_subagent_list(),
-            other @ (GuardRequest::Health
-            | GuardRequest::CapabilityLearn
-            | GuardRequest::ConsoleSnapshot { .. }
-            | GuardRequest::CertRevokeList { .. }) => {
+            other @ (GuardRequest::Health | GuardRequest::CapabilityLearn) => {
                 self.dispatch_inner_request(other, verified_cert)
             }
             other => {
-                let mut sub_state = match self.subagents.take_exec_state(&agent_id) {
+                let sub_state = match self.subagents.take_exec_state(&agent_id) {
                     Ok(s) => s,
                     Err(reason) => return GuardResponse::denied(reason, None),
                 };
-
-                let saved_session_state = self.cfg.session_state.take();
-                self.cfg.session_state = Some(sub_state.session_state);
-                std::mem::swap(&mut self.provenance, &mut sub_state.provenance);
-                std::mem::swap(&mut self.opaque_registry, &mut sub_state.opaque_registry);
-                std::mem::swap(&mut self.active_escrow, &mut sub_state.active_escrow);
-                let prev_escrow_disallowed = self.escrow_disallowed_in_scope;
-                self.escrow_disallowed_in_scope = !isolated_escrow;
-
-                let resp = self.dispatch_inner_request(other, verified_cert);
-
-                self.escrow_disallowed_in_scope = prev_escrow_disallowed;
-                std::mem::swap(&mut self.active_escrow, &mut sub_state.active_escrow);
-                std::mem::swap(&mut self.opaque_registry, &mut sub_state.opaque_registry);
-                std::mem::swap(&mut self.provenance, &mut sub_state.provenance);
-                sub_state.session_state = self
-                    .cfg
-                    .session_state
-                    .take()
-                    .unwrap_or_else(|| SessionState::new(SessionPhase::Run));
-                self.cfg.session_state = saved_session_state;
-                self.subagents.restore_exec_state(&agent_id, sub_state);
-
+                let guard = ScopedStateGuard::enter(self, agent_id, sub_state, isolated_escrow);
+                let resp = guard.engine.dispatch_inner_request(other, verified_cert);
+                drop(guard);
                 resp
             }
         }
@@ -1799,7 +2125,7 @@ impl GuardEngine {
                 approval_ticket_id, ..
             } => self.handle_escrow_commit(approval_ticket_id, verified_cert),
             GuardRequest::EscrowRollback { .. } => self.handle_escrow_rollback(),
-            GuardRequest::PolicyReload { .. } => self.handle_policy_reload(),
+            GuardRequest::PolicyReload { .. } => self.handle_policy_reload(verified_cert),
             GuardRequest::ConsoleSnapshot { .. } => self.handle_console_snapshot(),
             GuardRequest::ApprovalDecide {
                 ticket_id,
@@ -2006,6 +2332,56 @@ impl GuardEngine {
                         payload: serde_json::to_value(payload).unwrap_or_default(),
                     }
                 } else {
+                    let mut total_hits = 0usize;
+                    let mut scrubbed: Vec<u8> = if let Some(ref vault) = self.cfg.vault {
+                        match vault.all_secrets_for_scrubbing() {
+                            Ok(all) => {
+                                let mut scrubber = StreamingScrubber::from_secret_bytes(all);
+                                let mut out = scrubber.push_chunk(&res.bytes);
+                                out.extend_from_slice(&scrubber.finish());
+                                total_hits = total_hits.saturating_add(scrubber.scrubbed_hits());
+                                out
+                            }
+                            Err(e) => {
+                                let msg = format!(
+                                    "vault secret scrubbing unavailable (fail-closed): {e}"
+                                );
+                                self.record_outcome(
+                                    action_id,
+                                    &act,
+                                    "deny",
+                                    &msg,
+                                    None,
+                                    Some("vault.scrub_error"),
+                                    verified_cert,
+                                );
+                                self.log_event(AuditEvent::PolicyDecision {
+                                    action: format!("fs_read:{}", res.canonical_path),
+                                    decision: "deny".into(),
+                                    reason: msg.clone(),
+                                    rule_id: Some("vault.scrub_error".into()),
+                                    cert_id,
+                                });
+                                return GuardResponse::denied(msg, None);
+                            }
+                        }
+                    } else {
+                        res.bytes
+                    };
+
+                    if self.redact_unregistered_secrets && !scrubbed.contains(&0u8) {
+                        let (pattern_scrubbed, findings) =
+                            wardline_vault::redact_detected_secrets(&scrubbed);
+                        if !findings.is_empty() {
+                            scrubbed = pattern_scrubbed;
+                            total_hits = total_hits.saturating_add(findings.len());
+                        }
+                    }
+
+                    if total_hits > 0 {
+                        self.record_behavioral_secret_scrub(total_hits);
+                    }
+
                     self.record_outcome(
                         action_id,
                         &act,
@@ -2024,8 +2400,8 @@ impl GuardEngine {
                     });
                     let payload = FileReadPayload {
                         canonical_path: res.canonical_path,
-                        content_b64: B64.encode(&res.bytes),
-                        bytes_read: res.bytes.len(),
+                        content_b64: B64.encode(&scrubbed),
+                        bytes_read: scrubbed.len(),
                         truncated: res.truncated,
                         opaque_handle: None,
                         provenance_digest_hex: prov_digest,

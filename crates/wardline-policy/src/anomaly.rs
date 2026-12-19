@@ -160,6 +160,45 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     s[..end].to_string()
 }
 
+fn normalize_action_key(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_EVENT_STRING_BYTES));
+    let mut prev_ws = false;
+    for ch in raw.trim().chars() {
+        let next = if ch.is_ascii_whitespace() {
+            if prev_ws {
+                continue;
+            }
+            prev_ws = true;
+            ' '
+        } else {
+            prev_ws = false;
+            ch.to_ascii_lowercase()
+        };
+        if out.len() + next.len_utf8() > MAX_EVENT_STRING_BYTES {
+            break;
+        }
+        out.push(next);
+    }
+    out
+}
+
+fn normalize_denied_host(host: &str) -> Option<String> {
+    let clean = host
+        .trim()
+        .trim_end_matches('.')
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(truncate_utf8(&clean, MAX_EVENT_STRING_BYTES))
+    }
+}
+
 /// Bounded sliding-window behavioral circuit breaker.
 #[derive(Debug, Clone)]
 pub struct BehavioralGuard {
@@ -209,11 +248,8 @@ impl BehavioralGuard {
         denied_host: Option<&str>,
     ) -> BehavioralStatus {
         self.update_clock_and_prune(now_unix_s);
-        let key = truncate_utf8(action_key, MAX_EVENT_STRING_BYTES);
-        let norm_host = denied_host
-            .map(|h| h.trim().to_ascii_lowercase())
-            .filter(|h| !h.is_empty())
-            .map(|h| truncate_utf8(&h, MAX_EVENT_STRING_BYTES));
+        let key = normalize_action_key(action_key);
+        let norm_host = denied_host.and_then(normalize_denied_host);
 
         self.push_event(BehavioralEvent {
             timestamp_unix_s: now_unix_s,

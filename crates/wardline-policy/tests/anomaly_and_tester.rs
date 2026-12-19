@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use wardline_core::NetMethod;
+use wardline_policy::tester::{MAX_ARGS_PER_CASE, MAX_SUITE_BYTES};
 use wardline_policy::{
     parse_test_suite_toml, run_policy_test_suite, AnomalyAction, AnomalyTripReason,
     BehavioralConfig, BehavioralGuard, BehavioralStatus, CompiledPolicy, ExpectedDecision,
@@ -691,4 +692,214 @@ fn run_policy_test_suite_reports_decision_rule_reason_and_invalid_case_failures(
     assert!(rendered.contains("[FAIL] rule-id-mismatch"));
     assert!(rendered.contains("[FAIL] reason-mismatch"));
     assert!(rendered.contains("[FAIL] invalid-missing-executable"));
+}
+
+#[test]
+fn behavioral_guard_normalizes_action_key_and_denied_host_variants() {
+    // 1. action_key normalization: trimming, internal whitespace collapse, and ASCII lowercasing
+    // prevent bypassing IdenticalDenyLoop via casing/spacing variations.
+    let mut loop_guard = BehavioralGuard::new(BehavioralConfig::default());
+    assert!(!loop_guard.record_deny(100, "exec:curl -s", None).tripped);
+    assert!(
+        !loop_guard
+            .record_deny(101, "  EXEC:CURL   -S  ", None)
+            .tripped
+    );
+    assert!(!loop_guard.record_deny(102, "Exec:Curl\t-s", None).tripped);
+    let tripped = loop_guard.record_deny(103, "exec:curl\n-S", None);
+    assert!(tripped.tripped);
+    assert_eq!(
+        tripped.reason,
+        Some(AnomalyTripReason::IdenticalDenyLoop {
+            action_key: "exec:curl -s".to_string(),
+            count: 4,
+            limit: 4,
+        })
+    );
+
+    // 2. denied_host normalization: `[::1]` == `::1` and `EVIL.COM.` == `evil.com`
+    // must count as the same host rather than inflating HostSpray or bypassing dedup.
+    let mut host_guard = BehavioralGuard::new(BehavioralConfig {
+        max_distinct_denied_hosts_in_window: 3,
+        max_denies_in_window: 20,
+        ..BehavioralConfig::default()
+    });
+    let samples = [
+        ("net:1", "evil.com"),
+        ("net:2", "EVIL.COM."),
+        ("net:3", "  Evil.Com.. "),
+        ("net:4", "[::1]"),
+        ("net:5", "::1"),
+        ("net:6", " [::1]. "),
+    ];
+    for (idx, (key, host)) in samples.iter().enumerate() {
+        let st = host_guard.record_deny(200 + idx as u64, key, Some(host));
+        assert!(
+            !st.tripped,
+            "only 2 distinct normalized hosts so far (idx={idx})"
+        );
+    }
+    let spray = host_guard.record_deny(210, "net:7", Some("third.example."));
+    assert!(spray.tripped);
+    assert_eq!(
+        spray.reason,
+        Some(AnomalyTripReason::HostSpray {
+            distinct_hosts: 3,
+            limit: 3,
+        })
+    );
+}
+
+#[test]
+fn policy_tester_rejects_unknown_fields_empty_matchers_cross_kind_bounds_and_empty_reports() {
+    // 1. deny_unknown_fields catches typos on both suite and case structs.
+    assert!(matches!(
+        parse_test_suite_toml(
+            r#"
+suite_typo = "oops"
+[[case]]
+name = "ok"
+kind = "exec"
+executable = "git"
+expected = "allow"
+"#
+        ),
+        Err(PolicyError::Toml(_))
+    ));
+    assert!(matches!(
+        parse_test_suite_toml(
+            r#"
+[[case]]
+name = "typo-in-case"
+kind = "exec"
+executable = "git"
+expected = "allow"
+expected_rule = "execution.allow"
+"#
+        ),
+        Err(PolicyError::Toml(_))
+    ));
+
+    // 2. Empty or whitespace-only expected_rule_id / expected_reason_contains fail closed.
+    assert!(matches!(
+        parse_test_suite_toml(
+            r#"
+[[case]]
+name = "empty-rule-id"
+kind = "exec"
+executable = "git"
+expected = "allow"
+expected_rule_id = "   "
+"#
+        ),
+        Err(PolicyError::Validation(_))
+    ));
+    assert!(matches!(
+        parse_test_suite_toml(
+            r#"
+[[case]]
+name = "empty-reason-contains"
+kind = "exec"
+executable = "git"
+expected = "allow"
+expected_reason_contains = ""
+"#
+        ),
+        Err(PolicyError::Validation(_))
+    ));
+
+    // 3. Extraneous cross-kind fields fail closed.
+    assert!(matches!(
+        parse_test_suite_toml(
+            r#"
+[[case]]
+name = "exec-with-path"
+kind = "exec"
+executable = "git"
+path = "./src/lib.rs"
+expected = "allow"
+"#
+        ),
+        Err(PolicyError::Validation(_))
+    ));
+    assert!(matches!(
+        parse_test_suite_toml(
+            r#"
+[[case]]
+name = "fs-read-with-executable"
+kind = "fs_read"
+path = "./src/lib.rs"
+executable = "git"
+expected = "allow"
+"#
+        ),
+        Err(PolicyError::Validation(_))
+    ));
+    assert!(matches!(
+        parse_test_suite_toml(
+            r#"
+[[case]]
+name = "fs-write-with-args"
+kind = "fs_write"
+path = "./out/a.txt"
+args = ["--bad"]
+expected = "allow"
+"#
+        ),
+        Err(PolicyError::Validation(_))
+    ));
+    assert!(matches!(
+        parse_test_suite_toml(
+            r#"
+[[case]]
+name = "http-with-path"
+kind = "http"
+method = "GET"
+url = "https://api.github.com/repos/org/repo"
+path = "./src/lib.rs"
+expected = "allow"
+"#
+        ),
+        Err(PolicyError::Validation(_))
+    ));
+
+    // 4. Hard bounds reject oversized TOML payloads and excessive args per case.
+    let huge = " ".repeat(MAX_SUITE_BYTES + 1);
+    assert!(matches!(
+        parse_test_suite_toml(&huge),
+        Err(PolicyError::Validation(_))
+    ));
+
+    let many_args = (0..=MAX_ARGS_PER_CASE)
+        .map(|i| format!("\"a{i}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let too_many_args_toml = format!(
+        "[[case]]\nname = \"many-args\"\nkind = \"exec\"\nexecutable = \"git\"\nargs = [{many_args}]\nexpected = \"allow\"\n"
+    );
+    assert!(matches!(
+        parse_test_suite_toml(&too_many_args_toml),
+        Err(PolicyError::Validation(_))
+    ));
+
+    // 5. Empty PolicyTestReport MUST fail closed (all_passed() == false).
+    let empty_report = PolicyTestReport {
+        policy_name: "ci-guard-policy".to_string(),
+        suite_name: None,
+        total: 0,
+        passed: 0,
+        failed: 0,
+        results: Vec::new(),
+    };
+    assert!(!empty_report.all_passed());
+    assert!(empty_report.render_text().contains("result=FAIL"));
+
+    // Running an empty manually constructed suite also produces all_passed() == false.
+    let policy = CompiledPolicy::from_toml_str(TEST_POLICY_TOML).expect("compile policy");
+    let empty_suite = PolicyTestSuite {
+        name: Some("empty".to_string()),
+        cases: Vec::new(),
+    };
+    let ran_empty = run_policy_test_suite(&policy, &empty_suite);
+    assert!(!ran_empty.all_passed());
 }

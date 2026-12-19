@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -627,4 +628,211 @@ fn scan_workspace_dir_respects_max_files_limit() {
     assert_eq!(report.files_scanned, 2);
     assert!(report.files_skipped >= 3);
     assert!(report.findings.is_empty());
+}
+
+// =========================================================================
+// 5. v1.1 Hardening Regressions (A2-H7, A2-H8, A2-M5, A2-M6, A2-L1)
+// =========================================================================
+
+#[test]
+fn protected_spans_do_not_suppress_smuggled_secrets_or_enclosing_pem_blocks() {
+    // 1. Forged wl://cap/<secret> MUST NOT be swallowed as an opaque handle.
+    let gh = synth_github_classic("ghp");
+    let forged_handle_structured = format!("wl://cap/{gh}");
+    let (redacted_bytes, findings) = redact_detected_secrets(forged_handle_structured.as_bytes());
+    let redacted = String::from_utf8(redacted_bytes).expect("utf8");
+    assert_eq!(findings.len(), 1, "expected GitHubToken, got {findings:?}");
+    assert_eq!(findings[0].kind, SecretKind::GitHubToken);
+    assert!(!redacted.contains(&gh));
+
+    // 2. Valid 32-hex handle followed by /<secret> preserves handle and still catches secret.
+    let valid_handle = "wl://cap/0123456789abcdef0123456789abcdef";
+    let chained = format!("{valid_handle}/{gh}");
+    let (chained_redacted_bytes, chained_findings) = redact_detected_secrets(chained.as_bytes());
+    let chained_redacted = String::from_utf8(chained_redacted_bytes).expect("utf8");
+    assert_eq!(chained_findings.len(), 1);
+    assert_eq!(chained_findings[0].kind, SecretKind::GitHubToken);
+    assert!(chained_redacted.contains(valid_handle));
+    assert!(!chained_redacted.contains(&gh));
+
+    // 3. Forged wl://cap/<high-entropy> in an assignment MUST NOT be skipped.
+    let he_val = synth_high_entropy_value();
+    let forged_assign = format!("api_key = \"wl://cap/{he_val}\"");
+    let he_findings = scan_bytes(forged_assign.as_bytes());
+    assert_eq!(
+        he_findings.len(),
+        1,
+        "forged wl://cap assignment should be caught: {he_findings:?}"
+    );
+    assert_eq!(he_findings[0].kind, SecretKind::HighEntropyAssignment);
+
+    // 4. [WARDLINE_REDACTED] or a valid handle embedded INSIDE a PEM private key MUST NOT
+    // suppress detection of the enclosing PEM block.
+    let pem_with_markers = join_parts(&[
+        "-----BEGIN ",
+        "RSA ",
+        "PRIVATE KEY-----\n",
+        "MIIEpAIBAAKCAQEA9fK2mP7xQ4vL8nR1\n",
+        "[WARDLINE_REDACTED]\n",
+        valid_handle,
+        "\n",
+        "wT6yB3cH5zD0jS2aE4uI9kM3nP0qR5sT\n",
+        "-----END ",
+        "RSA ",
+        "PRIVATE KEY-----",
+    ]);
+    let (pem_redacted_bytes, pem_findings) = redact_detected_secrets(pem_with_markers.as_bytes());
+    let pem_redacted = String::from_utf8(pem_redacted_bytes).expect("utf8");
+    assert_eq!(
+        pem_findings.len(),
+        1,
+        "expected enclosing PemPrivateKey finding, got {pem_findings:?}"
+    );
+    assert_eq!(pem_findings[0].kind, SecretKind::PemPrivateKey);
+    assert_eq!(pem_redacted, "[WARDLINE_PATTERN_REDACTED:pem_private_key]");
+    let (second_pass, second_findings) = redact_detected_secrets(pem_redacted.as_bytes());
+    assert!(second_findings.is_empty());
+    assert_eq!(second_pass, pem_redacted.as_bytes());
+}
+
+#[test]
+fn pathological_repeated_prefix_runs_linear_time_without_quadratic_dos() {
+    let prefix = join_parts(&["xoxb", "-"]);
+    let pathological = prefix.repeat(20_000);
+
+    let start = Instant::now();
+    let findings = scan_bytes(pathological.as_bytes());
+    let elapsed = start.elapsed();
+
+    assert!(findings.is_empty());
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "repeated prefix scan took {elapsed:?}, expected < 100ms (linear O(N))"
+    );
+
+    // A real token after a long repeated prefix run is still detected.
+    let real_stripe = synth_stripe("sk");
+    let with_tail_secret = format!("{pathological} {real_stripe}");
+    let tail_findings = scan_bytes(with_tail_secret.as_bytes());
+    assert_eq!(
+        tail_findings.len(),
+        1,
+        "expected trailing StripeSecretKey, got {tail_findings:?}"
+    );
+    assert_eq!(tail_findings[0].kind, SecretKind::StripeSecretKey);
+    assert_eq!(
+        &with_tail_secret[tail_findings[0].start..tail_findings[0].end],
+        real_stripe.as_str()
+    );
+}
+
+#[test]
+fn long_unquoted_high_entropy_assignment_redacts_completely_without_tail_leak_and_is_idempotent() {
+    // 54-char high-entropy alphabet without '_', '-', '.', 'I', 'e', 'E' so synthetic output
+    // cannot accidentally match structured token prefixes or placeholder substrings.
+    const ALPHABET: &[u8] = b"ABCDFGJKLMNPQRSTUVWXYZabcdfghijkmnopqrstuvwxyz23456789";
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut long_secret = String::with_capacity(600);
+    for _ in 0..600 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        long_secret.push(ALPHABET[(state as usize) % ALPHABET.len()] as char);
+    }
+    assert_eq!(long_secret.len(), 600);
+
+    let input = format!("api_key={long_secret}\nnext=ok");
+    let (redacted_bytes, findings) = redact_detected_secrets(input.as_bytes());
+    let redacted = String::from_utf8(redacted_bytes).expect("utf8");
+
+    assert_eq!(findings.len(), 1, "findings: {findings:?}");
+    assert_eq!(findings[0].kind, SecretKind::HighEntropyAssignment);
+    assert_eq!(
+        &input[findings[0].start..findings[0].end],
+        long_secret.as_str()
+    );
+    assert_eq!(
+        redacted,
+        "api_key=[WARDLINE_PATTERN_REDACTED:high_entropy_assignment]\nnext=ok"
+    );
+    assert!(!redacted.contains(&long_secret[512..]));
+
+    // Strictly idempotent on second pass.
+    let (second_bytes, second_findings) = redact_detected_secrets(redacted.as_bytes());
+    assert!(second_findings.is_empty());
+    assert_eq!(second_bytes, redacted.as_bytes());
+}
+
+#[test]
+fn detects_authorization_and_proxy_authorization_headers_only_with_auth_schemes() {
+    let val = synth_high_entropy_value();
+    let basic_val = format!("{val}==");
+
+    let detected_cases = [
+        (format!("Authorization: Bearer {val}"), val.as_str()),
+        (
+            format!("authorization: Basic {basic_val}"),
+            basic_val.as_str(),
+        ),
+        (format!("Proxy-Authorization: Bearer {val}"), val.as_str()),
+        (
+            format!("proxy_authorization = \"Token {val}\""),
+            val.as_str(),
+        ),
+        (
+            format!("{{\"Authorization\": \"Bearer {val}\"}}"),
+            val.as_str(),
+        ),
+    ];
+    for (line, expected_secret) in detected_cases {
+        let findings = scan_bytes(line.as_bytes());
+        assert_eq!(
+            findings.len(),
+            1,
+            "expected 1 finding for `{line}`, got {findings:?}"
+        );
+        assert_eq!(findings[0].kind, SecretKind::HighEntropyAssignment);
+        assert_eq!(&line[findings[0].start..findings[0].end], expected_secret);
+    }
+
+    // Without one of the explicit AUTH_SCHEMES (bearer/token/basic), generic authorization fields
+    // must not trigger false positives.
+    let benign_auth = format!(
+        "authorization = \"{val}\"\nProxy-Authorization: Digest {val}\nAuthorization: Bearer wl://cap/0123456789abcdef0123456789abcdef\n"
+    );
+    let benign_findings = scan_bytes(benign_auth.as_bytes());
+    assert!(
+        benign_findings.is_empty(),
+        "unexpected findings for non-scheme/handle authorization lines: {benign_findings:?}"
+    );
+}
+
+#[test]
+fn scan_workspace_dir_bounds_traversal_depth_above_64() {
+    let root = TempDirGuard::new("d");
+    let mut cur = root.path.clone();
+    for level in 1..=66 {
+        cur = cur.join("a");
+        fs::create_dir(&cur).expect("create nested dir level");
+        if level == 64 {
+            fs::write(cur.join("ok.txt"), "clean file at depth 64\n").expect("write depth 64 file");
+        }
+    }
+    fs::write(cur.join("s.txt"), format!("leaked={}\n", synth_anthropic()))
+        .expect("write deep file beyond depth limit");
+
+    let report = scan_workspace_dir(&root.path, 500, 4096).expect("scan deep workspace");
+    assert_eq!(
+        report.files_scanned, 1,
+        "only file at depth 64 should be scanned"
+    );
+    assert!(
+        report.files_skipped >= 1,
+        "directories deeper than MAX_SCAN_DEPTH must be skipped"
+    );
+    assert!(
+        report.findings.is_empty(),
+        "secret beyond depth 64 must not be traversed: {:?}",
+        report.findings
+    );
 }

@@ -1971,3 +1971,83 @@ fn http_parse_request_slice_decodes_valid_and_chunked_and_rejects_smuggling() {
     let smuggled = b"POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
     assert!(wardline_mcp::http::parse_http_request_slice(smuggled, 1024).is_err());
 }
+
+#[test]
+fn a1_l1_rejects_explicit_empty_or_whitespace_agent_id_with_invalid_params() {
+    let (transport, log) = MockTransport::with_ok_replies_and_log(4);
+    let mut srv = McpServer::new(transport);
+
+    // Explicit empty or whitespace-only `agent_id` MUST fail with -32602 (never silently fall back to root).
+    for (id, tool_name, bad_args) in [
+        (
+            1,
+            "wardline_fs_read",
+            json!({ "path": "src/lib.rs", "agent_id": "" }),
+        ),
+        (
+            2,
+            "wardline_exec",
+            json!({ "executable": "cargo", "agent_id": "   \t\n  " }),
+        ),
+        (3, "wardline_provenance_status", json!({ "agent_id": "" })),
+        (
+            4,
+            "wardline_fs_read",
+            json!({ "path": "src/lib.rs", "agent_id": 42 }),
+        ),
+    ] {
+        let resp = srv
+            .handle_json_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": { "name": tool_name, "arguments": bad_args }
+                })
+                .to_string(),
+            )
+            .expect("error response");
+        assert_eq!(
+            resp["error"]["code"], -32602,
+            "expected -32602 for {tool_name} call #{id}, got {resp}"
+        );
+    }
+    assert!(
+        log.borrow().is_empty(),
+        "invalid agent_id calls must never reach transport"
+    );
+
+    // Absent `agent_id` and explicit `"agent_id": null` still run unscoped (root),
+    // while a valid non-empty string wraps in `GuardRequest::Scoped`.
+    for (id, arguments) in [
+        (10, json!({ "path": "src/lib.rs" })),
+        (11, json!({ "path": "src/lib.rs", "agent_id": null })),
+        (
+            12,
+            json!({ "path": "src/lib.rs", "agent_id": "  worker-1  " }),
+        ),
+    ] {
+        let resp = srv
+            .handle_json_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": { "name": "wardline_fs_read", "arguments": arguments }
+                })
+                .to_string(),
+            )
+            .expect("ok response");
+        assert_eq!(resp["result"]["isError"], false);
+    }
+
+    let sent = log.borrow();
+    assert_eq!(sent.len(), 3);
+    assert!(matches!(&sent[0], GuardRequest::BrokerFileRead { .. }));
+    assert!(matches!(&sent[1], GuardRequest::BrokerFileRead { .. }));
+    assert!(matches!(
+        &sent[2],
+        GuardRequest::Scoped { agent_id, request }
+            if agent_id == "worker-1" && matches!(request.as_ref(), GuardRequest::BrokerFileRead { .. })
+    ));
+}

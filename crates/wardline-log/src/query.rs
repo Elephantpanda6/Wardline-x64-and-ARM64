@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::freeze::is_tainted_marker_present;
 use crate::merkle::MerkleTree;
-use crate::wal::{read_log_frames, verify_log_file, AuditEvent, AuditFrame};
+use crate::wal::{verify_and_read_log_frames, AuditEvent, AuditFrame};
 use crate::LogError;
 
 #[derive(Debug, Clone, Default)]
@@ -264,8 +264,9 @@ fn frame_matches_filter(frame: &AuditFrame, filter: &EventFilter) -> bool {
 }
 
 /// Queries audit frames matching filter criteria, returned newest-first.
+/// Fails closed if the WAL hash chain or canonical CBOR encoding is tampered.
 pub fn query_events(log_path: &Path, filter: &EventFilter) -> Result<Vec<AuditFrame>, LogError> {
-    let mut frames = read_log_frames(log_path)?;
+    let (_, mut frames) = verify_and_read_log_frames(log_path, None)?;
     frames.reverse();
     let mut out = Vec::new();
     for frame in frames {
@@ -283,8 +284,7 @@ pub fn query_events(log_path: &Path, filter: &EventFilter) -> Result<Vec<AuditFr
 }
 
 pub fn compute_stats(log_path: &Path) -> Result<AuditStats, LogError> {
-    let report = verify_log_file(log_path, None)?;
-    let frames = read_log_frames(log_path)?;
+    let (report, frames) = verify_and_read_log_frames(log_path, None)?;
     let meta = std::fs::metadata(log_path)?;
     let mut by_decision: BTreeMap<String, u64> = BTreeMap::new();
     let mut by_action: BTreeMap<String, u64> = BTreeMap::new();
@@ -342,7 +342,8 @@ pub fn export_events_filtered(
     format: ExportFormat,
     filter: &EventFilter,
 ) -> Result<String, LogError> {
-    let mut frames: Vec<AuditFrame> = read_log_frames(log_path)?
+    let (_, verified_frames) = verify_and_read_log_frames(log_path, None)?;
+    let mut frames: Vec<AuditFrame> = verified_frames
         .into_iter()
         .filter(|f| frame_matches_filter(f, filter))
         .collect();

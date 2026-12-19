@@ -305,8 +305,7 @@ impl WalWriter {
             )));
         }
         if path.exists() {
-            let _ = verify_log_file(&path, None)?;
-            let frames = read_log_frames(&path)?;
+            let (_, frames) = verify_and_read_log_frames(&path, None)?;
             crate::freeze::check_not_frozen(&path, &frames)?;
         }
         if let Some(parent) = path.parent() {
@@ -714,10 +713,11 @@ pub fn read_log_frames(path: &Path) -> Result<Vec<AuditFrame>, LogError> {
     Ok(frames)
 }
 
-pub fn verify_log_file(
+fn verify_log_file_inner(
     path: &Path,
     expected_seal_pubkey: Option<&[u8; 32]>,
-) -> Result<LogVerifyReport, LogError> {
+    collect_frames: bool,
+) -> Result<(LogVerifyReport, Vec<AuditFrame>), LogError> {
     let file = File::open(path)?;
     let mut reader = BufReader::new(file);
     let mut offset = 0u64;
@@ -727,6 +727,7 @@ pub fn verify_log_file(
     let mut last_frame_sealed = false;
     let mut unclosed_session = false;
     let mut hashes: Vec<[u8; 32]> = Vec::new();
+    let mut frames: Vec<AuditFrame> = Vec::new();
     let mut saw_freeze = false;
 
     let vk = match expected_seal_pubkey {
@@ -805,6 +806,9 @@ pub fn verify_log_file(
         expected_prev = frame.record_hash;
         expected_seq += 1;
         offset = next_off;
+        if collect_frames {
+            frames.push(frame);
+        }
     }
 
     if vk.is_some() && expected_seq > 0 {
@@ -826,7 +830,7 @@ pub fn verify_log_file(
         hex::encode(crate::merkle::MerkleTree::from_record_hashes(&hashes).root());
     let frozen = saw_freeze || crate::freeze::is_tainted_marker_present(path);
 
-    Ok(LogVerifyReport {
+    let report = LogVerifyReport {
         path: path.display().to_string(),
         total_frames: expected_seq,
         verified_seals,
@@ -839,7 +843,25 @@ pub fn verify_log_file(
         },
         frozen,
         valid: true,
-    })
+    };
+    Ok((report, frames))
+}
+
+/// Verifies the full WAL hash chain, canonical CBOR encoding, optional Ed25519 seals,
+/// and terminal `PanicFreeze` invariant from a single open file handle while accumulating
+/// every verified [`AuditFrame`] in one pass (eliminating verify-then-read TOCTOU).
+pub fn verify_and_read_log_frames(
+    path: &Path,
+    expected_seal_pubkey: Option<&[u8; 32]>,
+) -> Result<(LogVerifyReport, Vec<AuditFrame>), LogError> {
+    verify_log_file_inner(path, expected_seal_pubkey, true)
+}
+
+pub fn verify_log_file(
+    path: &Path,
+    expected_seal_pubkey: Option<&[u8; 32]>,
+) -> Result<LogVerifyReport, LogError> {
+    verify_log_file_inner(path, expected_seal_pubkey, false).map(|(report, _)| report)
 }
 
 #[cfg(test)]

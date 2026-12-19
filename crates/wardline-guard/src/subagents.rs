@@ -24,6 +24,7 @@ use crate::protocol::SubagentSummary;
 
 pub const MAX_SUBAGENT_DEPTH: u32 = 8;
 pub const MAX_ACTIVE_SUBAGENTS: usize = 64;
+pub const MAX_RETAINED_REVOKED_SUBAGENTS: usize = 256;
 pub const ROOT_AGENT_ID: &str = "root";
 pub const MAX_SUBAGENT_LABEL_LEN: usize = 64;
 
@@ -167,6 +168,27 @@ impl SubagentManager {
         self.agents.get(agent_id).map(|a| a.isolated_escrow)
     }
 
+    pub fn has_active_escrow(&self, agent_id: &str) -> bool {
+        self.agents
+            .get(agent_id)
+            .and_then(|a| a.exec.as_ref())
+            .is_some_and(|e| e.active_escrow.is_some())
+    }
+
+    /// Computes `<tx_id>:<diff_digest_hex>` for a subagent's active isolated escrow, if any.
+    pub fn active_escrow_diff_digest_hex(&self, agent_id: &str) -> Result<Option<String>, String> {
+        let Some(escrow) = self
+            .agents
+            .get(agent_id)
+            .and_then(|a| a.exec.as_ref())
+            .and_then(|e| e.active_escrow.as_ref())
+        else {
+            return Ok(None);
+        };
+        let diff = escrow.shadow.diff().map_err(|e| e.to_string())?;
+        Ok(Some(format!("{}:{}", escrow.tx_id, diff.diff_digest_hex)))
+    }
+
     /// Collects the lineage chain from `agent_id` up to (excluding) `"root"`.
     /// Fails closed if `agent_id` or any ancestor is unknown or revoked.
     fn collect_active_lineage(&self, agent_id: &str) -> Result<Vec<String>, String> {
@@ -261,9 +283,15 @@ impl SubagentManager {
             ));
         }
 
-        let parent_id = match parent_agent_id.as_deref().map(str::trim) {
-            None | Some("") | Some(ROOT_AGENT_ID) => ROOT_AGENT_ID.to_string(),
-            Some(other) => other.to_string(),
+        let parent_id = match parent_agent_id.as_deref() {
+            None => ROOT_AGENT_ID.to_string(),
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err("parent_agent_id must not be empty or whitespace-only".into());
+                }
+                trimmed.to_string()
+            }
         };
 
         let (depth, parent_prov, parent_phase, min_ancestor_remaining) = if parent_id
@@ -463,12 +491,11 @@ impl SubagentManager {
                 if newly_revoked {
                     agent.revoke_reason = Some(reason.to_string());
                 }
-                if let Some(ref mut exec) = agent.exec {
+                if let Some(mut exec) = agent.exec.take() {
                     let count = exec.opaque_registry.active_len();
                     if count > 0 {
                         purged_handles = purged_handles.saturating_add(count);
                     }
-                    exec.opaque_registry = OpaqueHandleRegistry::new();
                     if let Some(escrow) = exec.active_escrow.take() {
                         let tx_id = escrow.tx_id.clone();
                         let _ = escrow.shadow.rollback();
@@ -477,6 +504,28 @@ impl SubagentManager {
                 }
                 if newly_revoked {
                     revoked_agent_ids.push(id);
+                }
+            }
+        }
+
+        // Bound retained revoked tombstones to MAX_RETAINED_REVOKED_SUBAGENTS by pruning oldest first.
+        let revoked_total = self.agents.values().filter(|a| a.revoked).count();
+        if revoked_total > MAX_RETAINED_REVOKED_SUBAGENTS {
+            let mut to_prune = revoked_total - MAX_RETAINED_REVOKED_SUBAGENTS;
+            let mut pruned_ids = HashSet::with_capacity(to_prune);
+            for id in &self.order {
+                if to_prune == 0 {
+                    break;
+                }
+                if self.agents.get(id).is_some_and(|a| a.revoked) {
+                    pruned_ids.insert(id.clone());
+                    to_prune -= 1;
+                }
+            }
+            if !pruned_ids.is_empty() {
+                self.order.retain(|id| !pruned_ids.contains(id));
+                for id in pruned_ids {
+                    self.agents.remove(&id);
                 }
             }
         }

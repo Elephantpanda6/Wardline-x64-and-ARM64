@@ -33,8 +33,8 @@ use wardline_guard::protocol::{
 use wardline_log::query::event_metadata;
 use wardline_log::{
     format_frames_as_cef, format_frames_as_ocsf, format_frames_as_otlp_json,
-    format_frames_as_syslog, is_tainted_marker_present, read_log_frames, tainted_marker_path,
-    trigger_panic_freeze, verify_log_file, AuditEvent, AuditFrame, LogError, WalWriter,
+    format_frames_as_syslog, is_tainted_marker_present, tainted_marker_path, trigger_panic_freeze,
+    verify_and_read_log_frames, AuditEvent, AuditFrame, LogError, LogVerifyReport, WalWriter,
 };
 use wardline_policy::SessionPhase;
 
@@ -44,6 +44,7 @@ const MAX_CONCURRENT_CONNS: usize = 32;
 const MAX_REQUEST_BYTES: usize = 256 * 1024;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 4096;
+const MAX_CONSOLE_EXPORT_WAL_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_RECENT_EVENTS: usize = 50;
 const MAX_SUBAGENT_ID_CHARS: usize = 128;
 const MAX_REVOKE_REASON_CHARS: usize = 512;
@@ -355,32 +356,19 @@ fn is_transient_win_lock_error(err: &LogError) -> bool {
     }
 }
 
-fn verify_log_with_retry(
+fn verify_and_read_log_with_retry(
     path: &Path,
-) -> std::result::Result<wardline_log::LogVerifyReport, LogError> {
+) -> std::result::Result<(LogVerifyReport, Vec<AuditFrame>), LogError> {
     for attempt in 0..10 {
-        match verify_log_file(path, None) {
-            Ok(report) => return Ok(report),
+        match verify_and_read_log_frames(path, None) {
+            Ok(verified) => return Ok(verified),
             Err(err) if is_transient_win_lock_error(&err) && attempt < 9 => {
                 thread::sleep(Duration::from_millis(5));
             }
             Err(err) => return Err(err),
         }
     }
-    verify_log_file(path, None)
-}
-
-fn read_frames_with_retry(path: &Path) -> std::result::Result<Vec<AuditFrame>, LogError> {
-    for attempt in 0..10 {
-        match read_log_frames(path) {
-            Ok(frames) => return Ok(frames),
-            Err(err) if is_transient_win_lock_error(&err) && attempt < 9 => {
-                thread::sleep(Duration::from_millis(5));
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    read_log_frames(path)
+    verify_and_read_log_frames(path, None)
 }
 
 fn extract_event_reason(event: &AuditEvent) -> Option<String> {
@@ -478,44 +466,23 @@ fn inspect_wal_summary(log_path: &Path) -> WalSummary {
         };
     }
 
-    match verify_log_with_retry(log_path) {
-        Ok(report) => match read_frames_with_retry(log_path) {
-            Ok(frames) => {
-                let verified_count = usize::try_from(report.total_frames)
-                    .unwrap_or(0)
-                    .min(frames.len());
-                let verified_frames = &frames[..verified_count];
-                let start = verified_frames.len().saturating_sub(MAX_RECENT_EVENTS);
-                let recent_events = verified_frames[start..]
-                    .iter()
-                    .map(frame_to_console_event)
-                    .collect();
-                WalSummary {
-                    path: path_str,
-                    exists: true,
-                    total_frames: report.total_frames,
-                    verified_seals: report.verified_seals,
-                    valid: report.valid,
-                    frozen: report.frozen || tainted,
-                    merkle_root_hex: report.merkle_root_hex,
-                    head_hash_hex: report.head_hash_hex,
-                    tamper_error: None,
-                    recent_events,
-                }
-            }
-            Err(err) => WalSummary {
+    match verify_and_read_log_with_retry(log_path) {
+        Ok((report, frames)) => {
+            let start = frames.len().saturating_sub(MAX_RECENT_EVENTS);
+            let recent_events = frames[start..].iter().map(frame_to_console_event).collect();
+            WalSummary {
                 path: path_str,
                 exists: true,
                 total_frames: report.total_frames,
                 verified_seals: report.verified_seals,
-                valid: false,
-                frozen: report.frozen || tainted || matches!(err, LogError::PanicFrozen(_)),
+                valid: report.valid,
+                frozen: report.frozen || tainted,
                 merkle_root_hex: report.merkle_root_hex,
                 head_hash_hex: report.head_hash_hex,
-                tamper_error: Some(err.to_string()),
-                recent_events: Vec::new(),
-            },
-        },
+                tamper_error: None,
+                recent_events,
+            }
+        }
         Err(err) => WalSummary {
             path: path_str,
             exists: true,
@@ -535,31 +502,16 @@ fn load_verified_wal_frames(log_path: &Path) -> std::result::Result<Vec<AuditFra
     if !log_path.exists() {
         return Ok(Vec::new());
     }
-    let report = verify_log_with_retry(log_path).map_err(|e| e.to_string())?;
+    let (report, frames) = verify_and_read_log_with_retry(log_path).map_err(|e| e.to_string())?;
     if !report.valid {
         return Err("audit WAL verification reported invalid state".to_string());
     }
-    let mut frames = read_frames_with_retry(log_path).map_err(|e| e.to_string())?;
-    let verified_count = usize::try_from(report.total_frames)
-        .map_err(|_| "audit WAL frame count overflow".to_string())?;
-    if frames.len() < verified_count {
+    if frames.len() as u64 != report.total_frames {
         return Err(format!(
-            "audit WAL shrank during verification (expected {verified_count}, read {})",
+            "audit WAL frame count mismatch (report={}, frames={})",
+            report.total_frames,
             frames.len()
         ));
-    }
-    frames.truncate(verified_count);
-    let mut expected_prev = [0u8; 32];
-    for (idx, frame) in frames.iter().enumerate() {
-        if frame.seq != idx as u64 || frame.prev_hash != expected_prev {
-            return Err(format!(
-                "audit WAL hash chain changed during export at seq {idx}"
-            ));
-        }
-        expected_prev = frame.record_hash;
-    }
-    if hex::encode(expected_prev) != report.head_hash_hex {
-        return Err("audit WAL head hash changed during export".to_string());
     }
     Ok(frames)
 }
@@ -1785,19 +1737,21 @@ fn write_http_response_with_headers<W: Write>(
     extra_headers: &[(&str, &str)],
     body: &[u8],
 ) -> io::Result<()> {
-    let mut wire = Vec::with_capacity(512 + body.len());
-    write!(wire, "HTTP/1.1 {status} {reason}\r\n")?;
-    write!(wire, "Content-Type: {content_type}\r\n")?;
+    let mut header_bytes = Vec::with_capacity(512);
+    write!(header_bytes, "HTTP/1.1 {status} {reason}\r\n")?;
+    write!(header_bytes, "Content-Type: {content_type}\r\n")?;
     for (k, v) in extra_headers {
-        write!(wire, "{k}: {v}\r\n")?;
+        write!(header_bytes, "{k}: {v}\r\n")?;
     }
     for (k, v) in SECURITY_HEADERS {
-        write!(wire, "{k}: {v}\r\n")?;
+        write!(header_bytes, "{k}: {v}\r\n")?;
     }
-    write!(wire, "Content-Length: {}\r\n", body.len())?;
-    write!(wire, "Connection: close\r\n\r\n")?;
-    wire.extend_from_slice(body);
-    stream.write_all(&wire)?;
+    write!(header_bytes, "Content-Length: {}\r\n", body.len())?;
+    write!(header_bytes, "Connection: close\r\n\r\n")?;
+    stream.write_all(&header_bytes)?;
+    if !body.is_empty() {
+        stream.write_all(body)?;
+    }
     stream.flush()
 }
 
@@ -1911,78 +1865,59 @@ fn handle_sse_events(tcp: &mut TcpStream, rt: &ConsoleRuntime) {
                 ));
             }
         } else {
-            match verify_log_with_retry(log_path) {
-                Ok(report) => match read_frames_with_retry(log_path) {
-                    Ok(frames) => {
-                        let verified_count = usize::try_from(report.total_frames).unwrap_or(0);
-                        if frames.len() < verified_count {
-                            tamper_detected = Some(format!(
-                                "audit log shrank during verification (expected {verified_count}, read {})",
-                                frames.len()
-                            ));
-                        } else {
-                            let verified_frames = &frames[..verified_count];
-                            let actual_len = verified_frames.len() as u64;
-                            if actual_len < prev_total_frames {
-                                tamper_detected = Some(format!(
-                                    "audit log truncated from {prev_total_frames} to {actual_len} frames"
-                                ));
-                            } else if let Some(expected_prev_head) = prev_head_hash {
-                                let idx = prev_total_frames
-                                    .checked_sub(1)
-                                    .and_then(|n| usize::try_from(n).ok());
-                                if idx
-                                    .and_then(|i| verified_frames.get(i))
-                                    .map(|f| f.record_hash)
-                                    != Some(expected_prev_head)
-                                {
-                                    tamper_detected = Some(
-                                        "audit log history rewritten during live stream"
-                                            .to_string(),
-                                    );
+            match verify_and_read_log_with_retry(log_path) {
+                Ok((report, _)) if !report.valid => {
+                    tamper_detected =
+                        Some("audit WAL verification reported invalid state".to_string());
+                }
+                Ok((_, frames)) => {
+                    let actual_len = frames.len() as u64;
+                    if actual_len < prev_total_frames {
+                        tamper_detected = Some(format!(
+                            "audit log truncated from {prev_total_frames} to {actual_len} frames"
+                        ));
+                    } else if let Some(expected_prev_head) = prev_head_hash {
+                        let idx = prev_total_frames
+                            .checked_sub(1)
+                            .and_then(|n| usize::try_from(n).ok());
+                        if idx.and_then(|i| frames.get(i)).map(|f| f.record_hash)
+                            != Some(expected_prev_head)
+                        {
+                            tamper_detected =
+                                Some("audit log history rewritten during live stream".to_string());
+                        }
+                    }
+
+                    if tamper_detected.is_none() {
+                        last_tamper_error = None;
+                        prev_total_frames = actual_len;
+                        prev_head_hash = frames.last().map(|f| f.record_hash);
+
+                        if !initial_wal_sent {
+                            let start = frames.len().saturating_sub(MAX_RECENT_EVENTS);
+                            for frame in &frames[start..] {
+                                let ev = frame_to_console_event(frame);
+                                let val = serde_json::to_value(&ev).unwrap_or_default();
+                                if write_sse_event(tcp, "wal", Some(frame.seq), &val).is_err() {
+                                    return;
                                 }
+                                last_emitted_seq = Some(frame.seq);
                             }
-
-                            if tamper_detected.is_none() {
-                                last_tamper_error = None;
-                                prev_total_frames = actual_len;
-                                prev_head_hash = verified_frames.last().map(|f| f.record_hash);
-
-                                if !initial_wal_sent {
-                                    let start =
-                                        verified_frames.len().saturating_sub(MAX_RECENT_EVENTS);
-                                    for frame in &verified_frames[start..] {
-                                        let ev = frame_to_console_event(frame);
-                                        let val = serde_json::to_value(&ev).unwrap_or_default();
-                                        if write_sse_event(tcp, "wal", Some(frame.seq), &val)
-                                            .is_err()
-                                        {
-                                            return;
-                                        }
-                                        last_emitted_seq = Some(frame.seq);
+                            initial_wal_sent = true;
+                        } else {
+                            for frame in &frames {
+                                if last_emitted_seq.is_none_or(|last| frame.seq > last) {
+                                    let ev = frame_to_console_event(frame);
+                                    let val = serde_json::to_value(&ev).unwrap_or_default();
+                                    if write_sse_event(tcp, "wal", Some(frame.seq), &val).is_err() {
+                                        return;
                                     }
-                                    initial_wal_sent = true;
-                                } else {
-                                    for frame in verified_frames {
-                                        if last_emitted_seq.is_none_or(|last| frame.seq > last) {
-                                            let ev = frame_to_console_event(frame);
-                                            let val = serde_json::to_value(&ev).unwrap_or_default();
-                                            if write_sse_event(tcp, "wal", Some(frame.seq), &val)
-                                                .is_err()
-                                            {
-                                                return;
-                                            }
-                                            last_emitted_seq = Some(frame.seq);
-                                        }
-                                    }
+                                    last_emitted_seq = Some(frame.seq);
                                 }
                             }
                         }
                     }
-                    Err(err) => {
-                        tamper_detected = Some(err.to_string());
-                    }
-                },
+                }
                 Err(err) => {
                     tamper_detected = Some(err.to_string());
                 }
@@ -2156,44 +2091,64 @@ fn handle_tcp_connection(mut tcp: TcpStream, rt: &ConsoleRuntime) {
                 );
             } else {
                 match SiemExportFormat::parse_query(req.query.as_deref()) {
-                    Ok(fmt) => match load_verified_wal_frames(&rt.config.log_path) {
-                        Ok(frames) => match fmt.format_frames(&frames) {
-                            Ok(exported) => {
-                                let disposition =
-                                    format!("attachment; filename=\"{}\"", fmt.filename());
-                                let _ = write_http_response_with_headers(
-                                    &mut tcp,
-                                    200,
-                                    "OK",
-                                    fmt.content_type(),
-                                    &[("Content-Disposition", disposition.as_str())],
-                                    exported.as_bytes(),
-                                );
+                    Ok(fmt) => {
+                        let oversized_wal = match std::fs::metadata(&rt.config.log_path) {
+                            Ok(meta) if meta.len() > MAX_CONSOLE_EXPORT_WAL_BYTES => {
+                                Some(meta.len())
                             }
-                            Err(err) => {
-                                let _ = write_json_error(
-                                    &mut tcp,
-                                    500,
-                                    "Internal Server Error",
-                                    &format!("SIEM export serialization failed: {err}"),
-                                );
-                            }
-                        },
-                        Err(tamper_err) => {
-                            let _ = write_json_response(
+                            _ => None,
+                        };
+                        if let Some(wal_bytes) = oversized_wal {
+                            let _ = write_json_error(
                                 &mut tcp,
-                                409,
-                                "Conflict",
-                                &json!({
-                                    "status": "error",
-                                    "error": format!(
-                                        "refusing SIEM export of tampered audit WAL: {tamper_err}"
-                                    ),
-                                    "tamper_error": tamper_err,
-                                }),
+                                413,
+                                "Payload Too Large",
+                                &format!(
+                                    "audit WAL size ({wal_bytes} bytes) exceeds console export limit of {MAX_CONSOLE_EXPORT_WAL_BYTES} bytes; use CLI `wardline audit export --log {} --format ...` for large logs",
+                                    rt.config.log_path.display()
+                                ),
                             );
+                        } else {
+                            match load_verified_wal_frames(&rt.config.log_path) {
+                                Ok(frames) => match fmt.format_frames(&frames) {
+                                    Ok(exported) => {
+                                        let disposition =
+                                            format!("attachment; filename=\"{}\"", fmt.filename());
+                                        let _ = write_http_response_with_headers(
+                                            &mut tcp,
+                                            200,
+                                            "OK",
+                                            fmt.content_type(),
+                                            &[("Content-Disposition", disposition.as_str())],
+                                            exported.as_bytes(),
+                                        );
+                                    }
+                                    Err(err) => {
+                                        let _ = write_json_error(
+                                            &mut tcp,
+                                            500,
+                                            "Internal Server Error",
+                                            &format!("SIEM export serialization failed: {err}"),
+                                        );
+                                    }
+                                },
+                                Err(tamper_err) => {
+                                    let _ = write_json_response(
+                                        &mut tcp,
+                                        409,
+                                        "Conflict",
+                                        &json!({
+                                            "status": "error",
+                                            "error": format!(
+                                                "refusing SIEM export of tampered audit WAL: {tamper_err}"
+                                            ),
+                                            "tamper_error": tamper_err,
+                                        }),
+                                    );
+                                }
+                            }
                         }
-                    },
+                    }
                     Err(err_msg) => {
                         let _ = write_json_error(&mut tcp, 400, "Bad Request", err_msg);
                     }
@@ -3646,5 +3601,111 @@ mod tests {
         assert!(CONSOLE_UI_HTML.contains("exportOcsfBtn"));
         assert!(CONSOLE_UI_HTML.contains("exportOtlpBtn"));
         assert!(CONSOLE_UI_HTML.contains("exportSyslogBtn"));
+    }
+
+    #[test]
+    fn get_export_rejects_payload_mutated_wal_preserving_hashes_with_409() {
+        let dir = TempDirGuard::new("export_payload_tamper");
+        let log_path = dir.path().join("audit.wlog");
+        seed_wal(&log_path);
+
+        let (_report, mut frames) =
+            verify_and_read_log_frames(&log_path, None).expect("read seeded WAL");
+        assert_eq!(frames.len(), 2);
+        let orig_seq = frames[1].seq;
+        let orig_prev = frames[1].prev_hash;
+        let orig_hash = frames[1].record_hash;
+        // Mutate the event payload while preserving original seq, prev_hash, and record_hash bytes.
+        frames[1].event = AuditEvent::PolicyDecision {
+            action: "exec:whoami".into(),
+            decision: "deny".into(),
+            reason: "forged decision payload".into(),
+            rule_id: Some("exec.forged".into()),
+            cert_id: None,
+        };
+        assert_eq!(frames[1].seq, orig_seq);
+        assert_eq!(frames[1].prev_hash, orig_prev);
+        assert_eq!(frames[1].record_hash, orig_hash);
+
+        let mut wire = Vec::new();
+        for frame in &frames {
+            let mut cbor = Vec::new();
+            ciborium::into_writer(frame, &mut cbor).expect("encode canonical AuditFrame CBOR");
+            let len_u32 = u32::try_from(cbor.len()).expect("frame length fits u32");
+            wire.extend_from_slice(&wardline_log::WAL_MAGIC);
+            wire.extend_from_slice(&len_u32.to_le_bytes());
+            wire.extend_from_slice(&cbor);
+        }
+        std::fs::write(&log_path, &wire).expect("write payload-mutated WAL");
+
+        let cfg = base_test_config(dir.path(), log_path);
+        let handle = start_console_server(cfg).expect("start console");
+        let addr = handle.bind_addr();
+        let port = addr.port();
+        let token = handle.auth_token().to_string();
+
+        for fmt in ["cef", "ocsf", "otlp", "syslog"] {
+            let (status, headers, body) = parse_http_response(&send_raw_http(
+                addr,
+                &format!(
+                    "GET /api/export?format={fmt} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+                ),
+            ));
+            assert_eq!(
+                status, 409,
+                "expected 409 Conflict for payload-mutated WAL ({fmt}), got {status}: {body}"
+            );
+            assert_all_security_headers(&headers);
+            let err_json: Value = serde_json::from_str(&body).expect("parse 409 JSON");
+            assert_eq!(err_json["status"], "error");
+            assert!(
+                err_json["tamper_error"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty()),
+                "missing tamper_error detail: {err_json}"
+            );
+        }
+
+        handle.shutdown();
+        handle.join();
+    }
+
+    #[test]
+    fn get_export_returns_413_when_wal_exceeds_size_limit() {
+        let dir = TempDirGuard::new("export_oversized");
+        let log_path = dir.path().join("huge.wlog");
+        let f = std::fs::File::create(&log_path).expect("create huge WAL placeholder");
+        f.set_len(MAX_CONSOLE_EXPORT_WAL_BYTES + 1)
+            .expect("extend WAL file past console export limit");
+        drop(f);
+
+        let cfg = base_test_config(dir.path(), log_path);
+        let handle = start_console_server(cfg).expect("start console");
+        let addr = handle.bind_addr();
+        let port = addr.port();
+        let token = handle.auth_token().to_string();
+
+        let (status, headers, body) = parse_http_response(&send_raw_http(
+            addr,
+            &format!(
+                "GET /api/export?format=cef HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        ));
+        assert_eq!(
+            status, 413,
+            "expected 413 Payload Too Large, got {status}: {body}"
+        );
+        assert_all_security_headers(&headers);
+        let err_json: Value = serde_json::from_str(&body).expect("parse 413 JSON");
+        assert_eq!(err_json["status"], "error");
+        assert!(
+            err_json["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("wardline audit export")),
+            "expected CLI export guidance in 413 error: {err_json}"
+        );
+
+        handle.shutdown();
+        handle.join();
     }
 }

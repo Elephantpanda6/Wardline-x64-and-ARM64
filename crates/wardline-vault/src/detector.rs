@@ -13,6 +13,7 @@ use zeroize::Zeroize;
 const WARDLINE_REDACTED_PREFIX: &[u8] = b"[WARDLINE_REDACTED";
 const WARDLINE_PATTERN_REDACTED_PREFIX: &[u8] = b"[WARDLINE_PATTERN_REDACTED:";
 const OPAQUE_HANDLE_PREFIX: &[u8] = b"wl://cap/";
+const OPAQUE_HANDLE_HEX_LEN: usize = 32;
 const MAX_MARKER_TAG_LEN: usize = 128;
 
 const PEM_BEGIN_PREFIX: &[u8] = b"-----BEGIN ";
@@ -20,9 +21,13 @@ const PEM_END_PREFIX: &[u8] = b"-----END ";
 const PEM_PRIVATE_KEY_SUFFIX: &[u8] = b"PRIVATE KEY-----";
 const MAX_PEM_HEADER_LEN: usize = 96;
 
+const MAX_STRUCTURED_TOKEN_BODY_LEN: usize = 512;
 const MAX_ASSIGNMENT_VALUE_LEN: usize = 512;
+const MAX_UNQUOTED_SCAN_LEN: usize = 4096;
 const MIN_HIGH_ENTROPY_LEN: usize = 20;
 const MIN_HIGH_ENTROPY_BITS: f64 = 3.8;
+
+const MAX_SCAN_DEPTH: usize = 64;
 
 const SKIPPED_WORKSPACE_DIRS: &[&str] =
     &[".git", "target", "node_modules", ".zig-cache", "zig-out"];
@@ -73,7 +78,6 @@ const PLACEHOLDER_SUBSTRINGS: &[&[u8]] = &[
 ];
 
 const NON_SECRET_PREFIXES: &[&[u8]] = &[
-    b"wl://",
     b"http://",
     b"https://",
     b"ftp://",
@@ -81,7 +85,6 @@ const NON_SECRET_PREFIXES: &[&[u8]] = &[
     b"ws://",
     b"wss://",
     b"file://",
-    b"[wardline_",
     b"process.env.",
     b"os.environ",
     b"std::",
@@ -208,7 +211,7 @@ pub fn scan_bytes(input: &[u8]) -> Vec<SecretFinding> {
     scan_structured_patterns(input, &mut candidates);
     scan_high_entropy_assignments(input, &mut candidates);
 
-    candidates.retain(|c| !overlaps_any(&protected, c.start, c.end));
+    candidates.retain(|c| !contained_in_any(&protected, c.start, c.end));
     if candidates.is_empty() {
         return Vec::new();
     }
@@ -277,15 +280,31 @@ pub fn redact_detected_secrets(input: &[u8]) -> (Vec<u8>, Vec<SecretFinding>) {
     (out, findings)
 }
 
-/// Safely walks `root` without following symlinks, skips build/VCS directories and binary files
-/// containing NUL bytes, and scans regular text files up to `max_file_bytes` (capped at `max_files`).
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Safely walks `root` without following symlinks or reparse points, bounds directory depth and
+/// traversal count, skips build/VCS directories and binary files containing NUL bytes, and scans
+/// regular text files up to `max_file_bytes` (capped at `max_files`).
 pub fn scan_workspace_dir(
     root: &Path,
     max_files: usize,
     max_file_bytes: usize,
 ) -> Result<WorkspaceScanReport, std::io::Error> {
     let root_meta = fs::symlink_metadata(root)?;
-    if root_meta.file_type().is_symlink() {
+    if is_symlink_or_reparse(&root_meta) {
         return Ok(WorkspaceScanReport {
             files_scanned: 0,
             files_skipped: 1,
@@ -304,12 +323,28 @@ pub fn scan_workspace_dir(
         return Ok(report);
     }
 
-    let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
+    let max_dirs = max_files.saturating_mul(4).max(1024);
+    let mut dirs_visited = 0usize;
+    #[cfg(unix)]
+    let mut visited_dirs: std::collections::HashSet<(u64, u64)> = {
+        use std::os::unix::fs::MetadataExt;
+        let mut set = std::collections::HashSet::new();
+        set.insert((root_meta.dev(), root_meta.ino()));
+        set
+    };
 
-    while let Some(dir) = stack.pop() {
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+
+    while let Some((dir, depth)) = stack.pop() {
         if report.files_scanned >= max_files {
             break;
         }
+        if dirs_visited >= max_dirs {
+            report.files_skipped += 1;
+            continue;
+        }
+        dirs_visited += 1;
+
         let read_dir = match fs::read_dir(&dir) {
             Ok(rd) => rd,
             Err(err) if dir.as_path() == root => return Err(err),
@@ -326,7 +361,7 @@ pub fn scan_workspace_dir(
                 Err(_) => report.files_skipped += 1,
             }
         }
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        entries.sort();
 
         let mut child_dirs = Vec::new();
         for (name, path) in entries {
@@ -337,7 +372,7 @@ pub fn scan_workspace_dir(
                     continue;
                 }
             };
-            if meta.file_type().is_symlink() {
+            if is_symlink_or_reparse(&meta) {
                 report.files_skipped += 1;
                 continue;
             }
@@ -348,7 +383,19 @@ pub fn scan_workspace_dir(
                 {
                     continue;
                 }
-                child_dirs.push(path);
+                if depth >= MAX_SCAN_DEPTH {
+                    report.files_skipped += 1;
+                    continue;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if !visited_dirs.insert((meta.dev(), meta.ino())) {
+                        report.files_skipped += 1;
+                        continue;
+                    }
+                }
+                child_dirs.push((path, depth + 1));
                 continue;
             }
             if !meta.is_file() {
@@ -371,7 +418,29 @@ pub fn scan_workspace_dir(
                     continue;
                 }
             };
-            let initial_cap = usize::try_from(meta.len())
+            let opened_meta = match file.metadata() {
+                Ok(m) => m,
+                Err(_) => {
+                    report.files_skipped += 1;
+                    continue;
+                }
+            };
+            if is_symlink_or_reparse(&opened_meta)
+                || !opened_meta.is_file()
+                || opened_meta.len() > max_file_bytes as u64
+            {
+                report.files_skipped += 1;
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.dev() != opened_meta.dev() || meta.ino() != opened_meta.ino() {
+                    report.files_skipped += 1;
+                    continue;
+                }
+            }
+            let initial_cap = usize::try_from(opened_meta.len())
                 .unwrap_or(max_file_bytes)
                 .min(max_file_bytes)
                 .min(64 * 1024);
@@ -446,8 +515,8 @@ const fn is_marker_tag_byte(b: u8) -> bool {
 }
 
 #[inline]
-const fn is_opaque_handle_body_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/')
+const fn is_lower_hex_byte(b: u8) -> bool {
+    matches!(b, b'0'..=b'9' | b'a'..=b'f')
 }
 
 #[inline]
@@ -549,9 +618,9 @@ fn make_redacted_preview(kind: SecretKind, secret_bytes: &[u8]) -> String {
     format!("{prefix}...")
 }
 
-fn overlaps_any(spans: &[(usize, usize)], start: usize, end: usize) -> bool {
-    let idx = spans.partition_point(|&(_, s_end)| s_end <= start);
-    idx < spans.len() && spans[idx].0 < end
+fn contained_in_any(spans: &[(usize, usize)], start: usize, end: usize) -> bool {
+    let idx = spans.partition_point(|&(_, s_end)| s_end < end);
+    idx < spans.len() && spans[idx].0 <= start && end <= spans[idx].1
 }
 
 fn collect_protected_spans(input: &[u8]) -> Vec<(usize, usize)> {
@@ -600,13 +669,15 @@ fn collect_protected_spans(input: &[u8]) -> Vec<(usize, usize)> {
                 && has_left_word_boundary(input, i) =>
             {
                 let body_start = i + OPAQUE_HANDLE_PREFIX.len();
-                let mut j = body_start;
-                while j < len && is_opaque_handle_body_byte(input[j]) {
-                    j += 1;
-                }
-                if j > body_start {
-                    spans.push((i, j));
-                    i = j;
+                let body_end = body_start + OPAQUE_HANDLE_HEX_LEN;
+                if body_end <= len
+                    && input[body_start..body_end]
+                        .iter()
+                        .all(|&b| is_lower_hex_byte(b))
+                    && (body_end == len || !is_word_byte(input[body_end]))
+                {
+                    spans.push((i, body_end));
+                    i = body_end;
                     continue;
                 }
             }
@@ -618,9 +689,23 @@ fn collect_protected_spans(input: &[u8]) -> Vec<(usize, usize)> {
     spans
 }
 
+#[inline]
+fn token_char_run_end(input: &[u8], start: usize, cached_run: &mut (usize, usize)) -> usize {
+    if start >= cached_run.0 && start < cached_run.1 {
+        return cached_run.1;
+    }
+    let mut end = start;
+    while end < input.len() && is_token_char(input[end]) {
+        end += 1;
+    }
+    *cached_run = (start, end);
+    end
+}
+
 fn scan_structured_patterns(input: &[u8], out: &mut Vec<RawFinding>) {
     let len = input.len();
     let mut i = 0usize;
+    let mut token_run_cache = (0usize, 0usize);
 
     while i < len {
         let matched = match input[i] {
@@ -630,24 +715,66 @@ fn scan_structured_patterns(input: &[u8], out: &mut Vec<RawFinding>) {
                 .or_else(|| {
                     try_google_api_key(input, i).map(|end| (SecretKind::GoogleApiKey, end))
                 }),
-            b'g' => try_github_token(input, i).map(|end| (SecretKind::GitHubToken, end)),
-            b's' => try_prefixed_token(input, i, b"sk_live_", 24, is_token_char, false)
-                .map(|end| (SecretKind::StripeSecretKey, end))
-                .or_else(|| {
-                    try_prefixed_token(input, i, b"sk-ant-", 24, is_token_char, false)
-                        .map(|end| (SecretKind::AnthropicApiKey, end))
-                })
-                .or_else(|| {
-                    try_prefixed_token(input, i, b"sk-proj-", 24, is_token_char, false)
-                        .map(|end| (SecretKind::OpenAiApiKey, end))
-                }),
-            b'r' => try_prefixed_token(input, i, b"rk_live_", 24, is_token_char, false)
-                .map(|end| (SecretKind::StripeSecretKey, end)),
-            b'x' => try_slack_token(input, i).map(|end| (SecretKind::SlackToken, end)),
-            b'n' => try_prefixed_token(input, i, b"npm_", 32, is_ascii_alnum_byte, true)
+            b'g' => try_github_token(input, i, &mut token_run_cache)
+                .map(|end| (SecretKind::GitHubToken, end)),
+            b's' => {
+                if let Some(end) = try_prefixed_token(
+                    input,
+                    i,
+                    b"sk_live_",
+                    24,
+                    is_token_char,
+                    false,
+                    Some(&mut token_run_cache),
+                ) {
+                    Some((SecretKind::StripeSecretKey, end))
+                } else if let Some(end) = try_prefixed_token(
+                    input,
+                    i,
+                    b"sk-ant-",
+                    24,
+                    is_token_char,
+                    false,
+                    Some(&mut token_run_cache),
+                ) {
+                    Some((SecretKind::AnthropicApiKey, end))
+                } else {
+                    try_prefixed_token(
+                        input,
+                        i,
+                        b"sk-proj-",
+                        24,
+                        is_token_char,
+                        false,
+                        Some(&mut token_run_cache),
+                    )
+                    .map(|end| (SecretKind::OpenAiApiKey, end))
+                }
+            }
+            b'r' => try_prefixed_token(
+                input,
+                i,
+                b"rk_live_",
+                24,
+                is_token_char,
+                false,
+                Some(&mut token_run_cache),
+            )
+            .map(|end| (SecretKind::StripeSecretKey, end)),
+            b'x' => try_slack_token(input, i, &mut token_run_cache)
+                .map(|end| (SecretKind::SlackToken, end)),
+            b'n' => try_prefixed_token(input, i, b"npm_", 32, is_ascii_alnum_byte, true, None)
                 .map(|end| (SecretKind::NpmToken, end)),
-            b'p' => try_prefixed_token(input, i, b"pypi-AgEI", 40, is_token_char, false)
-                .map(|end| (SecretKind::PyPiToken, end)),
+            b'p' => try_prefixed_token(
+                input,
+                i,
+                b"pypi-AgEI",
+                40,
+                is_token_char,
+                false,
+                Some(&mut token_run_cache),
+            )
+            .map(|end| (SecretKind::PyPiToken, end)),
             b'e' => try_jwt_token(input, i).map(|end| (SecretKind::JwtToken, end)),
             _ => None,
         };
@@ -672,17 +799,27 @@ fn try_prefixed_token(
     min_body_len: usize,
     body_pred: fn(u8) -> bool,
     require_right_word_boundary: bool,
+    cached_token_run: Option<&mut (usize, usize)>,
 ) -> Option<usize> {
     if !has_left_word_boundary(input, pos) || !input[pos..].starts_with(prefix) {
         return None;
     }
     let body_start = pos + prefix.len();
-    let mut end = body_start;
-    while end < input.len() && body_pred(input[end]) {
-        end += 1;
-    }
+    let end = if let Some(cache) = cached_token_run {
+        token_char_run_end(input, body_start, cache)
+    } else {
+        let max_end = (body_start + MAX_STRUCTURED_TOKEN_BODY_LEN).min(input.len());
+        let mut end = body_start;
+        while end < max_end && body_pred(input[end]) {
+            end += 1;
+        }
+        if end < input.len() && body_pred(input[end]) {
+            return None;
+        }
+        end
+    };
     let body_len = end - body_start;
-    if body_len < min_body_len {
+    if body_len < min_body_len || body_len > MAX_STRUCTURED_TOKEN_BODY_LEN {
         return None;
     }
     if require_right_word_boundary && end < input.len() && is_word_byte(input[end]) {
@@ -730,18 +867,50 @@ fn try_google_api_key(input: &[u8], pos: usize) -> Option<usize> {
     Some(pos + 39)
 }
 
-fn try_github_token(input: &[u8], pos: usize) -> Option<usize> {
+fn try_github_token(
+    input: &[u8],
+    pos: usize,
+    cached_token_run: &mut (usize, usize),
+) -> Option<usize> {
     for prefix in [b"ghp_", b"gho_", b"ghu_", b"ghs_", b"ghr_"] {
-        if let Some(end) = try_prefixed_token(input, pos, prefix, 36, is_token_char, false) {
+        if let Some(end) = try_prefixed_token(
+            input,
+            pos,
+            prefix,
+            36,
+            is_token_char,
+            false,
+            Some(&mut *cached_token_run),
+        ) {
             return Some(end);
         }
     }
-    try_prefixed_token(input, pos, b"github_pat_", 22, is_token_char, false)
+    try_prefixed_token(
+        input,
+        pos,
+        b"github_pat_",
+        22,
+        is_token_char,
+        false,
+        Some(cached_token_run),
+    )
 }
 
-fn try_slack_token(input: &[u8], pos: usize) -> Option<usize> {
+fn try_slack_token(
+    input: &[u8],
+    pos: usize,
+    cached_token_run: &mut (usize, usize),
+) -> Option<usize> {
     for prefix in [b"xoxb-", b"xoxp-", b"xoxa-", b"xoxr-"] {
-        if let Some(end) = try_prefixed_token(input, pos, prefix, 20, is_token_char, false) {
+        if let Some(end) = try_prefixed_token(
+            input,
+            pos,
+            prefix,
+            20,
+            is_token_char,
+            false,
+            Some(&mut *cached_token_run),
+        ) {
             return Some(end);
         }
     }
@@ -944,6 +1113,12 @@ fn is_placeholder_or_non_secret_value(val: &[u8]) -> bool {
     false
 }
 
+fn is_auth_header_identifier(ident: &[u8]) -> bool {
+    ident.eq_ignore_ascii_case(b"authorization")
+        || ident.eq_ignore_ascii_case(b"proxy-authorization")
+        || ident.eq_ignore_ascii_case(b"proxy_authorization")
+}
+
 fn scan_high_entropy_assignments(input: &[u8], out: &mut Vec<RawFinding>) {
     let len = input.len();
     let mut i = 0usize;
@@ -958,7 +1133,10 @@ fn scan_high_entropy_assignments(input: &[u8], out: &mut Vec<RawFinding>) {
             i += 1;
         }
         let ident_end = i;
-        if !is_secret_key_identifier(&input[ident_start..ident_end]) {
+        let ident = &input[ident_start..ident_end];
+        let is_secret_key = is_secret_key_identifier(ident);
+        let is_auth_header = !is_secret_key && is_auth_header_identifier(ident);
+        if !is_secret_key && !is_auth_header {
             continue;
         }
 
@@ -1004,6 +1182,7 @@ fn scan_high_entropy_assignments(input: &[u8], out: &mut Vec<RawFinding>) {
             continue;
         }
 
+        let mut saw_auth_scheme = false;
         if !matches!(input[cursor], b'"' | b'\'' | b'`') {
             for &scheme in AUTH_SCHEMES {
                 if input[cursor..].len() > scheme.len()
@@ -1013,6 +1192,7 @@ fn scan_high_entropy_assignments(input: &[u8], out: &mut Vec<RawFinding>) {
                     while cursor < len && matches!(input[cursor], b' ' | b'\t') {
                         cursor += 1;
                     }
+                    saw_auth_scheme = true;
                     break;
                 }
             }
@@ -1024,7 +1204,7 @@ fn scan_high_entropy_assignments(input: &[u8], out: &mut Vec<RawFinding>) {
         let (mut val_start, val_end) = if matches!(input[cursor], b'"' | b'\'' | b'`') {
             let quote = input[cursor];
             let start = cursor + 1;
-            let limit = (start + MAX_ASSIGNMENT_VALUE_LEN).min(len);
+            let limit = (start + MAX_UNQUOTED_SCAN_LEN).min(len);
             let mut end = start;
             let mut found_close = false;
             while end < limit && input[end] != b'\n' && input[end] != b'\r' {
@@ -1040,34 +1220,46 @@ fn scan_high_entropy_assignments(input: &[u8], out: &mut Vec<RawFinding>) {
             (start, end)
         } else {
             let start = cursor;
-            let limit = (start + MAX_ASSIGNMENT_VALUE_LEN).min(len);
+            let limit = (start + MAX_UNQUOTED_SCAN_LEN).min(len);
             let mut end = start;
             while end < limit && !is_unquoted_value_delimiter(input[end]) {
                 end += 1;
             }
+            while end > start && input[end - 1] == b'.' {
+                end -= 1;
+            }
             (start, end)
         };
 
-        let raw_val = &input[val_start..val_end];
-        for &scheme in AUTH_SCHEMES {
-            if raw_val.len() > scheme.len() && raw_val[..scheme.len()].eq_ignore_ascii_case(scheme)
-            {
-                val_start += scheme.len();
-                while val_start < val_end && input[val_start] == b' ' {
-                    val_start += 1;
+        if !saw_auth_scheme {
+            let raw_val = &input[val_start..val_end];
+            for &scheme in AUTH_SCHEMES {
+                if raw_val.len() > scheme.len()
+                    && raw_val[..scheme.len()].eq_ignore_ascii_case(scheme)
+                {
+                    val_start += scheme.len();
+                    while val_start < val_end && matches!(input[val_start], b' ' | b'\t') {
+                        val_start += 1;
+                    }
+                    saw_auth_scheme = true;
+                    break;
                 }
-                break;
             }
+        }
+
+        if is_auth_header && !saw_auth_scheme {
+            continue;
         }
 
         let val = &input[val_start..val_end];
         if val.len() < MIN_HIGH_ENTROPY_LEN {
             continue;
         }
-        if is_placeholder_or_non_secret_value(val) {
+        let eval_slice = &val[..val.len().min(MAX_ASSIGNMENT_VALUE_LEN)];
+        if is_placeholder_or_non_secret_value(eval_slice) {
             continue;
         }
-        if shannon_entropy_bits(val) < MIN_HIGH_ENTROPY_BITS {
+        if shannon_entropy_bits(eval_slice) < MIN_HIGH_ENTROPY_BITS {
             continue;
         }
 

@@ -6,9 +6,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 use wardline_log::{
-    export_events, export_events_filtered, format_frames_as_cef, format_frames_as_ocsf,
-    format_frames_as_otlp_json, format_frames_as_syslog, read_log_frames, trigger_panic_freeze,
-    AuditEvent, EventFilter, ExportFormat, WalWriter,
+    compute_stats, export_events, export_events_filtered, format_frames_as_cef,
+    format_frames_as_ocsf, format_frames_as_otlp_json, format_frames_as_syslog, query_events,
+    read_log_frames, trigger_panic_freeze, verify_and_read_log_frames, AuditEvent, EventFilter,
+    ExportFormat, LogError, WalWriter,
 };
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -605,4 +606,63 @@ fn filtered_export_and_empty_inputs_work_across_all_siem_formats() {
         export_events_filtered(&log, ExportFormat::Syslog, &filter).expect("filtered syslog");
     assert_eq!(syslog.lines().count(), 1);
     assert!(syslog.contains("rule_id=\"deny-lolbin-ps\""));
+}
+
+#[test]
+fn tampered_wal_payload_fails_closed_in_verify_and_read_export_query_and_stats() {
+    let dir = TempDirGuard::new("tamper_fail_closed");
+    let log = dir.path().join("audit.wlog");
+    write_diverse_wal(&log);
+
+    // Baseline: single-pass verify_and_read_log_frames returns report + all frames.
+    let (report, frames) = verify_and_read_log_frames(&log, None).expect("valid baseline wal");
+    assert!(report.valid);
+    assert_eq!(report.total_frames, frames.len() as u64);
+    assert!(report.frozen);
+
+    // Mutate an event payload in-place with an equal-length UTF-8 string so canonical CBOR
+    // framing stays completely valid while breaking the BLAKE3 record_hash chain.
+    let mut raw = fs::read(&log).expect("read wal bytes");
+    let orig = b"blocked by LOLBin policy";
+    let forged = b"allowed by LOLBin policy";
+    assert_eq!(orig.len(), forged.len());
+    let pos = raw
+        .windows(orig.len())
+        .position(|w| w == orig)
+        .expect("locate reason payload in wal");
+    raw[pos..pos + forged.len()].copy_from_slice(forged);
+    fs::write(&log, &raw).expect("write tampered wal");
+
+    // Unverified raw frame decode still succeeds (proving CBOR stayed canonical),
+    // while every verified read/query/stats/export API MUST fail closed with ChainTamper.
+    assert!(
+        read_log_frames(&log).is_ok(),
+        "equal-length string mutation should keep CBOR canonical"
+    );
+    assert!(matches!(
+        verify_and_read_log_frames(&log, None),
+        Err(LogError::ChainTamper(4, _))
+    ));
+    assert!(matches!(
+        query_events(&log, &EventFilter::default()),
+        Err(LogError::ChainTamper(4, _))
+    ));
+    assert!(matches!(
+        compute_stats(&log),
+        Err(LogError::ChainTamper(4, _))
+    ));
+    for fmt in [
+        ExportFormat::Json,
+        ExportFormat::Jsonl,
+        ExportFormat::Csv,
+        ExportFormat::Cef,
+        ExportFormat::Ocsf,
+        ExportFormat::Otlp,
+        ExportFormat::Syslog,
+    ] {
+        assert!(
+            matches!(export_events(&log, fmt), Err(LogError::ChainTamper(4, _))),
+            "expected ChainTamper for tampered WAL export format {fmt:?}"
+        );
+    }
 }

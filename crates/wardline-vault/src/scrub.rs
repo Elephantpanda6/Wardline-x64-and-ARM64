@@ -10,6 +10,7 @@ pub struct StreamingScrubber {
     secrets: Vec<(String, SecretBytes)>,
     max_len: usize,
     pending: Vec<u8>,
+    scrubbed_hits: usize,
 }
 
 impl StreamingScrubber {
@@ -37,7 +38,12 @@ impl StreamingScrubber {
             secrets: filtered,
             max_len,
             pending: Vec::new(),
+            scrubbed_hits: 0,
         }
+    }
+
+    pub fn scrubbed_hits(&self) -> usize {
+        self.scrubbed_hits
     }
 
     pub fn push_chunk(&mut self, chunk: &[u8]) -> Vec<u8> {
@@ -126,6 +132,7 @@ impl StreamingScrubber {
                 out.extend_from_slice(&self.pending[cursor..s]);
             }
             out.extend_from_slice(format!("[WARDLINE_REDACTED:{gid}]").as_bytes());
+            self.scrubbed_hits = self.scrubbed_hits.saturating_add(1);
             cursor = e.max(cursor);
         }
         if cursor < emit_until {
@@ -166,6 +173,7 @@ mod tests {
             String::from_utf8(full).unwrap(),
             "prefix [WARDLINE_REDACTED:gh] suffix"
         );
+        assert_eq!(scrubber.scrubbed_hits(), 1);
     }
 
     #[test]
@@ -187,5 +195,32 @@ mod tests {
         assert!(!text.contains("_TAIL_999"), "leaked s2 tail: {text}");
         assert!(text.starts_with("before [WARDLINE_REDACTED:"));
         assert!(text.ends_with("] after"));
+        assert_eq!(scrubber.scrubbed_hits(), 1);
+    }
+
+    #[test]
+    fn scrubbed_hits_tracks_clean_and_multi_match_streams_accurately() {
+        let secret = ["synthetic_", "vault_", "secret_42"].concat().into_bytes();
+        let mut clean = StreamingScrubber::new(vec![("s".into(), secret.clone())]);
+        let _ = clean.push_chunk(b"nothing sensitive here");
+        let _ = clean.finish();
+        assert_eq!(clean.scrubbed_hits(), 0);
+
+        let mut multi = StreamingScrubber::new(vec![("s".into(), secret.clone())]);
+        let mut header_val = b"hdr=".to_vec();
+        header_val.extend_from_slice(&secret);
+        let _ = multi.push_chunk(&header_val);
+        let _ = multi.finish();
+        assert_eq!(multi.scrubbed_hits(), 1);
+
+        let mut body = b"a=".to_vec();
+        body.extend_from_slice(&secret);
+        body.extend_from_slice(b"&b=");
+        body.extend_from_slice(&secret);
+        for chunk in body.chunks(7) {
+            let _ = multi.push_chunk(chunk);
+        }
+        let _ = multi.finish();
+        assert_eq!(multi.scrubbed_hits(), 3);
     }
 }

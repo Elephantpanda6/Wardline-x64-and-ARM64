@@ -20,6 +20,13 @@ use crate::manifest::CompiledPolicy;
 use crate::sessions::SessionPhase;
 use crate::PolicyError;
 
+/// Maximum raw byte length accepted by [`parse_test_suite_toml`].
+pub const MAX_SUITE_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum number of `[[case]]` entries accepted in a single policy test suite.
+pub const MAX_TEST_CASES: usize = 10_000;
+/// Maximum number of argv entries accepted per `exec` test case.
+pub const MAX_ARGS_PER_CASE: usize = 256;
+
 /// Expected policy evaluation outcome for a declarative unit-test case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -67,6 +74,7 @@ where
 
 /// Single declarative policy test case parsed from `[[case]]` TOML entries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyTestCase {
     pub name: String,
     pub kind: TestCaseKind,
@@ -91,6 +99,7 @@ pub struct PolicyTestCase {
 
 /// Declarative collection of policy test cases parsed from a TOML suite file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyTestSuite {
     #[serde(default)]
     pub name: Option<String>,
@@ -122,9 +131,9 @@ pub struct PolicyTestReport {
 }
 
 impl PolicyTestReport {
-    /// Returns `true` when every test case in the suite passed (`failed == 0`).
+    /// Returns `true` when at least one test case ran and every case passed.
     pub fn all_passed(&self) -> bool {
-        self.failed == 0 && self.passed == self.total
+        self.total > 0 && self.failed == 0 && self.passed == self.total
     }
 
     /// Renders a human-readable summary of all test case outcomes and failure diagnostics.
@@ -168,27 +177,83 @@ impl PolicyTestReport {
 }
 
 fn build_action_request(case: &PolicyTestCase) -> Result<ActionRequest, String> {
+    if case.args.len() > MAX_ARGS_PER_CASE {
+        return Err(format!(
+            "case has {} args, exceeding maximum allowed {}",
+            case.args.len(),
+            MAX_ARGS_PER_CASE
+        ));
+    }
+    if let Some(rule_id) = case.expected_rule_id.as_deref() {
+        if rule_id.trim().is_empty() {
+            return Err("'expected_rule_id' must not be empty or whitespace".to_string());
+        }
+    }
+    if let Some(needle) = case.expected_reason_contains.as_deref() {
+        if needle.trim().is_empty() {
+            return Err("'expected_reason_contains' must not be empty or whitespace".to_string());
+        }
+    }
+
     match case.kind {
-        TestCaseKind::Exec => match case.executable.as_deref() {
-            Some(exe) if !exe.trim().is_empty() => Ok(ActionRequest::ProcessExec {
-                executable: exe.to_string(),
-                args: case.args.clone(),
-            }),
-            _ => Err("case of kind 'exec' requires a non-empty 'executable'".to_string()),
-        },
-        TestCaseKind::FsRead => match case.path.as_deref() {
-            Some(path) if !path.trim().is_empty() => Ok(ActionRequest::FsRead {
-                path: path.to_string(),
-            }),
-            _ => Err("case of kind 'fs_read' requires a non-empty 'path'".to_string()),
-        },
-        TestCaseKind::FsWrite => match case.path.as_deref() {
-            Some(path) if !path.trim().is_empty() => Ok(ActionRequest::FsWrite {
-                path: path.to_string(),
-            }),
-            _ => Err("case of kind 'fs_write' requires a non-empty 'path'".to_string()),
-        },
+        TestCaseKind::Exec => {
+            if case.path.is_some() || case.method.is_some() || case.url.is_some() {
+                return Err(
+                    "case of kind 'exec' must not set extraneous 'path', 'method', or 'url' fields"
+                        .to_string(),
+                );
+            }
+            match case.executable.as_deref() {
+                Some(exe) if !exe.trim().is_empty() => Ok(ActionRequest::ProcessExec {
+                    executable: exe.to_string(),
+                    args: case.args.clone(),
+                }),
+                _ => Err("case of kind 'exec' requires a non-empty 'executable'".to_string()),
+            }
+        }
+        TestCaseKind::FsRead => {
+            if case.executable.is_some()
+                || !case.args.is_empty()
+                || case.method.is_some()
+                || case.url.is_some()
+            {
+                return Err(
+                    "case of kind 'fs_read' must not set extraneous 'executable', 'args', 'method', or 'url' fields"
+                        .to_string(),
+                );
+            }
+            match case.path.as_deref() {
+                Some(path) if !path.trim().is_empty() => Ok(ActionRequest::FsRead {
+                    path: path.to_string(),
+                }),
+                _ => Err("case of kind 'fs_read' requires a non-empty 'path'".to_string()),
+            }
+        }
+        TestCaseKind::FsWrite => {
+            if case.executable.is_some()
+                || !case.args.is_empty()
+                || case.method.is_some()
+                || case.url.is_some()
+            {
+                return Err(
+                    "case of kind 'fs_write' must not set extraneous 'executable', 'args', 'method', or 'url' fields"
+                        .to_string(),
+                );
+            }
+            match case.path.as_deref() {
+                Some(path) if !path.trim().is_empty() => Ok(ActionRequest::FsWrite {
+                    path: path.to_string(),
+                }),
+                _ => Err("case of kind 'fs_write' requires a non-empty 'path'".to_string()),
+            }
+        }
         TestCaseKind::Http => {
+            if case.executable.is_some() || !case.args.is_empty() || case.path.is_some() {
+                return Err(
+                    "case of kind 'http' must not set extraneous 'executable', 'args', or 'path' fields"
+                        .to_string(),
+                );
+            }
             let Some(method) = case.method else {
                 return Err("case of kind 'http' requires 'method'".to_string());
             };
@@ -206,15 +271,29 @@ fn build_action_request(case: &PolicyTestCase) -> Result<ActionRequest, String> 
 
 /// Parses and validates a declarative TOML policy test suite fail-closed.
 ///
-/// Rejects empty suites, unnamed test cases, and any case missing the required fields
-/// for its [`TestCaseKind`] (`executable` for `exec`, `path` for `fs_read`/`fs_write`,
-/// `method` and `url` for `http`).
+/// Rejects oversized suites, unknown fields, empty suites, excessive case/arg counts,
+/// empty assertion matchers, extraneous cross-kind fields, unnamed test cases, and any
+/// case missing the required fields for its [`TestCaseKind`].
 pub fn parse_test_suite_toml(src: &str) -> Result<PolicyTestSuite, PolicyError> {
+    if src.len() > MAX_SUITE_BYTES {
+        return Err(PolicyError::Validation(format!(
+            "policy test suite size {} bytes exceeds maximum allowed {} bytes",
+            src.len(),
+            MAX_SUITE_BYTES
+        )));
+    }
     let suite: PolicyTestSuite = toml::from_str(src)?;
     if suite.cases.is_empty() {
         return Err(PolicyError::Validation(
             "policy test suite must declare at least one [[case]]".into(),
         ));
+    }
+    if suite.cases.len() > MAX_TEST_CASES {
+        return Err(PolicyError::Validation(format!(
+            "policy test suite declares {} cases, exceeding maximum allowed {}",
+            suite.cases.len(),
+            MAX_TEST_CASES
+        )));
     }
     for (idx, case) in suite.cases.iter().enumerate() {
         let case_num = idx + 1;

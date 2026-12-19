@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ed25519_dalek::{Signer, SigningKey};
 use wardline_log::{trigger_panic_freeze, AuditEvent, WalWriter};
+use wardline_verify::bundle::MAX_BUNDLE_FILE_BYTES;
 use wardline_verify::{
     create_signed_incident_bundle, read_signed_incident_bundle, verify_signed_incident_bundle,
     write_signed_incident_bundle, SignedIncidentBundle, INCIDENT_BUNDLE_FORMAT_VERSION,
@@ -405,4 +406,159 @@ fn bundle_creation_fails_closed_on_tampered_wal_or_bad_seal_key() {
         1_750_000_014_000,
     )
     .is_err());
+}
+
+#[cfg(unix)]
+fn create_bundle_symlink(target: &Path, link: &Path) -> bool {
+    std::os::unix::fs::symlink(target, link).is_ok()
+}
+
+#[cfg(windows)]
+fn create_bundle_symlink(target: &Path, link: &Path) -> bool {
+    std::os::windows::fs::symlink_file(target, link).is_ok()
+}
+
+#[test]
+fn anomaly_tripped_and_subagent_revoked_generate_proofs_and_omission_fails_closed() {
+    let tmp = TempDirGuard::new("v11_incidents");
+    let log = tmp.path().join("v11.wlog");
+    let bundle_seed = seed_bytes(RFC8032_SEED_1_HEX);
+
+    let writer = WalWriter::new(&log, None, 1).expect("create WalWriter");
+    let ts = 1_760_000_000_000u64;
+    writer
+        .append(
+            ts,
+            AuditEvent::SessionStarted {
+                session_id: "sess-v11".into(),
+                policy_name: "strict".into(),
+                distro: "win-x64".into(),
+            },
+        )
+        .expect("session started");
+    writer
+        .append(
+            ts + 100,
+            AuditEvent::SubagentSpawned {
+                session_id: "sess-v11".into(),
+                agent_id: "sub-1".into(),
+                parent_agent_id: "root".into(),
+                label: "worker".into(),
+                depth: 1,
+                max_actions: Some(10),
+                isolated_escrow: true,
+            },
+        )
+        .expect("subagent spawned");
+    writer
+        .append(
+            ts + 200,
+            AuditEvent::SubagentRevoked {
+                session_id: "sess-v11".into(),
+                root_agent_id: "sub-1".into(),
+                revoked_agent_ids: vec!["sub-1".into()],
+                reason: "containment revoke".into(),
+            },
+        )
+        .expect("subagent revoked");
+    writer
+        .append(
+            ts + 300,
+            AuditEvent::AnomalyTripped {
+                session_id: "sess-v11".into(),
+                action: "lockdown".into(),
+                reason: "secret leak burst".into(),
+                cooldown_until_unix_s: 1_760_000_120,
+            },
+        )
+        .expect("anomaly tripped");
+    writer
+        .append(ts + 400, AuditEvent::Checkpoint)
+        .expect("checkpoint");
+
+    let bundle = create_signed_incident_bundle(&log, bundle_seed, None, None, ts + 500)
+        .expect("create v1.1 incident bundle");
+    assert_eq!(bundle.payload.incident_proofs.len(), 2);
+    assert_eq!(
+        bundle.payload.incident_proofs[0].event_type,
+        "subagent_revoked"
+    );
+    assert_eq!(bundle.payload.incident_proofs[0].seq, 2);
+    assert_eq!(
+        bundle.payload.incident_proofs[1].event_type,
+        "anomaly_tripped"
+    );
+    assert_eq!(bundle.payload.incident_proofs[1].seq, 3);
+
+    let report = verify_signed_incident_bundle(&bundle, Some(RFC8032_PUB_1_HEX))
+        .expect("verify v1.1 incident bundle");
+    assert!(report.valid);
+    assert_eq!(report.incident_proofs_verified, 2);
+
+    // Stripping SubagentRevoked proof MUST fail closed even when re-signed.
+    let mut missing_revoked = bundle.clone();
+    missing_revoked
+        .payload
+        .incident_proofs
+        .retain(|p| p.event_type != "subagent_revoked");
+    resign_bundle_with_seed(&mut missing_revoked, bundle_seed);
+    assert!(verify_signed_incident_bundle(&missing_revoked, Some(RFC8032_PUB_1_HEX)).is_err());
+
+    // Stripping AnomalyTripped proof MUST fail closed even when re-signed.
+    let mut missing_anomaly = bundle;
+    missing_anomaly
+        .payload
+        .incident_proofs
+        .retain(|p| p.event_type != "anomaly_tripped");
+    resign_bundle_with_seed(&mut missing_anomaly, bundle_seed);
+    assert!(verify_signed_incident_bundle(&missing_anomaly, Some(RFC8032_PUB_1_HEX)).is_err());
+}
+
+#[test]
+fn bundle_io_rejects_oversized_directory_and_symlink_paths_and_overwrites_atomically() {
+    let tmp = TempDirGuard::new("bundle_io_hardening");
+    let log = tmp.path().join("incident.wlog");
+    let bundle_seed = seed_bytes(RFC8032_SEED_1_HEX);
+    write_incident_wal(&log, None);
+
+    let bundle = create_signed_incident_bundle(&log, bundle_seed, None, None, 1_760_000_010_000)
+        .expect("create bundle");
+
+    // 1. Atomic write and overwrite of an existing regular file leaves no stray .tmp files.
+    let bundle_path = tmp.path().join("evidence.bundle.json");
+    write_signed_incident_bundle(&bundle_path, &bundle).expect("first write");
+    write_signed_incident_bundle(&bundle_path, &bundle).expect("atomic overwrite");
+    let loaded = read_signed_incident_bundle(&bundle_path).expect("read overwritten bundle");
+    assert_eq!(loaded, bundle);
+    for entry in fs::read_dir(tmp.path()).expect("read dir") {
+        let name = entry.expect("entry").file_name();
+        assert!(
+            !name.to_string_lossy().ends_with(".tmp"),
+            "unexpected leftover temp file: {:?}",
+            name
+        );
+    }
+
+    // 2. Reading or writing a directory fails closed.
+    assert!(read_signed_incident_bundle(tmp.path()).is_err());
+    assert!(write_signed_incident_bundle(tmp.path(), &bundle).is_err());
+
+    // 3. Oversized bundle file (> MAX_BUNDLE_FILE_BYTES) fails closed without full load.
+    let oversized_path = tmp.path().join("oversized.bundle.json");
+    {
+        let f = fs::File::create(&oversized_path).expect("create oversized file");
+        f.set_len((MAX_BUNDLE_FILE_BYTES + 1) as u64)
+            .expect("set oversized length");
+    }
+    assert!(read_signed_incident_bundle(&oversized_path).is_err());
+
+    // 4. Symlink target fails closed on both read and write.
+    let symlink_path = tmp.path().join("symlink.bundle.json");
+    let link_created = create_bundle_symlink(&bundle_path, &symlink_path);
+    #[cfg(unix)]
+    assert!(link_created, "unix symlink creation must succeed");
+    if link_created {
+        assert!(read_signed_incident_bundle(&symlink_path).is_err());
+        assert!(write_signed_incident_bundle(&symlink_path, &bundle).is_err());
+    }
 }

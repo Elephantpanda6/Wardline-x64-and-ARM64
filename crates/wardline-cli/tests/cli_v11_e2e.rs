@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 use uuid::Uuid;
 use wardline_cert::CertAuthority;
-use wardline_log::{AuditEvent, WalWriter};
+use wardline_log::{verify_and_read_log_frames, AuditEvent, WalWriter, WAL_MAGIC};
 use wardline_mcp::ToolPinStore;
 
 const WARDLINE_BIN: &str = env!("CARGO_BIN_EXE_wardline");
@@ -784,4 +784,401 @@ fn mcp_gateway_serves_initialize_and_tools_list_over_stdio() {
     );
     assert_eq!(lines[1]["id"], 2);
     assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn run_cedar_enforces_forbid_in_dry_run_and_fails_closed_on_missing_or_malformed() {
+    let tmp = TempDirGuard::new("run_cedar_dry_run");
+    let policy_dir = tmp.path().join("policies");
+    let workspace_dir = tmp.path().join("workspace");
+    fs::create_dir_all(&policy_dir).unwrap();
+    fs::create_dir_all(&workspace_dir).unwrap();
+
+    let policy_path = policy_dir.join("allow_wardline.toml");
+    fs::write(
+        &policy_path,
+        r#"version = 1
+name = "cli-v11-cedar-dry-run"
+
+[execution]
+isolation = "L1"
+deny_lolbins = true
+deny_scripts = true
+allow_binaries = ["wardline"]
+
+[filesystem]
+workspace_read = ["."]
+workspace_write = ["out"]
+
+[network]
+egress_mode = "blocked"
+"#,
+    )
+    .unwrap();
+
+    let forbid_cedar = policy_dir.join("forbid_wardline.cedar");
+    fs::write(
+        &forbid_cedar,
+        r#"permit(principal, action, resource);
+forbid(
+    principal,
+    action == Wardline::Action::"proc_exec",
+    resource
+) when {
+    resource like "*wardline*"
+};
+"#,
+    )
+    .unwrap();
+
+    let permit_cedar = policy_dir.join("permit_all.cedar");
+    fs::write(&permit_cedar, "permit(principal, action, resource);\n").unwrap();
+
+    let malformed_cedar = policy_dir.join("malformed.cedar");
+    fs::write(
+        &malformed_cedar,
+        "permit(principal, action, resource) when { context.nonexistent_attr };\n",
+    )
+    .unwrap();
+
+    let missing_cedar = policy_dir.join("does_not_exist.cedar");
+
+    let pol_s = policy_path.to_string_lossy().into_owned();
+    let ws_s = workspace_dir.to_string_lossy().into_owned();
+    let forbid_s = forbid_cedar.to_string_lossy().into_owned();
+    let permit_s = permit_cedar.to_string_lossy().into_owned();
+    let malformed_s = malformed_cedar.to_string_lossy().into_owned();
+    let missing_s = missing_cedar.to_string_lossy().into_owned();
+
+    // Baseline: TOML policy allows WARDLINE_BIN in dry-run (exit 0).
+    let baseline = run_cli(&[
+        "run",
+        "--policy",
+        &pol_s,
+        "--base-dir",
+        &ws_s,
+        "--dry-run",
+        "--json",
+        WARDLINE_BIN,
+    ]);
+    assert_eq!(
+        exit_code(&baseline),
+        0,
+        "stdout={} stderr={}",
+        stdout_str(&baseline),
+        stderr_str(&baseline)
+    );
+
+    // Cedar forbid rule overrides TOML Allow in dry-run -> exit 2 with cedar.abac rule.
+    let denied = run_cli(&[
+        "run",
+        "--policy",
+        &pol_s,
+        "--base-dir",
+        &ws_s,
+        "--cedar",
+        &forbid_s,
+        "--dry-run",
+        "--json",
+        WARDLINE_BIN,
+    ]);
+    assert_eq!(
+        exit_code(&denied),
+        2,
+        "stdout={} stderr={}",
+        stdout_str(&denied),
+        stderr_str(&denied)
+    );
+    let denied_val = parse_stdout_json(&denied);
+    assert_eq!(denied_val["matched_rule"], "cedar.abac");
+    assert_eq!(denied_val["decision"]["decision"], "deny");
+    assert!(
+        denied_val["decision"]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("Cedar")),
+        "unexpected Cedar deny payload: {denied_val}"
+    );
+
+    // Permissive Cedar file permits TOML-allowed binary -> exit 0.
+    let allowed = run_cli(&[
+        "run",
+        "--policy",
+        &pol_s,
+        "--base-dir",
+        &ws_s,
+        "--cedar",
+        &permit_s,
+        "--dry-run",
+        "--json",
+        WARDLINE_BIN,
+    ]);
+    assert_eq!(
+        exit_code(&allowed),
+        0,
+        "stdout={} stderr={}",
+        stdout_str(&allowed),
+        stderr_str(&allowed)
+    );
+
+    // Missing --cedar file MUST fail closed (exit 1) even without --policy-pubkey.
+    let missing_out = run_cli(&[
+        "run",
+        "--policy",
+        &pol_s,
+        "--base-dir",
+        &ws_s,
+        "--cedar",
+        &missing_s,
+        "--dry-run",
+        WARDLINE_BIN,
+    ]);
+    assert_eq!(
+        exit_code(&missing_out),
+        1,
+        "stdout={} stderr={}",
+        stdout_str(&missing_out),
+        stderr_str(&missing_out)
+    );
+
+    // Malformed --cedar file MUST fail closed (exit 1) even without --policy-pubkey.
+    let malformed_out = run_cli(&[
+        "run",
+        "--policy",
+        &pol_s,
+        "--base-dir",
+        &ws_s,
+        "--cedar",
+        &malformed_s,
+        "--dry-run",
+        WARDLINE_BIN,
+    ]);
+    assert_eq!(
+        exit_code(&malformed_out),
+        1,
+        "stdout={} stderr={}",
+        stdout_str(&malformed_out),
+        stderr_str(&malformed_out)
+    );
+}
+
+#[test]
+fn audit_export_cef_fails_closed_on_tampered_wal() {
+    let tmp = TempDirGuard::new("audit_export_tampered");
+    let log_path = tmp.path().join("tampered.wlog");
+    let writer = WalWriter::new(&log_path, None, 16).expect("create wal");
+    let now = unix_now_ms();
+    writer
+        .append(
+            now,
+            AuditEvent::SessionStarted {
+                session_id: "sess-tamper".into(),
+                policy_name: "cli-v11-strict".into(),
+                distro: "windows-x64".into(),
+            },
+        )
+        .unwrap();
+    writer
+        .append(
+            now + 1,
+            AuditEvent::PolicyDecision {
+                action: "exec:powershell.exe".into(),
+                decision: "deny".into(),
+                reason: "LOLBin blocked".into(),
+                rule_id: Some("execution.deny_lolbins".into()),
+                cert_id: None,
+            },
+        )
+        .unwrap();
+
+    let log_s = log_path.to_string_lossy().into_owned();
+
+    // Valid WAL exports cleanly.
+    let ok_out = run_cli(&["audit", "export", "--log", &log_s, "--format", "cef"]);
+    assert_eq!(exit_code(&ok_out), 0, "stderr={}", stderr_str(&ok_out));
+
+    // Tamper with frame 1's event payload while preserving seq/prev_hash/record_hash in valid CBOR.
+    let (_report, mut frames) =
+        verify_and_read_log_frames(&log_path, None).expect("read verified WAL");
+    assert_eq!(frames.len(), 2);
+    frames[1].event = AuditEvent::PolicyDecision {
+        action: "exec:powershell.exe".into(),
+        decision: "allow".into(),
+        reason: "forged allow".into(),
+        rule_id: Some("execution.allow".into()),
+        cert_id: None,
+    };
+    let mut wire = Vec::new();
+    for frame in &frames {
+        let mut cbor = Vec::new();
+        ciborium::into_writer(frame, &mut cbor).expect("encode canonical CBOR");
+        let len_u32 = u32::try_from(cbor.len()).expect("frame len");
+        wire.extend_from_slice(&WAL_MAGIC);
+        wire.extend_from_slice(&len_u32.to_le_bytes());
+        wire.extend_from_slice(&cbor);
+    }
+    fs::write(&log_path, &wire).unwrap();
+
+    let tampered_payload_out = run_cli(&["audit", "export", "--log", &log_s, "--format", "cef"]);
+    assert_ne!(
+        exit_code(&tampered_payload_out),
+        0,
+        "audit export must fail closed on payload-mutated WAL; stdout={}",
+        stdout_str(&tampered_payload_out)
+    );
+
+    // Raw byte corruption must also fail closed.
+    let mut raw = fs::read(&log_path).unwrap();
+    let mid = raw.len() / 2;
+    raw[mid] ^= 0xFF;
+    fs::write(&log_path, &raw).unwrap();
+
+    let corrupt_out = run_cli(&["audit", "export", "--log", &log_s, "--format", "cef"]);
+    assert_ne!(
+        exit_code(&corrupt_out),
+        0,
+        "audit export must fail closed on corrupted WAL; stdout={}",
+        stdout_str(&corrupt_out)
+    );
+}
+
+#[test]
+fn mcp_gateway_rejects_require_approval_and_unresolved_upstream_commands() {
+    let tmp = TempDirGuard::new("mcp_gw_approval");
+    let pins_path = tmp.path().join("pins.json");
+
+    let approval_policy_path = tmp.path().join("approval_policy.toml");
+    fs::write(
+        &approval_policy_path,
+        r#"version = 1
+name = "mcp-gateway-require-approval"
+
+[execution]
+isolation = "L1"
+deny_lolbins = true
+deny_scripts = true
+allow_binaries = ["wardline"]
+
+[[approvals.require_for]]
+action = "exec"
+binaries = ["wardline"]
+reason = "manual approval required for upstream MCP binary"
+
+[filesystem]
+workspace_read = ["."]
+workspace_write = ["out"]
+
+[network]
+egress_mode = "blocked"
+"#,
+    )
+    .unwrap();
+
+    let approval_cfg_path = tmp.path().join("gateway_approval.json");
+    fs::write(
+        &approval_cfg_path,
+        serde_json::to_vec_pretty(&json!({
+            "servers": [
+                {
+                    "name": "gated",
+                    "command": WARDLINE_BIN,
+                    "args": ["--version"]
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let approval_pol_s = approval_policy_path.to_string_lossy().into_owned();
+    let pins_s = pins_path.to_string_lossy().into_owned();
+    let approval_cfg_s = approval_cfg_path.to_string_lossy().into_owned();
+
+    // Upstream server command hitting Decision::RequireApproval MUST be rejected (non-zero exit).
+    let out = run_cli(&[
+        "mcp",
+        "gateway",
+        "--policy",
+        &approval_pol_s,
+        "--pins",
+        &pins_s,
+        "--config",
+        &approval_cfg_s,
+    ]);
+    assert_ne!(
+        exit_code(&out),
+        0,
+        "mcp gateway must reject RequireApproval upstream command; stdout={} stderr={}",
+        stdout_str(&out),
+        stderr_str(&out)
+    );
+    let err = stderr_str(&out);
+    assert!(
+        err.contains("approval"),
+        "expected approval rejection message in stderr, got: {err}"
+    );
+
+    // Unresolved bare command (not an existing file) MUST also be rejected fail-closed.
+    let unresolved_policy_path = tmp.path().join("unresolved_policy.toml");
+    fs::write(
+        &unresolved_policy_path,
+        r#"version = 1
+name = "mcp-gateway-unresolved"
+
+[execution]
+isolation = "L1"
+deny_lolbins = true
+deny_scripts = false
+allow_binaries = ["nonexistent_wardline_mcp_bin_xyz"]
+
+[filesystem]
+workspace_read = ["."]
+workspace_write = ["out"]
+
+[network]
+egress_mode = "blocked"
+"#,
+    )
+    .unwrap();
+
+    let unresolved_cfg_path = tmp.path().join("gateway_unresolved.json");
+    fs::write(
+        &unresolved_cfg_path,
+        serde_json::to_vec_pretty(&json!({
+            "servers": [
+                {
+                    "name": "ghost",
+                    "command": "nonexistent_wardline_mcp_bin_xyz",
+                    "args": []
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let unresolved_pol_s = unresolved_policy_path.to_string_lossy().into_owned();
+    let unresolved_cfg_s = unresolved_cfg_path.to_string_lossy().into_owned();
+
+    let unresolved_out = run_cli(&[
+        "mcp",
+        "gateway",
+        "--policy",
+        &unresolved_pol_s,
+        "--pins",
+        &pins_s,
+        "--config",
+        &unresolved_cfg_s,
+    ]);
+    assert_ne!(
+        exit_code(&unresolved_out),
+        0,
+        "mcp gateway must reject unresolved bare upstream command; stdout={} stderr={}",
+        stdout_str(&unresolved_out),
+        stderr_str(&unresolved_out)
+    );
+    assert!(
+        stderr_str(&unresolved_out).contains("existing executable file"),
+        "unexpected stderr: {}",
+        stderr_str(&unresolved_out)
+    );
 }

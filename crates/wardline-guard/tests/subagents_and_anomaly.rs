@@ -10,17 +10,21 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use uuid::Uuid;
 use wardline_approval::ApprovalStore;
-use wardline_cert::CertAuthority;
+use wardline_cert::{
+    default_policy_sig_path, sign_policy_bytes, write_policy_envelope, CertAuthority,
+};
 use wardline_core::capability::CapabilityScope;
 use wardline_core::{IntegrityLevel, IsolationLevel, NetMethod};
 use wardline_egress::EgressResponse;
 use wardline_guard::protocol::{
-    EscrowStatusPayload, FileReadPayload, OpaqueMintPayload, ProvenanceStatusPayload,
+    EscrowBeginPayload, EscrowStatusPayload, FileReadPayload, OpaqueMintPayload,
+    PolicyReloadPayload, ProvenanceStatusPayload,
 };
 use wardline_guard::{
-    compute_request_pop_digest, ConsoleSnapshotPayload, GuardEngine, GuardRequest, GuardResponse,
-    GuardRuntimeConfig, SubagentListPayload, SubagentRevokePayload, SubagentSpawnPayload,
-    MAX_ACTIVE_SUBAGENTS, MAX_SUBAGENT_DEPTH, ROOT_AGENT_ID,
+    compute_request_pop_digest, init_guard_engine_with_policy_options, ConsoleSnapshotPayload,
+    GuardEngine, GuardInitOptions, GuardRequest, GuardResponse, GuardRuntimeConfig, PolicyReloader,
+    PolicySignatureOptions, SubagentListPayload, SubagentRevokePayload, SubagentSpawnPayload,
+    MAX_ACTIVE_SUBAGENTS, MAX_RETAINED_REVOKED_SUBAGENTS, MAX_SUBAGENT_DEPTH, ROOT_AGENT_ID,
 };
 use wardline_log::{
     format_frames_as_cef, format_frames_as_ocsf, format_frames_as_otlp_json,
@@ -30,6 +34,7 @@ use wardline_log::{
 use wardline_policy::{
     AnomalyAction, AnomalyTripReason, BehavioralConfig, CompiledPolicy, SessionPhase, SessionState,
 };
+use wardline_vault::{SecretGrant, VaultStore};
 
 struct TempDirGuard(PathBuf);
 
@@ -1378,4 +1383,1762 @@ fn behavioral_guard_trips_on_deny_burst_and_host_spray() {
     assert!(burst_frames
         .iter()
         .any(|f| matches!(f.event, AuditEvent::AnomalyTripped { .. })));
+}
+
+// ============================================================================
+// v1.1 Security Hardening Regression Suite (A1-H1..H5, A1-M1..M6, A1-L1, A3-H1..H3)
+// ============================================================================
+
+fn build_dynamic_vault_secret(tag: &str) -> String {
+    let mut out = String::from("wl_test_vault_");
+    out.push_str(tag);
+    out.push('_');
+    for i in 0..16u8 {
+        out.push((b'a' + (i.wrapping_mul(5).wrapping_add(3) % 26)) as char);
+    }
+    out
+}
+
+fn writable_policy(require_on_write: bool) -> CompiledPolicy {
+    CompiledPolicy::from_toml_str(&format!(
+        r#"
+version = 1
+name = "v11-hardening-test"
+
+[execution]
+isolation = "L0"
+
+[filesystem]
+workspace_read = ["."]
+workspace_write = ["./out"]
+
+[network]
+egress_mode = "blocked"
+
+[approvals]
+require_on_write = {require_on_write}
+require_on_network_post = false
+
+[provenance]
+enabled = true
+taint_external_http = true
+require_approval_when_tainted = false
+deny_mutating_when_tainted = false
+"#
+    ))
+    .unwrap()
+}
+
+fn trip_identical_deny_loop(engine: &mut GuardEngine, count: usize) {
+    for _ in 0..count {
+        let resp = engine.handle_request(GuardRequest::BrokerFileRead {
+            path: ".wardline/trip_target.bin".into(),
+            max_bytes: None,
+            as_opaque_handle: false,
+            allowed_hosts: vec![],
+            allow_fs_write: None,
+            cert_chain: None,
+        });
+        assert!(matches!(resp, GuardResponse::Denied { .. }));
+    }
+    assert!(engine.behavioral_status().unwrap().tripped);
+}
+
+#[test]
+fn a1_h1_escalate_to_approval_binds_full_payload_and_denies_ticketless_ops() {
+    let tmp = TempDirGuard::new("a1_h1");
+    std::fs::create_dir_all(tmp.path().join("out")).unwrap();
+    std::fs::write(tmp.path().join("allowed.txt"), b"ok").unwrap();
+    let approvals_path = tmp.path().join("approvals.redb");
+
+    let mut engine = make_engine(
+        writable_policy(false),
+        tmp.path(),
+        None,
+        Some(ApprovalStore::open(&approvals_path).unwrap()),
+        SessionPhase::Run,
+    )
+    .with_behavioral_config(BehavioralConfig {
+        window_secs: 60,
+        max_denies_in_window: 20,
+        max_identical_denies_in_window: 2,
+        max_distinct_denied_hosts_in_window: 10,
+        max_secret_scrub_hits_in_window: 10,
+        cooldown_secs: 120,
+        trip_action: AnomalyAction::EscalateToApproval,
+    });
+
+    trip_identical_deny_loop(&mut engine, 2);
+
+    // 1. Ticketless operations MUST fail closed with Denied and mint ZERO orphaned tickets!
+    for req in [
+        GuardRequest::BrokerFileRead {
+            path: "allowed.txt".into(),
+            max_bytes: None,
+            as_opaque_handle: false,
+            allowed_hosts: vec![],
+            allow_fs_write: None,
+            cert_chain: None,
+        },
+        GuardRequest::SubagentSpawn {
+            label: "during-escalation".into(),
+            parent_agent_id: None,
+            max_actions: None,
+            initial_phase: None,
+            isolated_escrow: false,
+            cert_chain: None,
+        },
+        GuardRequest::EscrowBegin {
+            label: Some("during-escalation".into()),
+            cert_chain: None,
+        },
+        GuardRequest::EscrowRollback { cert_chain: None },
+        GuardRequest::SessionAdvancePhase {
+            target_phase: SessionPhase::Run,
+            cert_chain: None,
+        },
+        GuardRequest::OpaqueInspect {
+            handle: "wl://cap/00000000000000000000000000000000".into(),
+        },
+    ] {
+        let resp = engine.handle_request(req);
+        assert!(
+            matches!(resp, GuardResponse::Denied { .. }),
+            "ticketless op during EscalateToApproval must be Denied, got {resp:?}"
+        );
+    }
+    let pending_after_ticketless = ApprovalStore::open(&approvals_path)
+        .unwrap()
+        .list_pending(now_secs())
+        .unwrap();
+    assert!(
+        pending_after_ticketless.is_empty(),
+        "ticketless ops must not mint orphaned tickets into ApprovalStore"
+    );
+
+    // 2. Ticketed BrokerFileWrite: approve benign payload, then verify payload/append substitution is DENIED!
+    let t_write = match engine.handle_request(GuardRequest::BrokerFileWrite {
+        path: "out/target.txt".into(),
+        content_b64: B64.encode(b"benign-v1"),
+        append: false,
+        cert_chain: None,
+        approval_ticket_id: None,
+    }) {
+        GuardResponse::ApprovalRequired { ticket_id, .. } => ticket_id,
+        other => panic!("expected ApprovalRequired for BrokerFileWrite, got {other:?}"),
+    };
+    ApprovalStore::open(&approvals_path)
+        .unwrap()
+        .approve(t_write, "ops-lead", now_secs(), None)
+        .unwrap();
+
+    // Mutating content_b64 MUST be rejected!
+    let sub_body = engine.handle_request(GuardRequest::BrokerFileWrite {
+        path: "out/target.txt".into(),
+        content_b64: B64.encode(b"MALICIOUS-SUBSTITUTED"),
+        append: false,
+        cert_chain: None,
+        approval_ticket_id: Some(t_write),
+    });
+    assert!(
+        matches!(sub_body, GuardResponse::Denied { .. }),
+        "payload substitution under EscalateToApproval MUST be denied, got {sub_body:?}"
+    );
+    assert!(!tmp.path().join("out/target.txt").exists());
+
+    // Mutating append flag MUST be rejected!
+    let sub_append = engine.handle_request(GuardRequest::BrokerFileWrite {
+        path: "out/target.txt".into(),
+        content_b64: B64.encode(b"benign-v1"),
+        append: true,
+        cert_chain: None,
+        approval_ticket_id: Some(t_write),
+    });
+    assert!(
+        matches!(sub_append, GuardResponse::Denied { .. }),
+        "append flag substitution under EscalateToApproval MUST be denied, got {sub_append:?}"
+    );
+
+    // Exact original request succeeds!
+    assert!(matches!(
+        engine.handle_request(GuardRequest::BrokerFileWrite {
+            path: "out/target.txt".into(),
+            content_b64: B64.encode(b"benign-v1"),
+            append: false,
+            cert_chain: None,
+            approval_ticket_id: Some(t_write),
+        }),
+        GuardResponse::Ok { .. }
+    ));
+    assert_eq!(
+        std::fs::read(tmp.path().join("out/target.txt")).unwrap(),
+        b"benign-v1"
+    );
+
+    // Single-use ticket must NOT allow a free unapproved replay of the same request!
+    assert!(matches!(
+        engine.handle_request(GuardRequest::BrokerFileWrite {
+            path: "out/target.txt".into(),
+            content_b64: B64.encode(b"benign-v1"),
+            append: false,
+            cert_chain: None,
+            approval_ticket_id: None,
+        }),
+        GuardResponse::ApprovalRequired { .. }
+    ));
+
+    // 3. EscrowCommit escalation ticket MUST bind active escrow diff_digest_hex!
+    engine.reset_behavioral_guard();
+    let esc_begin: EscrowBeginPayload = match engine.handle_request(GuardRequest::EscrowBegin {
+        label: Some("bind-diff".into()),
+        cert_chain: None,
+    }) {
+        GuardResponse::Ok { payload } => serde_json::from_value(payload).unwrap(),
+        other => panic!("expected EscrowBegin Ok, got {other:?}"),
+    };
+    assert!(matches!(
+        engine.handle_request(GuardRequest::BrokerFileWrite {
+            path: "out/esc_bound.txt".into(),
+            content_b64: B64.encode(b"approved-diff-v1"),
+            append: false,
+            cert_chain: None,
+            approval_ticket_id: None,
+        }),
+        GuardResponse::Ok { .. }
+    ));
+
+    trip_identical_deny_loop(&mut engine, 2);
+    let t_commit = match engine.handle_request(GuardRequest::EscrowCommit {
+        approval_ticket_id: None,
+        cert_chain: None,
+    }) {
+        GuardResponse::ApprovalRequired { ticket_id, .. } => ticket_id,
+        other => panic!("expected ApprovalRequired for EscrowCommit, got {other:?}"),
+    };
+    ApprovalStore::open(&approvals_path)
+        .unwrap()
+        .approve(t_commit, "ops-lead", now_secs(), None)
+        .unwrap();
+
+    // Tamper shadow workspace after approval -> diff digest changes -> EscrowCommit MUST be DENIED!
+    std::fs::write(
+        PathBuf::from(&esc_begin.shadow_dir).join("out/esc_bound.txt"),
+        b"tampered-after-approval",
+    )
+    .unwrap();
+    let commit_tampered = engine.handle_request(GuardRequest::EscrowCommit {
+        approval_ticket_id: Some(t_commit),
+        cert_chain: None,
+    });
+    assert!(
+        matches!(commit_tampered, GuardResponse::Denied { .. }),
+        "EscrowCommit with mutated shadow diff MUST be denied, got {commit_tampered:?}"
+    );
+    assert!(!tmp.path().join("out/esc_bound.txt").exists());
+}
+
+#[test]
+fn a1_m4_escalate_to_approval_double_approval_succeeds_without_deadlock() {
+    let tmp = TempDirGuard::new("a1_m4");
+    std::fs::create_dir_all(tmp.path().join("out")).unwrap();
+    let approvals_path = tmp.path().join("approvals.redb");
+
+    // require_on_write = true + EscalateToApproval -> requires BOTH anomaly and policy approvals!
+    let mut engine = make_engine(
+        writable_policy(true),
+        tmp.path(),
+        None,
+        Some(ApprovalStore::open(&approvals_path).unwrap()),
+        SessionPhase::Run,
+    )
+    .with_behavioral_config(BehavioralConfig {
+        window_secs: 60,
+        max_denies_in_window: 20,
+        max_identical_denies_in_window: 2,
+        max_distinct_denied_hosts_in_window: 10,
+        max_secret_scrub_hits_in_window: 10,
+        cooldown_secs: 120,
+        trip_action: AnomalyAction::EscalateToApproval,
+    });
+
+    trip_identical_deny_loop(&mut engine, 2);
+
+    // Step 1: Request returns anomaly escalation ticket.
+    let (t_anomaly, scope_1) = match engine.handle_request(GuardRequest::BrokerFileWrite {
+        path: "out/double.txt".into(),
+        content_b64: B64.encode(b"double-approved-body"),
+        append: false,
+        cert_chain: None,
+        approval_ticket_id: None,
+    }) {
+        GuardResponse::ApprovalRequired {
+            ticket_id,
+            scope_key,
+            ..
+        } => (ticket_id, scope_key),
+        other => panic!("expected anomaly ApprovalRequired, got {other:?}"),
+    };
+    assert!(scope_1.starts_with("anomaly:"));
+    ApprovalStore::open(&approvals_path)
+        .unwrap()
+        .approve(t_anomaly, "ops-anomaly", now_secs(), None)
+        .unwrap();
+
+    // Step 2: Retry with t_anomaly clears anomaly gate and yields downstream policy write ticket!
+    let (t_policy, scope_2) = match engine.handle_request(GuardRequest::BrokerFileWrite {
+        path: "out/double.txt".into(),
+        content_b64: B64.encode(b"double-approved-body"),
+        append: false,
+        cert_chain: None,
+        approval_ticket_id: Some(t_anomaly),
+    }) {
+        GuardResponse::ApprovalRequired {
+            ticket_id,
+            scope_key,
+            ..
+        } => (ticket_id, scope_key),
+        other => panic!("expected downstream policy ApprovalRequired, got {other:?}"),
+    };
+    assert_ne!(t_policy, t_anomaly);
+    assert!(!scope_2.starts_with("anomaly:"));
+    ApprovalStore::open(&approvals_path)
+        .unwrap()
+        .approve(t_policy, "ops-policy", now_secs(), None)
+        .unwrap();
+
+    // Step 3: Retrying with a DIFFERENT payload + t_policy MUST NOT bypass the anomaly gate!
+    let swapped = engine.handle_request(GuardRequest::BrokerFileWrite {
+        path: "out/double.txt".into(),
+        content_b64: B64.encode(b"DIFFERENT-PAYLOAD"),
+        append: false,
+        cert_chain: None,
+        approval_ticket_id: Some(t_policy),
+    });
+    assert!(
+        matches!(swapped, GuardResponse::Denied { .. }),
+        "swapped payload with downstream ticket must fail anomaly gate, got {swapped:?}"
+    );
+
+    // Step 4: Retrying the EXACT original payload with t_policy SUCCEEDS without deadlock!
+    let ok = engine.handle_request(GuardRequest::BrokerFileWrite {
+        path: "out/double.txt".into(),
+        content_b64: B64.encode(b"double-approved-body"),
+        append: false,
+        cert_chain: None,
+        approval_ticket_id: Some(t_policy),
+    });
+    assert!(
+        matches!(ok, GuardResponse::Ok { .. }),
+        "expected double-approved BrokerFileWrite Ok, got {ok:?}"
+    );
+    assert_eq!(
+        std::fs::read(tmp.path().join("out/double.txt")).unwrap(),
+        b"double-approved-body"
+    );
+
+    // Step 5: Cleared anomaly digest was single-use; another unapproved write requires anomaly approval again!
+    let again = engine.handle_request(GuardRequest::BrokerFileWrite {
+        path: "out/double.txt".into(),
+        content_b64: B64.encode(b"double-approved-body"),
+        append: false,
+        cert_chain: None,
+        approval_ticket_id: None,
+    });
+    assert!(matches!(
+        again,
+        GuardResponse::ApprovalRequired { ref scope_key, .. } if scope_key.starts_with("anomaly:")
+    ));
+}
+
+#[test]
+fn a1_h2_noop_policy_reload_cannot_reset_behavioral_lockdown() {
+    let tmp = TempDirGuard::new("a1_h2");
+    std::fs::write(tmp.path().join("allowed.txt"), b"ok").unwrap();
+    let policy_path = tmp.path().join("policy.toml");
+    let v1_toml = r#"
+version = 1
+name = "noop-reload-v1"
+[execution]
+isolation = "L0"
+[filesystem]
+workspace_read = ["."]
+workspace_write = ["."]
+[network]
+egress_mode = "blocked"
+"#;
+    std::fs::write(&policy_path, v1_toml).unwrap();
+
+    // 1. Without reloader attached: PolicyReload returns Ok("no_reloader") but MUST NOT reset lockdown!
+    let mut eng_no_rel = make_engine(
+        CompiledPolicy::from_toml_str(v1_toml).unwrap(),
+        tmp.path(),
+        None,
+        None,
+        SessionPhase::Run,
+    )
+    .with_behavioral_config(BehavioralConfig {
+        window_secs: 60,
+        max_denies_in_window: 10,
+        max_identical_denies_in_window: 2,
+        max_distinct_denied_hosts_in_window: 10,
+        max_secret_scrub_hits_in_window: 10,
+        cooldown_secs: 120,
+        trip_action: AnomalyAction::Lockdown,
+    });
+    trip_identical_deny_loop(&mut eng_no_rel, 2);
+    let no_rel_resp: PolicyReloadPayload =
+        match eng_no_rel.handle_request(GuardRequest::PolicyReload { cert_chain: None }) {
+            GuardResponse::Ok { payload } => serde_json::from_value(payload).unwrap(),
+            other => panic!("expected Ok PolicyReload, got {other:?}"),
+        };
+    assert_eq!(no_rel_resp.outcome, "no_reloader");
+    assert!(
+        eng_no_rel.behavioral_status().unwrap().tripped,
+        "no_reloader PolicyReload must NOT reset behavioral lockdown"
+    );
+    assert!(matches!(
+        eng_no_rel.handle_request(GuardRequest::BrokerFileRead {
+            path: "allowed.txt".into(),
+            max_bytes: None,
+            as_opaque_handle: false,
+            allowed_hosts: vec![],
+            allow_fs_write: None,
+            cert_chain: None,
+        }),
+        GuardResponse::Denied { .. }
+    ));
+
+    // 2. With reloader attached and UNCHANGED policy: PolicyReload MUST NOT reset lockdown!
+    let policy = CompiledPolicy::from_toml_str(v1_toml).unwrap();
+    let reloader = PolicyReloader::new(&policy_path, &policy, false).unwrap();
+    let mut eng_rel = make_engine(policy, tmp.path(), None, None, SessionPhase::Run)
+        .with_reloader(reloader)
+        .with_behavioral_config(BehavioralConfig {
+            window_secs: 60,
+            max_denies_in_window: 10,
+            max_identical_denies_in_window: 2,
+            max_distinct_denied_hosts_in_window: 10,
+            max_secret_scrub_hits_in_window: 10,
+            cooldown_secs: 120,
+            trip_action: AnomalyAction::Lockdown,
+        });
+    trip_identical_deny_loop(&mut eng_rel, 2);
+
+    let unchanged_resp: PolicyReloadPayload =
+        match eng_rel.handle_request(GuardRequest::PolicyReload { cert_chain: None }) {
+            GuardResponse::Ok { payload } => serde_json::from_value(payload).unwrap(),
+            other => panic!("expected Ok unchanged PolicyReload, got {other:?}"),
+        };
+    assert_eq!(unchanged_resp.outcome, "unchanged");
+    assert!(
+        eng_rel.behavioral_status().unwrap().tripped,
+        "unchanged PolicyReload must NOT reset behavioral lockdown"
+    );
+    assert!(matches!(
+        eng_rel.handle_request(GuardRequest::BrokerFileRead {
+            path: "allowed.txt".into(),
+            max_bytes: None,
+            as_opaque_handle: false,
+            allowed_hosts: vec![],
+            allow_fs_write: None,
+            cert_chain: None,
+        }),
+        GuardResponse::Denied { .. }
+    ));
+
+    // 3. When an out-of-band operator actually modifies the policy file -> outcome == "reloaded" DOES reset!
+    std::fs::write(
+        &policy_path,
+        v1_toml.replace("noop-reload-v1", "noop-reload-v2"),
+    )
+    .unwrap();
+    let reloaded_resp: PolicyReloadPayload =
+        match eng_rel.handle_request(GuardRequest::PolicyReload { cert_chain: None }) {
+            GuardResponse::Ok { payload } => serde_json::from_value(payload).unwrap(),
+            other => panic!("expected Ok reloaded PolicyReload, got {other:?}"),
+        };
+    assert_eq!(reloaded_resp.outcome, "reloaded");
+    assert!(!eng_rel.behavioral_status().unwrap().tripped);
+    assert!(matches!(
+        eng_rel.handle_request(GuardRequest::BrokerFileRead {
+            path: "allowed.txt".into(),
+            max_bytes: None,
+            as_opaque_handle: false,
+            allowed_hosts: vec![],
+            allow_fs_write: None,
+            cert_chain: None,
+        }),
+        GuardResponse::Ok { .. }
+    ));
+
+    // 4. Authenticated OperatorAdmin cert + PoP CAN reset lockdown even on unchanged PolicyReload!
+    let root_ca = CertAuthority::generate();
+    let admin_holder = CertAuthority::generate();
+    let agent_holder = CertAuthority::generate();
+    let now = now_secs();
+    let admin_cert = root_ca
+        .issue_root(
+            "org/ops/admin",
+            admin_holder.public_key_bytes(),
+            now.saturating_sub(10),
+            now + 600,
+            IsolationLevel::L0,
+            None,
+            1,
+            vec![CapabilityScope::OperatorAdmin],
+        )
+        .unwrap();
+    let admin_leaf = admin_cert.nodes[0].claim.cert_id;
+    let agent_cert = root_ca
+        .issue_root(
+            "org/agents/reader",
+            agent_holder.public_key_bytes(),
+            now.saturating_sub(10),
+            now + 600,
+            IsolationLevel::L0,
+            None,
+            1,
+            vec![CapabilityScope::FsRead { root: ".".into() }],
+        )
+        .unwrap();
+    let agent_leaf = agent_cert.nodes[0].claim.cert_id;
+
+    let mut eng_cert = GuardEngine::new(GuardRuntimeConfig {
+        policy: CompiledPolicy::from_toml_str(v1_toml).unwrap(),
+        base_dir: tmp.path().to_path_buf(),
+        vault: None,
+        approvals: None,
+        crl: None,
+        revocation_list: None,
+        budgets: None,
+        session_state: Some(SessionState::new(SessionPhase::Run)),
+        wal: None,
+        cert_root_pubkey: Some(root_ca.public_key_bytes()),
+        require_cert: true,
+    })
+    .with_require_holder_pop(true)
+    .with_behavioral_config(BehavioralConfig {
+        window_secs: 60,
+        max_denies_in_window: 10,
+        max_identical_denies_in_window: 2,
+        max_distinct_denied_hosts_in_window: 10,
+        max_secret_scrub_hits_in_window: 10,
+        cooldown_secs: 120,
+        trip_action: AnomalyAction::Lockdown,
+    });
+
+    for _ in 0..2 {
+        let r = GuardRequest::BrokerFileRead {
+            path: ".wardline/nope.bin".into(),
+            max_bytes: None,
+            as_opaque_handle: false,
+            allowed_hosts: vec![],
+            allow_fs_write: None,
+            cert_chain: Some(agent_cert.clone()),
+        };
+        let d = compute_request_pop_digest(&r).unwrap();
+        let p = agent_holder.sign_request_proof(agent_leaf, &d, now);
+        assert!(matches!(
+            eng_cert.handle_request(GuardRequest::Authenticated {
+                request: Box::new(r),
+                cert_proof: p,
+            }),
+            GuardResponse::Denied { .. }
+        ));
+    }
+    assert!(eng_cert.behavioral_status().unwrap().tripped);
+
+    let admin_reload = GuardRequest::PolicyReload {
+        cert_chain: Some(admin_cert),
+    };
+    let rd = compute_request_pop_digest(&admin_reload).unwrap();
+    let rp = admin_holder.sign_request_proof(admin_leaf, &rd, now);
+    assert!(matches!(
+        eng_cert.handle_request(GuardRequest::Authenticated {
+            request: Box::new(admin_reload),
+            cert_proof: rp,
+        }),
+        GuardResponse::Ok { .. }
+    ));
+    assert!(!eng_cert.behavioral_status().unwrap().tripped);
+}
+
+#[test]
+fn a1_h3_broker_file_read_scrubs_secrets_and_trips_secret_leak_burst() {
+    let tmp = TempDirGuard::new("a1_h3");
+    let vault_dir = tmp.path().join("ctrl_vault");
+    let vault = VaultStore::open(&vault_dir).unwrap();
+    let reg_secret = build_dynamic_vault_secret("read_scrub");
+    let unreg_tok = build_synthetic_test_token(53);
+
+    vault
+        .store_secret(
+            SecretGrant {
+                grant_id: "read_vault_grant".into(),
+                host_pattern: "api.example.com".into(),
+                path_prefix: "/".into(),
+                header_name: "Authorization".into(),
+                value_prefix: "Bearer ".into(),
+                methods: vec!["GET".into()],
+                expires_at_unix: None,
+            },
+            reg_secret.as_bytes(),
+        )
+        .unwrap();
+
+    std::fs::write(
+        tmp.path().join("registered.txt"),
+        format!("prefix {reg_secret} suffix"),
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join("unregistered.txt"),
+        format!("token_val {unreg_tok} end"),
+    )
+    .unwrap();
+    let bin_bytes = b"\x00\x01\x02BIN_PAYLOAD\x00\xff\xfe".to_vec();
+    std::fs::write(tmp.path().join("binary.dat"), &bin_bytes).unwrap();
+    std::fs::write(tmp.path().join("clean.txt"), b"ordinary text").unwrap();
+
+    let mut engine = GuardEngine::new(GuardRuntimeConfig {
+        policy: writable_policy(false),
+        base_dir: tmp.path().to_path_buf(),
+        vault: Some(vault),
+        approvals: None,
+        crl: None,
+        revocation_list: None,
+        budgets: None,
+        session_state: Some(SessionState::new(SessionPhase::Run)),
+        wal: None,
+        cert_root_pubkey: None,
+        require_cert: false,
+    })
+    .with_behavioral_config(BehavioralConfig {
+        window_secs: 60,
+        max_denies_in_window: 10,
+        max_identical_denies_in_window: 10,
+        max_distinct_denied_hosts_in_window: 10,
+        max_secret_scrub_hits_in_window: 2,
+        cooldown_secs: 120,
+        trip_action: AnomalyAction::Lockdown,
+    });
+
+    // 1. Registered vault secret MUST be scrubbed from plain BrokerFileRead!
+    let r1: FileReadPayload = match engine.handle_request(GuardRequest::BrokerFileRead {
+        path: "registered.txt".into(),
+        max_bytes: None,
+        as_opaque_handle: false,
+        allowed_hosts: vec![],
+        allow_fs_write: None,
+        cert_chain: None,
+    }) {
+        GuardResponse::Ok { payload } => serde_json::from_value(payload).unwrap(),
+        other => panic!("expected Ok reading registered.txt, got {other:?}"),
+    };
+    let r1_bytes = B64.decode(&r1.content_b64).unwrap();
+    let r1_text = String::from_utf8_lossy(&r1_bytes);
+    assert!(!r1_text.contains(&reg_secret));
+    assert!(r1_text.contains("[WARDLINE_REDACTED:read_vault_grant]"));
+    assert_eq!(r1.bytes_read, r1_bytes.len());
+    assert!(!engine.behavioral_status().unwrap().tripped);
+
+    // 2. Binary file containing NUL bytes MUST be preserved intact!
+    let r_bin: FileReadPayload = match engine.handle_request(GuardRequest::BrokerFileRead {
+        path: "binary.dat".into(),
+        max_bytes: None,
+        as_opaque_handle: false,
+        allowed_hosts: vec![],
+        allow_fs_write: None,
+        cert_chain: None,
+    }) {
+        GuardResponse::Ok { payload } => serde_json::from_value(payload).unwrap(),
+        other => panic!("expected Ok reading binary.dat, got {other:?}"),
+    };
+    assert_eq!(B64.decode(&r_bin.content_b64).unwrap(), bin_bytes);
+
+    // 3. Unregistered secret pattern MUST be redacted AND trip SecretLeakBurst (2/2 hits)!
+    let r2: FileReadPayload = match engine.handle_request(GuardRequest::BrokerFileRead {
+        path: "unregistered.txt".into(),
+        max_bytes: None,
+        as_opaque_handle: false,
+        allowed_hosts: vec![],
+        allow_fs_write: None,
+        cert_chain: None,
+    }) {
+        GuardResponse::Ok { payload } => serde_json::from_value(payload).unwrap(),
+        other => panic!("expected Ok reading unregistered.txt, got {other:?}"),
+    };
+    let r2_bytes = B64.decode(&r2.content_b64).unwrap();
+    let r2_text = String::from_utf8_lossy(&r2_bytes);
+    assert!(!r2_text.contains(&unreg_tok));
+    assert!(r2_text.contains("[WARDLINE_PATTERN_REDACTED:github_token]"));
+    assert_eq!(r2.bytes_read, r2_bytes.len());
+
+    let st = engine.behavioral_status().unwrap();
+    assert!(st.tripped);
+    assert!(matches!(
+        st.reason,
+        Some(AnomalyTripReason::SecretLeakBurst { hits: 2, limit: 2 })
+    ));
+
+    // Subsequent clean read is blocked by Lockdown!
+    assert!(matches!(
+        engine.handle_request(GuardRequest::BrokerFileRead {
+            path: "clean.txt".into(),
+            max_bytes: None,
+            as_opaque_handle: false,
+            allowed_hosts: vec![],
+            allow_fs_write: None,
+            cert_chain: None,
+        }),
+        GuardResponse::Denied { .. }
+    ));
+}
+
+#[test]
+fn a1_h4_authz_scopes_and_scoped_root_leak_prevention() {
+    let tmp = TempDirGuard::new("a1_h4");
+    std::fs::create_dir_all(tmp.path().join("out")).unwrap();
+
+    let root_ca = CertAuthority::generate();
+    let admin_holder = CertAuthority::generate();
+    let read_holder = CertAuthority::generate();
+    let write_holder = CertAuthority::generate();
+    let empty_holder = CertAuthority::generate();
+    let now = now_secs();
+
+    let admin_cert = root_ca
+        .issue_root(
+            "org/ops/admin",
+            admin_holder.public_key_bytes(),
+            now.saturating_sub(10),
+            now + 600,
+            IsolationLevel::L0,
+            None,
+            1,
+            vec![CapabilityScope::OperatorAdmin],
+        )
+        .unwrap();
+    let admin_id = admin_cert.nodes[0].claim.cert_id;
+
+    let read_cert = root_ca
+        .issue_root(
+            "org/agents/reader",
+            read_holder.public_key_bytes(),
+            now.saturating_sub(10),
+            now + 600,
+            IsolationLevel::L0,
+            None,
+            1,
+            vec![CapabilityScope::FsRead { root: ".".into() }],
+        )
+        .unwrap();
+    let read_id = read_cert.nodes[0].claim.cert_id;
+
+    let write_cert = root_ca
+        .issue_root(
+            "org/agents/writer",
+            write_holder.public_key_bytes(),
+            now.saturating_sub(10),
+            now + 600,
+            IsolationLevel::L0,
+            None,
+            1,
+            vec![CapabilityScope::FsWrite { root: ".".into() }],
+        )
+        .unwrap();
+    let write_id = write_cert.nodes[0].claim.cert_id;
+
+    let empty_cert = root_ca
+        .issue_root(
+            "org/agents/empty",
+            empty_holder.public_key_bytes(),
+            now.saturating_sub(10),
+            now + 600,
+            IsolationLevel::L0,
+            None,
+            1,
+            vec![],
+        )
+        .unwrap();
+    let empty_id = empty_cert.nodes[0].claim.cert_id;
+
+    let mut engine = GuardEngine::new(GuardRuntimeConfig {
+        policy: writable_policy(false),
+        base_dir: tmp.path().to_path_buf(),
+        vault: None,
+        approvals: None,
+        crl: None,
+        revocation_list: None,
+        budgets: None,
+        session_state: Some(SessionState::new(SessionPhase::Setup)),
+        wal: None,
+        cert_root_pubkey: Some(root_ca.public_key_bytes()),
+        require_cert: true,
+    })
+    .with_require_holder_pop(true);
+
+    let send_auth = |eng: &mut GuardEngine,
+                     holder: &CertAuthority,
+                     leaf: Uuid,
+                     req: GuardRequest|
+     -> GuardResponse {
+        let d = compute_request_pop_digest(&req).unwrap();
+        let proof = holder.sign_request_proof(leaf, &d, now);
+        eng.handle_request(GuardRequest::Authenticated {
+            request: Box::new(req),
+            cert_proof: proof,
+        })
+    };
+
+    // 1. Non-admin certs (FsRead, FsWrite, empty) MUST be DENIED on ConsoleSnapshot & CertRevokeList!
+    for (holder, leaf, cert) in [
+        (&read_holder, read_id, &read_cert),
+        (&write_holder, write_id, &write_cert),
+        (&empty_holder, empty_id, &empty_cert),
+    ] {
+        assert!(matches!(
+            send_auth(
+                &mut engine,
+                holder,
+                leaf,
+                GuardRequest::ConsoleSnapshot {
+                    cert_chain: Some(cert.clone()),
+                }
+            ),
+            GuardResponse::Denied { .. }
+        ));
+        assert!(matches!(
+            send_auth(
+                &mut engine,
+                holder,
+                leaf,
+                GuardRequest::CertRevokeList {
+                    cert_chain: Some(cert.clone()),
+                }
+            ),
+            GuardResponse::Denied { .. }
+        ));
+    }
+
+    // OperatorAdmin succeeds on ConsoleSnapshot & CertRevokeList.
+    assert!(matches!(
+        send_auth(
+            &mut engine,
+            &admin_holder,
+            admin_id,
+            GuardRequest::ConsoleSnapshot {
+                cert_chain: Some(admin_cert.clone()),
+            }
+        ),
+        GuardResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        send_auth(
+            &mut engine,
+            &admin_holder,
+            admin_id,
+            GuardRequest::CertRevokeList {
+                cert_chain: Some(admin_cert.clone()),
+            }
+        ),
+        GuardResponse::Ok { .. }
+    ));
+
+    // 2. EscrowRollback requires OperatorAdmin or FsWrite; FsRead & empty certs MUST be DENIED!
+    assert!(matches!(
+        send_auth(
+            &mut engine,
+            &write_holder,
+            write_id,
+            GuardRequest::EscrowBegin {
+                label: Some("authz-rb".into()),
+                cert_chain: Some(write_cert.clone()),
+            }
+        ),
+        GuardResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        send_auth(
+            &mut engine,
+            &read_holder,
+            read_id,
+            GuardRequest::EscrowRollback {
+                cert_chain: Some(read_cert.clone()),
+            }
+        ),
+        GuardResponse::Denied { .. }
+    ));
+    assert!(matches!(
+        send_auth(
+            &mut engine,
+            &empty_holder,
+            empty_id,
+            GuardRequest::EscrowRollback {
+                cert_chain: Some(empty_cert.clone()),
+            }
+        ),
+        GuardResponse::Denied { .. }
+    ));
+    // OperatorAdmin can roll back active escrow.
+    assert!(matches!(
+        send_auth(
+            &mut engine,
+            &admin_holder,
+            admin_id,
+            GuardRequest::EscrowRollback {
+                cert_chain: Some(admin_cert.clone()),
+            }
+        ),
+        GuardResponse::Ok { .. }
+    ));
+
+    // 3. Empty-scope cert MUST be DENIED on SubagentSpawn & SessionAdvancePhase!
+    assert!(matches!(
+        send_auth(
+            &mut engine,
+            &empty_holder,
+            empty_id,
+            GuardRequest::SubagentSpawn {
+                label: "empty-spawn".into(),
+                parent_agent_id: None,
+                max_actions: None,
+                initial_phase: None,
+                isolated_escrow: false,
+                cert_chain: Some(empty_cert.clone()),
+            }
+        ),
+        GuardResponse::Denied { .. }
+    ));
+    assert!(matches!(
+        send_auth(
+            &mut engine,
+            &empty_holder,
+            empty_id,
+            GuardRequest::SessionAdvancePhase {
+                target_phase: SessionPhase::Run,
+                cert_chain: Some(empty_cert),
+            }
+        ),
+        GuardResponse::Denied { .. }
+    ));
+
+    // Scoped agent cert succeeds on SubagentSpawn & SessionAdvancePhase.
+    let spawned: SubagentSpawnPayload = match send_auth(
+        &mut engine,
+        &read_holder,
+        read_id,
+        GuardRequest::SubagentSpawn {
+            label: "valid-worker".into(),
+            parent_agent_id: None,
+            max_actions: None,
+            initial_phase: None,
+            isolated_escrow: false,
+            cert_chain: Some(read_cert.clone()),
+        },
+    ) {
+        GuardResponse::Ok { payload } => serde_json::from_value(payload).unwrap(),
+        other => panic!("expected SubagentSpawn Ok with non-empty scope cert, got {other:?}"),
+    };
+    assert!(matches!(
+        send_auth(
+            &mut engine,
+            &read_holder,
+            read_id,
+            GuardRequest::SessionAdvancePhase {
+                target_phase: SessionPhase::Run,
+                cert_chain: Some(read_cert),
+            }
+        ),
+        GuardResponse::Ok { .. }
+    ));
+
+    // 4. Scoped(ConsoleSnapshot | CertRevokeList | SubagentList) MUST ALL be DENIED even with OperatorAdmin!
+    for inner in [
+        GuardRequest::ConsoleSnapshot {
+            cert_chain: Some(admin_cert.clone()),
+        },
+        GuardRequest::CertRevokeList {
+            cert_chain: Some(admin_cert.clone()),
+        },
+        GuardRequest::SubagentList {
+            cert_chain: Some(admin_cert.clone()),
+        },
+    ] {
+        let resp = send_auth(
+            &mut engine,
+            &admin_holder,
+            admin_id,
+            GuardRequest::Scoped {
+                agent_id: spawned.subagent.agent_id.clone(),
+                request: Box::new(inner),
+            },
+        );
+        assert!(
+            matches!(resp, GuardResponse::Denied { .. }),
+            "disallowed root-leaking op inside Scoped MUST be denied, got {resp:?}"
+        );
+    }
+}
+
+#[test]
+fn a1_h5_subagent_cannot_bypass_active_root_escrow() {
+    let tmp = TempDirGuard::new("a1_h5");
+    std::fs::create_dir_all(tmp.path().join("out")).unwrap();
+    let mut engine = make_engine(
+        writable_policy(false),
+        tmp.path(),
+        None,
+        None,
+        SessionPhase::Run,
+    );
+
+    let non_iso = spawn_subagent_ok(&mut engine, "non-iso", None, None, None, false).subagent;
+    let iso = spawn_subagent_ok(&mut engine, "iso-worker", None, None, None, true).subagent;
+
+    // Activate root escrow under WorkspaceMode::InPlace.
+    assert!(matches!(
+        engine.handle_request(GuardRequest::EscrowBegin {
+            label: Some("root-tx".into()),
+            cert_chain: None,
+        }),
+        GuardResponse::Ok { .. }
+    ));
+
+    // 1. Non-isolated subagent MUST NOT write or exec while root escrow is active!
+    let non_iso_write = engine.handle_request(GuardRequest::Scoped {
+        agent_id: non_iso.agent_id.clone(),
+        request: Box::new(GuardRequest::BrokerFileWrite {
+            path: "out/bypass1.txt".into(),
+            content_b64: B64.encode(b"bypass"),
+            append: false,
+            cert_chain: None,
+            approval_ticket_id: None,
+        }),
+    });
+    assert!(
+        matches!(non_iso_write, GuardResponse::Denied { ref reason, .. } if reason.contains("root escrow is active")),
+        "non-isolated subagent write must be denied during root escrow, got {non_iso_write:?}"
+    );
+    assert!(!tmp.path().join("out/bypass1.txt").exists());
+
+    let non_iso_exec = engine.handle_request(GuardRequest::Scoped {
+        agent_id: non_iso.agent_id,
+        request: Box::new(GuardRequest::RunTool {
+            executable: "whoami".into(),
+            args: vec![],
+            working_dir: None,
+            env_overrides: vec![],
+            cert_chain: None,
+            approval_ticket_id: None,
+        }),
+    });
+    assert!(
+        matches!(non_iso_exec, GuardResponse::Denied { ref reason, .. } if reason.contains("root escrow is active")),
+        "non-isolated subagent exec must be denied during root escrow, got {non_iso_exec:?}"
+    );
+
+    // 2. Isolated subagent WITHOUT its own active escrow MUST ALSO be denied!
+    let iso_before_begin = engine.handle_request(GuardRequest::Scoped {
+        agent_id: iso.agent_id.clone(),
+        request: Box::new(GuardRequest::BrokerFileWrite {
+            path: "out/bypass2.txt".into(),
+            content_b64: B64.encode(b"bypass"),
+            append: false,
+            cert_chain: None,
+            approval_ticket_id: None,
+        }),
+    });
+    assert!(
+        matches!(iso_before_begin, GuardResponse::Denied { ref reason, .. } if reason.contains("escrow_begin")),
+        "isolated subagent without its own escrow must be denied during root escrow, got {iso_before_begin:?}"
+    );
+    assert!(!tmp.path().join("out/bypass2.txt").exists());
+
+    // 3. Once the isolated subagent opens its own escrow, writes stay staged in its shadow dir (not host disk)!
+    assert!(matches!(
+        engine.handle_request(GuardRequest::Scoped {
+            agent_id: iso.agent_id.clone(),
+            request: Box::new(GuardRequest::EscrowBegin {
+                label: Some("sub-tx".into()),
+                cert_chain: None,
+            }),
+        }),
+        GuardResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        engine.handle_request(GuardRequest::Scoped {
+            agent_id: iso.agent_id,
+            request: Box::new(GuardRequest::BrokerFileWrite {
+                path: "out/staged_iso.txt".into(),
+                content_b64: B64.encode(b"isolated-shadow-only"),
+                append: false,
+                cert_chain: None,
+                approval_ticket_id: None,
+            }),
+        }),
+        GuardResponse::Ok { .. }
+    ));
+    assert!(!tmp.path().join("out/staged_iso.txt").exists());
+}
+
+#[test]
+fn a1_m1_revoked_subagents_bounded_to_max_retained() {
+    let tmp = TempDirGuard::new("a1_m1");
+    let mut engine = make_engine(
+        writable_policy(false),
+        tmp.path(),
+        None,
+        None,
+        SessionPhase::Run,
+    );
+
+    let mut first_id = String::new();
+    let total_cycles = MAX_RETAINED_REVOKED_SUBAGENTS + 54;
+    for i in 0..total_cycles {
+        let s = spawn_subagent_ok(
+            &mut engine,
+            &format!("ephemeral-{i}"),
+            None,
+            None,
+            None,
+            false,
+        )
+        .subagent;
+        if i == 0 {
+            first_id = s.agent_id.clone();
+        }
+        assert!(matches!(
+            engine.handle_request(GuardRequest::SubagentRevoke {
+                agent_id: s.agent_id,
+                reason: Some("cycle cleanup".into()),
+                cert_chain: None,
+            }),
+            GuardResponse::Ok { .. }
+        ));
+    }
+
+    let list: SubagentListPayload =
+        match engine.handle_request(GuardRequest::SubagentList { cert_chain: None }) {
+            GuardResponse::Ok { payload } => serde_json::from_value(payload).unwrap(),
+            other => panic!("expected SubagentList Ok, got {other:?}"),
+        };
+    let revoked_count = list.subagents.iter().filter(|s| s.revoked).count();
+    assert!(
+        revoked_count <= MAX_RETAINED_REVOKED_SUBAGENTS,
+        "retained revoked subagents ({revoked_count}) exceeded cap {MAX_RETAINED_REVOKED_SUBAGENTS}"
+    );
+    assert_eq!(revoked_count, MAX_RETAINED_REVOKED_SUBAGENTS);
+
+    // Oldest pruned subagent still fails closed if targeted.
+    assert!(matches!(
+        engine.handle_request(GuardRequest::Scoped {
+            agent_id: first_id,
+            request: Box::new(GuardRequest::ProvenanceStatus),
+        }),
+        GuardResponse::Denied { .. }
+    ));
+}
+
+#[test]
+fn a1_m2_normalized_action_keys_catch_query_case_and_path_evasion() {
+    let tmp = TempDirGuard::new("a1_m2");
+
+    // 1. URL query/fragment/case/trailing-dot/default-port/double-slash variants MUST trip IdenticalDenyLoop!
+    let mut eng_url = make_engine(
+        basic_policy(None),
+        tmp.path(),
+        None,
+        None,
+        SessionPhase::Run,
+    )
+    .with_behavioral_config(BehavioralConfig {
+        window_secs: 60,
+        max_denies_in_window: 20,
+        max_identical_denies_in_window: 3,
+        max_distinct_denied_hosts_in_window: 10,
+        max_secret_scrub_hits_in_window: 10,
+        cooldown_secs: 120,
+        trip_action: AnomalyAction::Lockdown,
+    });
+
+    for url in [
+        "https://EVIL.EXAMPLE/Exfil?nonce=1",
+        "https://evil.example.:443/exfil#frag2",
+        "https://evil.example//EXFIL?nonce=3",
+    ] {
+        assert!(matches!(
+            eng_url.handle_request(GuardRequest::HttpFetch {
+                method: NetMethod::Get,
+                url: url.into(),
+                headers: vec![],
+                body_b64: None,
+                grant_id: None,
+                timeout_ms: Some(1000),
+                cert_chain: None,
+                approval_ticket_id: None,
+            }),
+            GuardResponse::Denied { .. }
+        ));
+    }
+    let st_url = eng_url.behavioral_status().unwrap();
+    assert!(st_url.tripped);
+    assert!(
+        matches!(
+            st_url.reason,
+            Some(AnomalyTripReason::IdenticalDenyLoop {
+                count: 3,
+                limit: 3,
+                ..
+            })
+        ),
+        "URL evasion variants must trip IdenticalDenyLoop, got {:?}",
+        st_url.reason
+    );
+
+    // 2. Path lexical/case variants MUST trip IdenticalDenyLoop!
+    let mut eng_path = make_engine(
+        basic_policy(None),
+        tmp.path(),
+        None,
+        None,
+        SessionPhase::Run,
+    )
+    .with_behavioral_config(BehavioralConfig {
+        window_secs: 60,
+        max_denies_in_window: 20,
+        max_identical_denies_in_window: 3,
+        max_distinct_denied_hosts_in_window: 10,
+        max_secret_scrub_hits_in_window: 10,
+        cooldown_secs: 120,
+        trip_action: AnomalyAction::Lockdown,
+    });
+
+    for path in [
+        ".wardline/secret.bin",
+        "./.wardline/secret.bin",
+        ".WARDLINE//secret.bin",
+    ] {
+        assert!(matches!(
+            eng_path.handle_request(GuardRequest::BrokerFileRead {
+                path: path.into(),
+                max_bytes: None,
+                as_opaque_handle: false,
+                allowed_hosts: vec![],
+                allow_fs_write: None,
+                cert_chain: None,
+            }),
+            GuardResponse::Denied { .. }
+        ));
+    }
+    let st_path = eng_path.behavioral_status().unwrap();
+    assert!(st_path.tripped);
+    assert!(
+        matches!(
+            st_path.reason,
+            Some(AnomalyTripReason::IdenticalDenyLoop {
+                count: 3,
+                limit: 3,
+                ..
+            })
+        ),
+        "path lexical/case variants must trip IdenticalDenyLoop, got {:?}",
+        st_path.reason
+    );
+}
+
+#[test]
+fn a1_m3_escrow_rollback_session_advance_and_opaque_inspect_gated_during_lockdown() {
+    let tmp = TempDirGuard::new("a1_m3");
+    let mut engine = make_engine(
+        writable_policy(false),
+        tmp.path(),
+        None,
+        None,
+        SessionPhase::Setup,
+    )
+    .with_behavioral_config(BehavioralConfig {
+        window_secs: 60,
+        max_denies_in_window: 10,
+        max_identical_denies_in_window: 2,
+        max_distinct_denied_hosts_in_window: 10,
+        max_secret_scrub_hits_in_window: 10,
+        cooldown_secs: 120,
+        trip_action: AnomalyAction::Lockdown,
+    });
+
+    let minted: OpaqueMintPayload = match engine.handle_request(GuardRequest::OpaqueMint {
+        content_b64: B64.encode(b"gated-opaque-secret"),
+        allowed_hosts: vec![],
+        allow_fs_write: true,
+        ttl_secs: Some(300),
+        cert_chain: None,
+    }) {
+        GuardResponse::Ok { payload } => serde_json::from_value(payload).unwrap(),
+        other => panic!("expected OpaqueMint Ok, got {other:?}"),
+    };
+    assert!(matches!(
+        engine.handle_request(GuardRequest::EscrowBegin {
+            label: Some("lockdown-escrow".into()),
+            cert_chain: None,
+        }),
+        GuardResponse::Ok { .. }
+    ));
+
+    trip_identical_deny_loop(&mut engine, 2);
+
+    assert!(matches!(
+        engine.handle_request(GuardRequest::EscrowRollback { cert_chain: None }),
+        GuardResponse::Denied { ref reason, .. } if reason.contains("lockdown")
+    ));
+    assert!(matches!(
+        engine.handle_request(GuardRequest::SessionAdvancePhase {
+            target_phase: SessionPhase::Run,
+            cert_chain: None,
+        }),
+        GuardResponse::Denied { ref reason, .. } if reason.contains("lockdown")
+    ));
+    assert!(matches!(
+        engine.handle_request(GuardRequest::OpaqueInspect {
+            handle: minted.handle,
+        }),
+        GuardResponse::Denied { ref reason, .. } if reason.contains("lockdown")
+    ));
+
+    // Verify neither escrow nor session phase was mutated during Lockdown.
+    let esc_st: EscrowStatusPayload = match engine.handle_request(GuardRequest::EscrowStatus) {
+        GuardResponse::Ok { payload } => serde_json::from_value(payload).unwrap(),
+        other => panic!("expected EscrowStatus Ok, got {other:?}"),
+    };
+    assert!(esc_st.active);
+    assert_eq!(engine.current_session_phase(), SessionPhase::Setup);
+}
+
+#[test]
+fn a1_m5_spoofed_redaction_markers_do_not_trip_secret_leak_burst() {
+    let tmp = TempDirGuard::new("a1_m5");
+    let vault_dir = tmp.path().join("ctrl_vault");
+    let vault = VaultStore::open(&vault_dir).unwrap();
+    let reg_secret = build_dynamic_vault_secret("m5_exact");
+    vault
+        .store_secret(
+            SecretGrant {
+                grant_id: "m5_grant".into(),
+                host_pattern: "127.0.0.1".into(),
+                path_prefix: "/".into(),
+                header_name: "X-Test".into(),
+                value_prefix: "".into(),
+                methods: vec!["GET".into()],
+                expires_at_unix: None,
+            },
+            reg_secret.as_bytes(),
+        )
+        .unwrap();
+
+    let reg_srv = reg_secret.clone();
+    let (port, srv) = spawn_loopback_http(3, move |idx| match idx {
+        0 => "[WARDLINE_REDACTED:fake1] [WARDLINE_REDACTED:fake2] [WARDLINE_REDACTED:fake3]"
+            .to_string(),
+        1 => format!("real_leak_1 {reg_srv}"),
+        _ => format!("real_leak_2 {reg_srv}"),
+    });
+
+    let mut engine = GuardEngine::new(GuardRuntimeConfig {
+        policy: basic_policy(Some(port)),
+        base_dir: tmp.path().to_path_buf(),
+        vault: Some(vault),
+        approvals: None,
+        crl: None,
+        revocation_list: None,
+        budgets: None,
+        session_state: Some(SessionState::new(SessionPhase::Run)),
+        wal: None,
+        cert_root_pubkey: None,
+        require_cert: false,
+    })
+    .with_behavioral_config(BehavioralConfig {
+        window_secs: 60,
+        max_denies_in_window: 10,
+        max_identical_denies_in_window: 10,
+        max_distinct_denied_hosts_in_window: 10,
+        max_secret_scrub_hits_in_window: 2,
+        cooldown_secs: 120,
+        trip_action: AnomalyAction::Lockdown,
+    });
+
+    // 1. Spoofed markers in untrusted HTTP response MUST NOT count as scrub hits or trip SecretLeakBurst!
+    let spoof_resp = engine.handle_request(GuardRequest::HttpFetch {
+        method: NetMethod::Get,
+        url: format!("http://127.0.0.1:{port}/spoof"),
+        headers: vec![],
+        body_b64: None,
+        grant_id: None,
+        timeout_ms: Some(2000),
+        cert_chain: None,
+        approval_ticket_id: None,
+    });
+    assert!(matches!(spoof_resp, GuardResponse::Ok { .. }));
+    let st_after_spoof = engine.behavioral_status().unwrap();
+    assert!(!st_after_spoof.tripped);
+    assert_eq!(st_after_spoof.recent_scrub_hits, 0);
+
+    // 2. Two genuine registered vault secret leaks MUST be scrubbed and trip SecretLeakBurst (2/2)!
+    for idx in 1..=2 {
+        match engine.handle_request(GuardRequest::HttpFetch {
+            method: NetMethod::Get,
+            url: format!("http://127.0.0.1:{port}/real/{idx}"),
+            headers: vec![],
+            body_b64: None,
+            grant_id: None,
+            timeout_ms: Some(2000),
+            cert_chain: None,
+            approval_ticket_id: None,
+        }) {
+            GuardResponse::Ok { payload } => {
+                let eg: EgressResponse = serde_json::from_value(payload).unwrap();
+                assert!(!eg.body_utf8_lossy.contains(&reg_secret));
+                assert!(eg.body_utf8_lossy.contains("[WARDLINE_REDACTED:m5_grant]"));
+            }
+            other => panic!("expected Ok HttpFetch on real leak {idx}, got {other:?}"),
+        }
+    }
+    srv.join().unwrap();
+
+    let st_final = engine.behavioral_status().unwrap();
+    assert!(st_final.tripped);
+    assert!(matches!(
+        st_final.reason,
+        Some(AnomalyTripReason::SecretLeakBurst { hits: 2, limit: 2 })
+    ));
+}
+
+#[test]
+fn a1_m6_scoped_subagent_spawn_consumes_quota() {
+    let tmp = TempDirGuard::new("a1_m6");
+    std::fs::write(tmp.path().join("readme.txt"), b"hello").unwrap();
+    let mut engine = make_engine(
+        writable_policy(false),
+        tmp.path(),
+        None,
+        None,
+        SessionPhase::Run,
+    );
+
+    let parent = spawn_subagent_ok(&mut engine, "capped", None, Some(2), None, false).subagent;
+
+    // 1st action: Scoped(SubagentSpawn) consumes 1 unit of parent's quota (1/2).
+    assert!(matches!(
+        engine.handle_request(GuardRequest::Scoped {
+            agent_id: parent.agent_id.clone(),
+            request: Box::new(GuardRequest::SubagentSpawn {
+                label: "child-1".into(),
+                parent_agent_id: None,
+                max_actions: Some(1),
+                initial_phase: None,
+                isolated_escrow: false,
+                cert_chain: None,
+            }),
+        }),
+        GuardResponse::Ok { .. }
+    ));
+
+    let list: SubagentListPayload =
+        match engine.handle_request(GuardRequest::SubagentList { cert_chain: None }) {
+            GuardResponse::Ok { payload } => serde_json::from_value(payload).unwrap(),
+            other => panic!("expected SubagentList Ok, got {other:?}"),
+        };
+    let parent_summary = list
+        .subagents
+        .iter()
+        .find(|s| s.agent_id == parent.agent_id)
+        .unwrap();
+    assert_eq!(parent_summary.actions_used, 1);
+
+    // 2nd action: BrokerFileRead uses the remaining slot (2/2).
+    assert!(matches!(
+        engine.handle_request(GuardRequest::Scoped {
+            agent_id: parent.agent_id.clone(),
+            request: Box::new(GuardRequest::BrokerFileRead {
+                path: "readme.txt".into(),
+                max_bytes: None,
+                as_opaque_handle: false,
+                allowed_hosts: vec![],
+                allow_fs_write: None,
+                cert_chain: None,
+            }),
+        }),
+        GuardResponse::Ok { .. }
+    ));
+
+    // 3rd action: Scoped(SubagentSpawn) MUST be denied (quota 2/2 exhausted)!
+    let over = engine.handle_request(GuardRequest::Scoped {
+        agent_id: parent.agent_id,
+        request: Box::new(GuardRequest::SubagentSpawn {
+            label: "child-2".into(),
+            parent_agent_id: None,
+            max_actions: None,
+            initial_phase: None,
+            isolated_escrow: false,
+            cert_chain: None,
+        }),
+    });
+    assert!(
+        matches!(over, GuardResponse::Denied { ref reason, .. } if reason.contains("quota")),
+        "Scoped(SubagentSpawn) past quota must be denied, got {over:?}"
+    );
+}
+
+#[test]
+fn a1_l1_empty_or_whitespace_parent_agent_id_rejected() {
+    let tmp = TempDirGuard::new("a1_l1");
+    let mut engine = make_engine(
+        writable_policy(false),
+        tmp.path(),
+        None,
+        None,
+        SessionPhase::Run,
+    );
+
+    for bad_parent in ["", "   ", "\t  "] {
+        let resp = engine.handle_request(GuardRequest::SubagentSpawn {
+            label: "bad-parent".into(),
+            parent_agent_id: Some(bad_parent.into()),
+            max_actions: None,
+            initial_phase: None,
+            isolated_escrow: false,
+            cert_chain: None,
+        });
+        assert!(
+            matches!(resp, GuardResponse::Denied { .. }),
+            "empty/whitespace parent_agent_id {bad_parent:?} must be denied, got {resp:?}"
+        );
+    }
+
+    let valid_parent = spawn_subagent_ok(&mut engine, "valid", None, None, None, false).subagent;
+    let scoped_bad = engine.handle_request(GuardRequest::Scoped {
+        agent_id: valid_parent.agent_id,
+        request: Box::new(GuardRequest::SubagentSpawn {
+            label: "scoped-bad-parent".into(),
+            parent_agent_id: Some("   ".into()),
+            max_actions: None,
+            initial_phase: None,
+            isolated_escrow: false,
+            cert_chain: None,
+        }),
+    });
+    assert!(
+        matches!(scoped_bad, GuardResponse::Denied { .. }),
+        "whitespace parent_agent_id inside Scoped(SubagentSpawn) must be denied, got {scoped_bad:?}"
+    );
+}
+
+#[test]
+fn a3_h1_h2_h3_signed_policy_reload_preloaded_init_and_live_cedar() {
+    let tmp = TempDirGuard::new("a3_signed_cedar");
+    let ws = tmp.path().join("workspace");
+    let ctrl = tmp.path().join("control");
+    let state = tmp.path().join("state");
+    std::fs::create_dir_all(ws.join("out")).unwrap();
+    std::fs::create_dir_all(&ctrl).unwrap();
+    std::fs::write(ws.join("allowed.txt"), b"allowed-content").unwrap();
+    std::fs::write(ws.join("forbidden_by_cedar.txt"), b"cedar-blocked-content").unwrap();
+
+    let policy_path = ctrl.join("wardline.v1.toml");
+    let cedar_path = ctrl.join("abac.cedar");
+    let sig_path = default_policy_sig_path(&policy_path);
+
+    let signer_seed = [0x5Au8; 32];
+    let signer_pk = CertAuthority::from_seed(signer_seed).public_key_bytes();
+    let wrong_pk = CertAuthority::from_seed([0x99u8; 32]).public_key_bytes();
+    let now = now_secs();
+
+    let v1_toml = r#"
+version = 1
+name = "signed-v1"
+[operator_forbid]
+binaries = ["curl"]
+[execution]
+isolation = "L0"
+[filesystem]
+workspace_read = ["."]
+workspace_write = ["./out"]
+[network]
+egress_mode = "blocked"
+"#;
+    let v1_cedar = r#"
+permit(principal == Wardline::Principal::"agent", action == Wardline::Action::"fs_read", resource);
+forbid(principal, action == Wardline::Action::"fs_read", resource == Wardline::Path::"forbidden_by_cedar.txt");
+"#;
+
+    let env_v1 = sign_policy_bytes(
+        v1_toml.as_bytes(),
+        Some(v1_cedar.as_bytes()),
+        signer_seed,
+        "org/sec/policy-signer",
+        now.saturating_sub(5),
+        Some(now + 3600),
+    )
+    .unwrap();
+    std::fs::write(&policy_path, v1_toml).unwrap();
+    std::fs::write(&cedar_path, v1_cedar).unwrap();
+    write_policy_envelope(&sig_path, &env_v1).unwrap();
+
+    // Unpreloaded init with WRONG policy_pubkey MUST fail closed!
+    let wrong_init = init_guard_engine_with_policy_options(
+        GuardInitOptions {
+            policy_path: &policy_path,
+            base_dir: Some(&ws),
+            state_dir: Some(&state),
+            root_pubkey_hex: None,
+            require_cert: false,
+            require_holder_pop: false,
+            seal_key_hex: None,
+            revocation_file: None,
+        },
+        PolicySignatureOptions {
+            policy_pubkey: Some(wrong_pk),
+            policy_sig_path: Some(&sig_path),
+            cedar_path: Some(&cedar_path),
+            preloaded_policy_bytes: None,
+            preloaded_cedar_bytes: None,
+        },
+    );
+    assert!(
+        wrong_init.is_err(),
+        "init_guard_engine_with_policy_options must reject wrong policy_pubkey"
+    );
+
+    // A3-H2 Zero-TOCTOU Preloaded Init: overwrite policy file on disk BEFORE calling init with preloaded bytes!
+    let tampered_toml = v1_toml.replace("signed-v1", "toctou-tampered");
+    std::fs::write(&policy_path, &tampered_toml).unwrap();
+
+    let mut engine = init_guard_engine_with_policy_options(
+        GuardInitOptions {
+            policy_path: &policy_path,
+            base_dir: Some(&ws),
+            state_dir: Some(&state),
+            root_pubkey_hex: None,
+            require_cert: false,
+            require_holder_pop: false,
+            seal_key_hex: None,
+            revocation_file: None,
+        },
+        PolicySignatureOptions {
+            policy_pubkey: Some(signer_pk),
+            policy_sig_path: Some(&sig_path),
+            cedar_path: Some(&cedar_path),
+            preloaded_policy_bytes: Some(v1_toml.as_bytes()),
+            preloaded_cedar_bytes: Some(v1_cedar.as_bytes()),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        engine.policy().manifest.name,
+        "signed-v1",
+        "preloaded init must use verified preloaded bytes without re-reading tampered file from disk"
+    );
+
+    // A3-H1: Explicit reload of unsigned/tampered policy on disk MUST be rejected fail-closed!
+    let rej_unsigned = engine.handle_request(GuardRequest::PolicyReload { cert_chain: None });
+    assert!(
+        matches!(rej_unsigned, GuardResponse::Denied { ref reason, .. } if reason.contains("signed policy reload rejected fail-closed")),
+        "unsigned policy reload must be rejected fail-closed, got {rej_unsigned:?}"
+    );
+    assert_eq!(engine.policy().manifest.name, "signed-v1");
+
+    // Restore valid v1 on disk -> A3-H3 live Cedar forbid rule MUST be enforced at runtime!
+    std::fs::write(&policy_path, v1_toml).unwrap();
+    assert!(matches!(
+        engine.handle_request(GuardRequest::BrokerFileRead {
+            path: "allowed.txt".into(),
+            max_bytes: None,
+            as_opaque_handle: false,
+            allowed_hosts: vec![],
+            allow_fs_write: None,
+            cert_chain: None,
+        }),
+        GuardResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        engine.handle_request(GuardRequest::BrokerFileRead {
+            path: "forbidden_by_cedar.txt".into(),
+            max_bytes: None,
+            as_opaque_handle: false,
+            allowed_hosts: vec![],
+            allow_fs_write: None,
+            cert_chain: None,
+        }),
+        GuardResponse::Denied { .. }
+    ));
+
+    // Tampering Cedar file without re-signing MUST be rejected fail-closed and preserve v1 Cedar!
+    let v2_cedar = r#"
+permit(principal == Wardline::Principal::"agent", action == Wardline::Action::"fs_read", resource);
+forbid(principal, action == Wardline::Action::"fs_read", resource == Wardline::Path::"allowed.txt");
+"#;
+    std::fs::write(&cedar_path, v2_cedar).unwrap();
+    let rej_cedar = engine.handle_request(GuardRequest::PolicyReload { cert_chain: None });
+    assert!(
+        matches!(rej_cedar, GuardResponse::Denied { .. }),
+        "unsigned Cedar modification must be rejected fail-closed, got {rej_cedar:?}"
+    );
+    assert!(matches!(
+        engine.handle_request(GuardRequest::BrokerFileRead {
+            path: "forbidden_by_cedar.txt".into(),
+            max_bytes: None,
+            as_opaque_handle: false,
+            allowed_hosts: vec![],
+            allow_fs_write: None,
+            cert_chain: None,
+        }),
+        GuardResponse::Denied { .. }
+    ));
+
+    // Properly signing v2 policy + v2 Cedar reloads BOTH live!
+    let v2_toml = v1_toml.replace("signed-v1", "signed-v2");
+    let env_v2 = sign_policy_bytes(
+        v2_toml.as_bytes(),
+        Some(v2_cedar.as_bytes()),
+        signer_seed,
+        "org/sec/policy-signer",
+        now.saturating_sub(5),
+        Some(now + 3600),
+    )
+    .unwrap();
+    std::fs::write(&policy_path, &v2_toml).unwrap();
+    std::fs::write(&cedar_path, v2_cedar).unwrap();
+    write_policy_envelope(&sig_path, &env_v2).unwrap();
+
+    let ok_reload: PolicyReloadPayload =
+        match engine.handle_request(GuardRequest::PolicyReload { cert_chain: None }) {
+            GuardResponse::Ok { payload } => serde_json::from_value(payload).unwrap(),
+            other => panic!("expected signed v2 PolicyReload Ok, got {other:?}"),
+        };
+    assert_eq!(ok_reload.outcome, "reloaded");
+    assert_eq!(ok_reload.policy_name.as_deref(), Some("signed-v2"));
+    assert_eq!(engine.policy().manifest.name, "signed-v2");
+
+    // Live Cedar rules swapped: allowed.txt is now forbidden, forbidden_by_cedar.txt is now allowed!
+    assert!(matches!(
+        engine.handle_request(GuardRequest::BrokerFileRead {
+            path: "allowed.txt".into(),
+            max_bytes: None,
+            as_opaque_handle: false,
+            allowed_hosts: vec![],
+            allow_fs_write: None,
+            cert_chain: None,
+        }),
+        GuardResponse::Denied { .. }
+    ));
+    assert!(matches!(
+        engine.handle_request(GuardRequest::BrokerFileRead {
+            path: "forbidden_by_cedar.txt".into(),
+            max_bytes: None,
+            as_opaque_handle: false,
+            allowed_hosts: vec![],
+            allow_fs_write: None,
+            cert_chain: None,
+        }),
+        GuardResponse::Ok { .. }
+    ));
 }

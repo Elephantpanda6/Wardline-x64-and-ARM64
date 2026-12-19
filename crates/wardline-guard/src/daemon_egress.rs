@@ -442,8 +442,6 @@ impl GuardEngine {
             timeout_ms: timeout_ms.unwrap_or(u64::from(policy.manifest.execution.timeout_ms)),
         };
 
-        let had_registered_scrub = self.cfg.vault.is_some() || !extra_scrub_secrets.is_empty();
-
         let egress_res = execute_egress_with_cert_budgets(
             &policy,
             self.cfg.vault.as_ref(),
@@ -461,17 +459,7 @@ impl GuardEngine {
 
         match egress_res {
             Ok(mut resp) => {
-                let mut scrub_hits = 0usize;
-                if had_registered_scrub {
-                    scrub_hits = scrub_hits.saturating_add(
-                        resp.body_utf8_lossy.matches("[WARDLINE_REDACTED:").count(),
-                    );
-                    for (k, v) in &resp.headers {
-                        scrub_hits = scrub_hits
-                            .saturating_add(k.matches("[WARDLINE_REDACTED:").count())
-                            .saturating_add(v.matches("[WARDLINE_REDACTED:").count());
-                    }
-                }
+                let mut scrub_hits = resp.registered_scrub_hits;
                 if self.redact_unregistered_secrets {
                     let (redacted_body, body_findings) =
                         wardline_vault::redact_detected_secrets(resp.body_utf8_lossy.as_bytes());

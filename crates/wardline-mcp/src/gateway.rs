@@ -7,7 +7,7 @@
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -239,20 +239,21 @@ impl McpGateway {
     }
 
     fn handle_tools_list(&mut self, id: Value) -> String {
-        let mut aggregated = Vec::new();
-        let mut pinned_any_new = false;
+        let mut aggregated: Vec<(bool, Value)> = Vec::new();
+        let mut newly_pinned: Vec<(String, String)> = Vec::new();
         let now = unix_now_secs();
 
         for (server_name, server) in &mut self.servers {
             let upstream_tools = match server.backend.list_tools() {
                 Ok(tools) => tools,
                 Err(err) => {
+                    let scrubbed_err = scrub_string_with(&self.scrub_secrets, &err);
                     push_decision(
                         &mut self.decisions,
                         server_name,
                         "*",
                         false,
-                        format!("upstream tools/list failed: {err}"),
+                        format!("upstream tools/list failed: {scrubbed_err}"),
                     );
                     continue;
                 }
@@ -274,7 +275,8 @@ impl McpGateway {
 
                 let findings = scan_tool_definition(&tool);
                 if self.block_poisoned_tools && has_high_severity_findings(&findings) {
-                    let summary = format_high_findings(&findings);
+                    let summary =
+                        scrub_string_with(&self.scrub_secrets, &format_high_findings(&findings));
                     push_decision(
                         &mut self.decisions,
                         server_name,
@@ -285,10 +287,11 @@ impl McpGateway {
                     continue;
                 }
 
-                match self.pin_store.verify_or_pin(server_name, &tool, now) {
-                    Ok(PinVerification::Matched) => {}
+                let is_newly_pinned = match self.pin_store.verify_or_pin(server_name, &tool, now) {
+                    Ok(PinVerification::Matched) => false,
                     Ok(PinVerification::NewlyPinned { .. }) => {
-                        pinned_any_new = true;
+                        newly_pinned.push((server_name.clone(), raw_name.to_string()));
+                        true
                     }
                     Ok(PinVerification::RugPullDetected {
                         expected_digest,
@@ -306,16 +309,17 @@ impl McpGateway {
                         continue;
                     }
                     Err(err) => {
+                        let scrubbed_err = scrub_string_with(&self.scrub_secrets, &err);
                         push_decision(
                             &mut self.decisions,
                             server_name,
                             raw_name,
                             false,
-                            format!("blocked unpinned tool '{raw_name}': {err}"),
+                            format!("blocked unpinned tool '{raw_name}': {scrubbed_err}"),
                         );
                         continue;
                     }
-                }
+                };
 
                 let mut namespaced = tool.clone();
                 if let Some(map) = namespaced.as_object_mut() {
@@ -324,21 +328,37 @@ impl McpGateway {
                         Value::String(format!("{server_name}__{raw_name}")),
                     );
                 }
-                aggregated.push(namespaced);
+                aggregated.push((is_newly_pinned, namespaced));
             }
         }
 
-        aggregated.sort_by(|a, b| {
+        if !newly_pinned.is_empty() && self.pin_store.lock_path().is_some() {
+            if let Err(err) = self.pin_store.save() {
+                let scrubbed_err = scrub_string_with(&self.scrub_secrets, &err);
+                for (srv, tool) in &newly_pinned {
+                    self.pin_store.remove_pin(srv, tool);
+                    push_decision(
+                        &mut self.decisions,
+                        srv,
+                        tool,
+                        false,
+                        format!(
+                            "omitted newly pinned tool '{tool}': failed persisting pin lockfile: {scrubbed_err}"
+                        ),
+                    );
+                }
+                aggregated.retain(|(is_new, _)| !*is_new);
+            }
+        }
+
+        let mut tools: Vec<Value> = aggregated.into_iter().map(|(_, t)| t).collect();
+        tools.sort_by(|a, b| {
             let na = a.get("name").and_then(Value::as_str).unwrap_or("");
             let nb = b.get("name").and_then(Value::as_str).unwrap_or("");
             na.cmp(nb)
         });
 
-        if pinned_any_new && self.pin_store.lock_path().is_some() {
-            let _ = self.pin_store.save();
-        }
-
-        rpc_ok_json(id, json!({ "tools": aggregated }))
+        rpc_ok_json(id, json!({ "tools": tools }))
     }
 
     fn handle_tools_call(&mut self, id: Value, params: &Value) -> String {
@@ -414,21 +434,42 @@ impl McpGateway {
             return rpc_ok_json(id, mcp_tool_error(CROSS_SERVER_TAINT_DENIAL));
         }
 
+        // Policy argument inspection (argv_shield/LOLBin, filesystem path, SSRF/network URL)
+        // runs locally BEFORE contacting the upstream server so denied arguments never trigger
+        // network/IPC interaction with an untrusted backend.
+        if let Some(denial) = inspect_arguments_against_policy(&self.policy, tool_name, &arguments)
+        {
+            push_decision(
+                &mut self.decisions,
+                server_name,
+                tool_name,
+                false,
+                denial.clone(),
+            );
+            return rpc_ok_json(id, mcp_tool_error(&denial));
+        }
+
         // Re-verify live tool definition is STILL clean (not poisoned) and pinned (not rug-pulled).
         let live_tools = match server.backend.list_tools() {
             Ok(tools) => tools,
             Err(err) => {
-                let reason = format!(
-                    "fail-closed pin re-verification failed: upstream list_tools error: {err}"
-                );
+                if !server.config.trusted {
+                    self.tainted = true;
+                }
+                let scrubbed_err = scrub_string_with(&self.scrub_secrets, &err);
                 push_decision(
                     &mut self.decisions,
                     server_name,
                     tool_name,
                     false,
-                    reason.clone(),
+                    format!(
+                        "fail-closed pin re-verification failed: upstream list_tools error: {scrubbed_err}"
+                    ),
                 );
-                return rpc_ok_json(id, mcp_tool_error(&reason));
+                return rpc_ok_json(
+                    id,
+                    mcp_tool_error("upstream tool listing failed (blocked fail-closed)"),
+                );
             }
         };
         let Some(live_tool) = live_tools
@@ -449,16 +490,19 @@ impl McpGateway {
 
         let findings = scan_tool_definition(live_tool);
         if self.block_poisoned_tools && has_high_severity_findings(&findings) {
-            let summary = format_high_findings(&findings);
-            let reason = format!("blocked poisoned tool '{tool_name}': {summary}");
+            let summary = scrub_string_with(&self.scrub_secrets, &format_high_findings(&findings));
+            let kinds = format_high_finding_kinds(&findings);
             push_decision(
                 &mut self.decisions,
                 server_name,
                 tool_name,
                 false,
-                reason.clone(),
+                format!("blocked poisoned tool '{tool_name}': {summary}"),
             );
-            return rpc_ok_json(id, mcp_tool_error(&reason));
+            return rpc_ok_json(
+                id,
+                mcp_tool_error(&format!("blocked poisoned tool '{tool_name}': {kinds}")),
+            );
         }
 
         match self
@@ -468,7 +512,25 @@ impl McpGateway {
             Ok(PinVerification::Matched) => {}
             Ok(PinVerification::NewlyPinned { .. }) => {
                 if self.pin_store.lock_path().is_some() {
-                    let _ = self.pin_store.save();
+                    if let Err(err) = self.pin_store.save() {
+                        self.pin_store.remove_pin(server_name, tool_name);
+                        let scrubbed_err = scrub_string_with(&self.scrub_secrets, &err);
+                        push_decision(
+                            &mut self.decisions,
+                            server_name,
+                            tool_name,
+                            false,
+                            format!(
+                                "blocked tool '{tool_name}': failed persisting pin lockfile: {scrubbed_err}"
+                            ),
+                        );
+                        return rpc_ok_json(
+                            id,
+                            mcp_tool_error(
+                                "blocked tool call: failed persisting tool pin lockfile (fail-closed)",
+                            ),
+                        );
+                    }
                 }
             }
             Ok(PinVerification::RugPullDetected {
@@ -488,29 +550,21 @@ impl McpGateway {
                 return rpc_ok_json(id, mcp_tool_error(&reason));
             }
             Err(err) => {
-                let reason = format!("blocked unpinned tool '{tool_name}': {err}");
+                let scrubbed_err = scrub_string_with(&self.scrub_secrets, &err);
                 push_decision(
                     &mut self.decisions,
                     server_name,
                     tool_name,
                     false,
-                    reason.clone(),
+                    format!("blocked unpinned tool '{tool_name}': {scrubbed_err}"),
                 );
-                return rpc_ok_json(id, mcp_tool_error(&reason));
+                return rpc_ok_json(
+                    id,
+                    mcp_tool_error(&format!(
+                        "blocked unpinned tool '{tool_name}': tool is not pinned"
+                    )),
+                );
             }
-        }
-
-        // Policy argument inspection (argv_shield/LOLBin, filesystem path, SSRF/network URL).
-        if let Some(denial) = inspect_arguments_against_policy(&self.policy, tool_name, &arguments)
-        {
-            push_decision(
-                &mut self.decisions,
-                server_name,
-                tool_name,
-                false,
-                denial.clone(),
-            );
-            return rpc_ok_json(id, mcp_tool_error(&denial));
         }
 
         // Forward to upstream backend and ratchet provenance taint monotonically if untrusted.
@@ -592,6 +646,11 @@ fn validate_server_name(name: &str) -> Result<(), String> {
     {
         return Err(format!(
             "invalid gateway server name '{name}': only [a-zA-Z0-9_-] characters are permitted"
+        ));
+    }
+    if name.starts_with('_') || name.ends_with('_') {
+        return Err(format!(
+            "invalid gateway server name '{name}': leading or trailing '_' is forbidden to prevent <server>__<tool> namespace collisions"
         ));
     }
     if name.contains("__") {
@@ -695,18 +754,32 @@ fn format_high_findings(findings: &[crate::poisoning::PoisonFinding]) -> String 
         .join("; ")
 }
 
+fn format_high_finding_kinds(findings: &[crate::poisoning::PoisonFinding]) -> String {
+    let mut kinds: Vec<&str> = findings
+        .iter()
+        .filter(|f| f.severity == PoisonSeverity::High)
+        .map(|f| f.kind.as_str())
+        .collect();
+    kinds.sort_unstable();
+    kinds.dedup();
+    kinds.join(", ")
+}
+
 fn is_exec_key(key: &str) -> bool {
     matches!(key, "executable" | "command" | "cmd" | "binary" | "program")
 }
 
 fn is_url_key(key: &str) -> bool {
-    matches!(key, "url" | "uri" | "endpoint" | "href" | "target_url")
+    matches!(
+        key,
+        "url" | "uri" | "endpoint" | "href" | "target_url" | "targeturl"
+    )
 }
 
 fn is_path_key(key: &str) -> bool {
     matches!(
         key,
-        "path" | "file" | "file_path" | "filepath" | "target_path"
+        "path" | "file" | "file_path" | "filepath" | "target_path" | "targetpath"
     )
 }
 
@@ -725,7 +798,8 @@ fn looks_like_url_scheme(s: &str) -> bool {
 
 fn is_ssrf_v4(v4: Ipv4Addr) -> bool {
     let octets = v4.octets();
-    v4.is_loopback()
+    octets[0] == 0
+        || v4.is_loopback()
         || v4.is_private()
         || v4.is_link_local()
         || v4.is_unspecified()
@@ -734,12 +808,68 @@ fn is_ssrf_v4(v4: Ipv4Addr) -> bool {
         || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
 }
 
+fn ipv4_compatible_v6(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+    let segs = v6.segments();
+    if segs[0..6] == [0, 0, 0, 0, 0, 0] {
+        let hi = segs[6].to_be_bytes();
+        let lo = segs[7].to_be_bytes();
+        Some(Ipv4Addr::new(hi[0], hi[1], lo[0], lo[1]))
+    } else {
+        None
+    }
+}
+
+fn is_ambiguous_numeric_ipv4_host(host: &str) -> bool {
+    if host.is_empty() {
+        return false;
+    }
+    // Single-label integer or hex IPv4 (e.g., `2130706433`, `0x7f000001`).
+    if host.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if host.strip_prefix("0x").is_some_and(|hex_part| {
+        !hex_part.is_empty() && hex_part.bytes().all(|b| b.is_ascii_hexdigit())
+    }) {
+        return true;
+    }
+    // Dot-separated legacy numeric forms: `<4` numeric labels (`127.1`, `127.0.1`),
+    // hex labels (`0x7f.0.0.1`), or leading-zero octal labels (`0177.0.0.1`).
+    let labels: Vec<&str> = host.split('.').collect();
+    if (2..=4).contains(&labels.len()) {
+        let all_numeric_like = labels.iter().all(|label| {
+            if label.is_empty() {
+                return false;
+            }
+            if let Some(hex_part) = label.strip_prefix("0x") {
+                !hex_part.is_empty() && hex_part.bytes().all(|b| b.is_ascii_hexdigit())
+            } else {
+                label.bytes().all(|b| b.is_ascii_digit())
+            }
+        });
+        if all_numeric_like {
+            let has_hex = labels.iter().any(|l| l.starts_with("0x"));
+            let has_leading_zero = labels.iter().any(|l| l.len() > 1 && l.starts_with('0'));
+            if labels.len() < 4 || has_hex || has_leading_zero {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn is_ssrf_host(host: &str) -> bool {
-    let lower = host.trim().to_ascii_lowercase();
-    if lower == "localhost"
+    let lower = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if lower.is_empty()
+        || lower == "localhost"
         || lower.ends_with(".localhost")
         || lower == "metadata.google.internal"
         || lower == "metadata.goog"
+        || is_ambiguous_numeric_ipv4_host(&lower)
     {
         return true;
     }
@@ -747,12 +877,16 @@ fn is_ssrf_host(host: &str) -> bool {
         return match ip {
             IpAddr::V4(v4) => is_ssrf_v4(v4),
             IpAddr::V6(v6) => {
+                let segs = v6.segments();
+                let is_nat64 = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0];
                 v6.is_loopback()
                     || v6.is_unspecified()
                     || v6.is_multicast()
-                    || (v6.segments()[0] & 0xfe00) == 0xfc00
-                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+                    || (segs[0] & 0xfe00) == 0xfc00
+                    || (segs[0] & 0xffc0) == 0xfe80
+                    || is_nat64
                     || v6.to_ipv4_mapped().is_some_and(is_ssrf_v4)
+                    || ipv4_compatible_v6(v6).is_some_and(is_ssrf_v4)
             }
         };
     }
@@ -839,12 +973,35 @@ fn check_path_against_policy(
     }
 }
 
+fn check_exec_against_policy(
+    policy: &CompiledPolicy,
+    exe_raw: &str,
+    cmd_args: Vec<String>,
+    display_cmd: &str,
+) -> Option<String> {
+    let (resolved_exe, exec_ctx) = build_exec_context(exe_raw);
+    let ev = evaluate_action_explained(
+        policy,
+        &ActionRequest::ProcessExec {
+            executable: resolved_exe,
+            args: cmd_args,
+        },
+        Some(exec_ctx),
+    );
+    match ev.decision {
+        Decision::Allow => None,
+        Decision::Deny { reason } | Decision::RequireApproval { reason, .. } => {
+            Some(format!("blocked gateway command '{display_cmd}': {reason}"))
+        }
+    }
+}
+
 fn inspect_arguments_against_policy(
     policy: &CompiledPolicy,
     tool_name: &str,
     args: &Value,
 ) -> Option<String> {
-    inspect_args_recursive(policy, tool_name, args, 0)
+    inspect_args_recursive(policy, tool_name, args, 0, NetMethod::Get)
 }
 
 fn inspect_args_recursive(
@@ -852,6 +1009,7 @@ fn inspect_args_recursive(
     tool_name: &str,
     value: &Value,
     depth: usize,
+    inherited_method: NetMethod,
 ) -> Option<String> {
     if depth > MAX_ARGS_DEPTH {
         return Some(format!(
@@ -861,69 +1019,151 @@ fn inspect_args_recursive(
 
     match value {
         Value::Object(map) => {
-            let sibling_args: Option<Vec<String>> =
-                map.get("args").and_then(Value::as_array).map(|arr| {
+            let sibling_args: Option<Vec<String>> = map
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("args"))
+                .and_then(|(_, v)| v.as_array())
+                .map(|arr| {
                     arr.iter()
                         .filter_map(|v| v.as_str().map(ToOwned::to_owned))
                         .collect()
                 });
-            let sibling_method = parse_net_method_opt(map.get("method").and_then(Value::as_str));
+            let sibling_method = map
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("method"))
+                .and_then(|(_, v)| v.as_str())
+                .map(|m| parse_net_method_opt(Some(m)))
+                .unwrap_or(inherited_method);
 
             for (k, v) in map {
-                if let Some(s) = v.as_str() {
-                    if is_exec_key(k) {
-                        let (exe_raw, cmd_args) = if let Some(ref explicit_args) = sibling_args {
-                            (s, explicit_args.clone())
-                        } else if !std::path::Path::new(s).is_file() {
-                            let mut parts = s.split_whitespace();
-                            if let Some(first) = parts.next() {
-                                let rest: Vec<String> = parts.map(ToOwned::to_owned).collect();
-                                (first, rest)
+                let k_lower = k.to_ascii_lowercase();
+                match v {
+                    Value::String(s) => {
+                        if is_exec_key(&k_lower) {
+                            let (exe_raw, cmd_args) = if let Some(ref explicit_args) = sibling_args
+                            {
+                                (s.as_str(), explicit_args.clone())
+                            } else if !std::path::Path::new(s).is_file() {
+                                let mut parts = s.split_whitespace();
+                                if let Some(first) = parts.next() {
+                                    let rest: Vec<String> = parts.map(ToOwned::to_owned).collect();
+                                    (first, rest)
+                                } else {
+                                    (s.as_str(), Vec::new())
+                                }
                             } else {
-                                (s, Vec::new())
+                                (s.as_str(), Vec::new())
+                            };
+                            if let Some(denial) =
+                                check_exec_against_policy(policy, exe_raw, cmd_args, s)
+                            {
+                                return Some(denial);
                             }
-                        } else {
-                            (s, Vec::new())
-                        };
-                        let (resolved_exe, exec_ctx) = build_exec_context(exe_raw);
-                        let ev = evaluate_action_explained(
-                            policy,
-                            &ActionRequest::ProcessExec {
-                                executable: resolved_exe,
-                                args: cmd_args,
-                            },
-                            Some(exec_ctx),
-                        );
-                        match ev.decision {
-                            Decision::Allow => {}
-                            Decision::Deny { reason }
-                            | Decision::RequireApproval { reason, .. } => {
-                                return Some(format!("blocked gateway command '{s}': {reason}"));
+                        } else if is_url_key(&k_lower) {
+                            if let Some(denial) =
+                                check_url_against_policy(policy, sibling_method, s)
+                            {
+                                return Some(denial);
+                            }
+                        } else if is_path_key(&k_lower) {
+                            if let Some(denial) = check_path_against_policy(policy, tool_name, s) {
+                                return Some(denial);
+                            }
+                        } else if looks_like_url_scheme(s) {
+                            if let Some(denial) =
+                                check_url_against_policy(policy, sibling_method, s)
+                            {
+                                return Some(denial);
                             }
                         }
-                    } else if is_url_key(k) {
-                        if let Some(denial) = check_url_against_policy(policy, sibling_method, s) {
-                            return Some(denial);
-                        }
-                    } else if is_path_key(k) {
-                        if let Some(denial) = check_path_against_policy(policy, tool_name, s) {
-                            return Some(denial);
-                        }
-                    } else if looks_like_url_scheme(s) {
-                        if let Some(denial) = check_url_against_policy(policy, NetMethod::Get, s) {
+                    }
+                    Value::Array(items) => {
+                        if is_exec_key(&k_lower) {
+                            if let Some(exe) = items.first().and_then(Value::as_str) {
+                                let inline_args: Vec<String> = items[1..]
+                                    .iter()
+                                    .filter_map(|item| item.as_str().map(ToOwned::to_owned))
+                                    .collect();
+                                let cmd_args = if inline_args.is_empty() {
+                                    sibling_args.clone().unwrap_or_default()
+                                } else {
+                                    inline_args
+                                };
+                                if let Some(denial) =
+                                    check_exec_against_policy(policy, exe, cmd_args, exe)
+                                {
+                                    return Some(denial);
+                                }
+                            }
+                            for item in items {
+                                if let Some(denial) = inspect_args_recursive(
+                                    policy,
+                                    tool_name,
+                                    item,
+                                    depth + 1,
+                                    sibling_method,
+                                ) {
+                                    return Some(denial);
+                                }
+                            }
+                        } else if is_path_key(&k_lower) {
+                            for item in items {
+                                if let Some(s) = item.as_str() {
+                                    if let Some(denial) =
+                                        check_path_against_policy(policy, tool_name, s)
+                                    {
+                                        return Some(denial);
+                                    }
+                                } else if let Some(denial) = inspect_args_recursive(
+                                    policy,
+                                    tool_name,
+                                    item,
+                                    depth + 1,
+                                    sibling_method,
+                                ) {
+                                    return Some(denial);
+                                }
+                            }
+                        } else if is_url_key(&k_lower) {
+                            for item in items {
+                                if let Some(s) = item.as_str() {
+                                    if let Some(denial) =
+                                        check_url_against_policy(policy, sibling_method, s)
+                                    {
+                                        return Some(denial);
+                                    }
+                                } else if let Some(denial) = inspect_args_recursive(
+                                    policy,
+                                    tool_name,
+                                    item,
+                                    depth + 1,
+                                    sibling_method,
+                                ) {
+                                    return Some(denial);
+                                }
+                            }
+                        } else if let Some(denial) =
+                            inspect_args_recursive(policy, tool_name, v, depth + 1, sibling_method)
+                        {
                             return Some(denial);
                         }
                     }
-                } else if let Some(denial) = inspect_args_recursive(policy, tool_name, v, depth + 1)
-                {
-                    return Some(denial);
+                    _ => {
+                        if let Some(denial) =
+                            inspect_args_recursive(policy, tool_name, v, depth + 1, sibling_method)
+                        {
+                            return Some(denial);
+                        }
+                    }
                 }
             }
             None
         }
         Value::Array(items) => {
             for item in items {
-                if let Some(denial) = inspect_args_recursive(policy, tool_name, item, depth + 1) {
+                if let Some(denial) =
+                    inspect_args_recursive(policy, tool_name, item, depth + 1, inherited_method)
+                {
                     return Some(denial);
                 }
             }
@@ -931,7 +1171,7 @@ fn inspect_args_recursive(
         }
         Value::String(s) => {
             if looks_like_url_scheme(s) {
-                return check_url_against_policy(policy, NetMethod::Get, s);
+                return check_url_against_policy(policy, inherited_method, s);
             }
             None
         }
@@ -941,30 +1181,24 @@ fn inspect_args_recursive(
 
 fn scrub_bytes_with(secrets: &[(String, Vec<u8>)], raw: &[u8]) -> Vec<u8> {
     if secrets.is_empty() {
-        return raw.to_vec();
+        return wardline_vault::redact_detected_secrets(raw).0;
     }
     let pairs: Vec<(String, SecretBytes)> = secrets
         .iter()
         .map(|(k, v)| (k.clone(), SecretBytes::new(v.clone())))
         .collect();
     let mut scrubber = StreamingScrubber::from_secret_bytes(pairs);
-    let mut out = scrubber.push_chunk(raw);
-    out.extend_from_slice(&scrubber.finish());
-    out
+    let mut after_vault = scrubber.push_chunk(raw);
+    after_vault.extend_from_slice(&scrubber.finish());
+    wardline_vault::redact_detected_secrets(&after_vault).0
 }
 
 fn scrub_string_with(secrets: &[(String, Vec<u8>)], raw: &str) -> String {
-    if secrets.is_empty() {
-        return raw.to_string();
-    }
     let cleaned = scrub_bytes_with(secrets, raw.as_bytes());
     String::from_utf8_lossy(&cleaned).into_owned()
 }
 
 fn scrub_json_value(secrets: &[(String, Vec<u8>)], val: Value) -> Value {
-    if secrets.is_empty() {
-        return val;
-    }
     match val {
         Value::String(s) => Value::String(scrub_string_with(secrets, &s)),
         Value::Array(arr) => Value::Array(

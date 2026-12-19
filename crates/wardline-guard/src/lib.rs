@@ -15,10 +15,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use wardline_approval::ApprovalStore;
-use wardline_cert::{CrlStore, RevocationList};
+use wardline_cert::{
+    default_policy_sig_path, read_policy_envelope, verify_policy_bytes, CrlStore, RevocationList,
+};
 use wardline_egress::BudgetStore;
 use wardline_log::WalWriter;
-use wardline_policy::{CompiledPolicy, SessionPhase, SessionState};
+use wardline_policy::{CedarEvaluator, CompiledPolicy, SessionPhase, SessionState};
 use wardline_vault::VaultStore;
 
 pub use daemon::{GuardEngine, GuardRuntimeConfig, VerifiedCertInfo};
@@ -31,8 +33,8 @@ pub use protocol::{
 };
 pub use reload::{PolicyReloader, ReloadOutcome};
 pub use subagents::{
-    SubagentManager, MAX_ACTIVE_SUBAGENTS, MAX_SUBAGENT_DEPTH, MAX_SUBAGENT_LABEL_LEN,
-    ROOT_AGENT_ID,
+    SubagentManager, MAX_ACTIVE_SUBAGENTS, MAX_RETAINED_REVOKED_SUBAGENTS, MAX_SUBAGENT_DEPTH,
+    MAX_SUBAGENT_LABEL_LEN, ROOT_AGENT_ID,
 };
 
 pub fn guard_banner() -> String {
@@ -57,6 +59,15 @@ pub struct GuardInitOptions<'a> {
     pub revocation_file: Option<&'a Path>,
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PolicySignatureOptions<'a> {
+    pub policy_pubkey: Option<[u8; 32]>,
+    pub policy_sig_path: Option<&'a Path>,
+    pub cedar_path: Option<&'a Path>,
+    pub preloaded_policy_bytes: Option<&'a [u8]>,
+    pub preloaded_cedar_bytes: Option<&'a [u8]>,
+}
+
 fn clean_canonical(p: &Path) -> PathBuf {
     let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     #[cfg(windows)]
@@ -72,9 +83,64 @@ fn clean_canonical(p: &Path) -> PathBuf {
 }
 
 pub fn init_guard_engine(opts: GuardInitOptions<'_>) -> Result<GuardEngine> {
-    let policy_raw = std::fs::read_to_string(opts.policy_path)
-        .with_context(|| format!("reading policy '{}'", opts.policy_path.display()))?;
-    let policy = CompiledPolicy::from_toml_str(&policy_raw)?;
+    init_guard_engine_with_policy_options(opts, PolicySignatureOptions::default())
+}
+
+pub fn init_guard_engine_with_policy_options(
+    opts: GuardInitOptions<'_>,
+    sig_opts: PolicySignatureOptions<'_>,
+) -> Result<GuardEngine> {
+    let policy_bytes: Vec<u8> = match sig_opts.preloaded_policy_bytes {
+        Some(b) => b.to_vec(),
+        None => reload::read_bounded_file(opts.policy_path, reload::MAX_POLICY_FILE_BYTES)
+            .with_context(|| format!("reading policy '{}'", opts.policy_path.display()))?,
+    };
+    let cedar_bytes: Option<Vec<u8>> = match (sig_opts.preloaded_cedar_bytes, sig_opts.cedar_path) {
+        (Some(b), _) => Some(b.to_vec()),
+        (None, Some(cp)) => Some(
+            reload::read_bounded_file(cp, reload::MAX_POLICY_FILE_BYTES)
+                .with_context(|| format!("reading cedar policy '{}'", cp.display()))?,
+        ),
+        (None, None) => None,
+    };
+
+    if sig_opts.preloaded_policy_bytes.is_none() {
+        if let Some(pk) = sig_opts.policy_pubkey {
+            let sig_path = sig_opts
+                .policy_sig_path
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| default_policy_sig_path(opts.policy_path));
+            let envelope = read_policy_envelope(&sig_path).with_context(|| {
+                format!("reading policy signature envelope '{}'", sig_path.display())
+            })?;
+            verify_policy_bytes(
+                &policy_bytes,
+                cedar_bytes.as_deref(),
+                &envelope,
+                &pk,
+                daemon::unix_now_secs(),
+            )
+            .with_context(|| format!("verifying signed policy '{}'", opts.policy_path.display()))?;
+        }
+    }
+
+    let policy_raw = std::str::from_utf8(&policy_bytes)
+        .with_context(|| format!("policy '{}' is not valid UTF-8", opts.policy_path.display()))?;
+    let policy = CompiledPolicy::from_toml_str(policy_raw)?;
+
+    let cedar_eval = match cedar_bytes.as_deref() {
+        Some(cbytes) => {
+            let csrc = std::str::from_utf8(cbytes).with_context(|| {
+                let label = sig_opts
+                    .cedar_path
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "<preloaded-cedar>".to_string());
+                format!("cedar policy '{label}' is not valid UTF-8")
+            })?;
+            Some(CedarEvaluator::from_cedar_str(csrc)?)
+        }
+        None => None,
+    };
 
     let abs_policy = clean_canonical(opts.policy_path);
     let base_dir = match opts.base_dir {
@@ -130,7 +196,20 @@ pub fn init_guard_engine(opts: GuardInitOptions<'_>) -> Result<GuardEngine> {
         SessionPhase::Run
     };
 
-    let reloader = PolicyReloader::new(opts.policy_path, &policy, false).ok();
+    let mut reloader = PolicyReloader::from_preloaded(
+        opts.policy_path,
+        &policy,
+        &policy_bytes,
+        sig_opts.policy_pubkey.is_some(),
+    );
+    if let Some(pk) = sig_opts.policy_pubkey {
+        reloader =
+            reloader.with_policy_signature(pk, sig_opts.policy_sig_path.map(Path::to_path_buf));
+    }
+    if let Some(cpath) = sig_opts.cedar_path {
+        reloader = reloader.with_cedar(cpath, cedar_bytes.as_deref());
+    }
+
     let mut engine = GuardEngine::new(GuardRuntimeConfig {
         policy,
         base_dir,
@@ -147,8 +226,9 @@ pub fn init_guard_engine(opts: GuardInitOptions<'_>) -> Result<GuardEngine> {
     if opts.require_holder_pop {
         engine = engine.with_require_holder_pop(true);
     }
-    if let Some(r) = reloader {
-        engine = engine.with_reloader(r);
+    if let Some(c) = cedar_eval {
+        engine = engine.with_cedar(c);
     }
+    engine = engine.with_reloader(reloader);
     Ok(engine)
 }

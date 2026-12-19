@@ -38,6 +38,8 @@ pub struct EgressResponse {
     pub headers: Vec<(String, String)>,
     pub body_utf8_lossy: String,
     pub bytes_received: u64,
+    #[serde(default)]
+    pub registered_scrub_hits: usize,
 }
 
 pub(crate) enum TransportStream {
@@ -943,6 +945,7 @@ pub fn execute_egress_with_cert_budgets(
     scrubbed_body.extend_from_slice(&tail_chunk);
     tail_chunk.zeroize();
 
+    let registered_scrub_hits = scrubber.scrubbed_hits();
     let body_utf8_lossy = String::from_utf8_lossy(&scrubbed_body).into_owned();
     scrubbed_body.zeroize();
     raw_resp.zeroize();
@@ -952,6 +955,7 @@ pub fn execute_egress_with_cert_budgets(
         headers: clean_headers,
         body_utf8_lossy,
         bytes_received: body_len,
+        registered_scrub_hits,
     })
 }
 
@@ -1546,6 +1550,7 @@ impl EgressClient {
         scrubbed_body.extend_from_slice(&tail_chunk);
         tail_chunk.zeroize();
 
+        let registered_scrub_hits = scrubber.scrubbed_hits();
         let body_utf8_lossy = String::from_utf8_lossy(&scrubbed_body).into_owned();
         scrubbed_body.zeroize();
         raw_resp.zeroize();
@@ -1555,6 +1560,7 @@ impl EgressClient {
             headers: clean_headers,
             body_utf8_lossy,
             bytes_received: body_len,
+            registered_scrub_hits,
         })
     }
 }
@@ -1797,5 +1803,6 @@ allowed_destinations = ["http://127.0.0.1:{}/**"]
         srv.join().unwrap();
         assert!(!resp.body_utf8_lossy.contains("opaque_secret_999!"));
         assert!(resp.body_utf8_lossy.contains("WARDLINE_REDACTED"));
+        assert_eq!(resp.registered_scrub_hits, 1);
     }
 }

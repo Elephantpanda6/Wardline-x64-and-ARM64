@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rand::rngs::OsRng;
 use rand::RngCore;
@@ -456,6 +456,27 @@ pub fn start_mcp_http_server<T: GuardTransport + Send + 'static>(
     })
 }
 
+trait DeadlineRead: Read {
+    fn set_read_timeout_opt(&self, _timeout: Option<Duration>) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl DeadlineRead for TcpStream {
+    fn set_read_timeout_opt(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.set_read_timeout(timeout)
+    }
+}
+
+#[cfg(feature = "tls")]
+impl DeadlineRead for rustls::StreamOwned<rustls::ServerConnection, TcpStream> {
+    fn set_read_timeout_opt(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.get_ref().set_read_timeout(timeout)
+    }
+}
+
+impl DeadlineRead for io::Cursor<&[u8]> {}
+
 fn handle_tcp_connection<T: GuardTransport>(
     mut tcp: TcpStream,
     io_timeout: Duration,
@@ -468,18 +489,35 @@ fn handle_tcp_connection<T: GuardTransport>(
     }
     let _ = tcp.set_read_timeout(Some(io_timeout));
     let _ = tcp.set_write_timeout(Some(io_timeout));
+    let deadline = Instant::now() + io_timeout;
 
     #[cfg(feature = "tls")]
     if let Some(ref tls_cfg) = state.tls_config {
         if let Ok(conn) = rustls::ServerConnection::new(Arc::clone(tls_cfg)) {
             let mut tls_stream = rustls::StreamOwned::new(conn, tcp);
-            handle_http_stream(&mut tls_stream, server, sessions, state);
+            handle_http_stream(&mut tls_stream, deadline, server, sessions, state);
         }
         return;
     }
 
-    handle_http_stream(&mut tcp, server, sessions, state);
+    handle_http_stream(&mut tcp, deadline, server, sessions, state);
     let _ = tcp.shutdown(std::net::Shutdown::Write);
+}
+
+enum BodyFraming {
+    None,
+    ContentLength(usize),
+    ContentLengthOverflow,
+    Chunked,
+    UnsupportedTransferEncoding(String),
+}
+
+struct ParsedHttpHeaders {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+    framing: BodyFraming,
+    initial_body: Vec<u8>,
 }
 
 struct ParsedHttpRequest {
@@ -491,6 +529,7 @@ struct ParsedHttpRequest {
 
 enum HttpReadError {
     Eof,
+    Timeout,
     BadRequest(String),
     HeadersTooLarge,
     PayloadTooLarge,
@@ -503,80 +542,145 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
         .map(|pos| pos + 4)
 }
 
-fn read_chunk_line<R: Read>(
+fn read_with_deadline<R: DeadlineRead>(
     stream: &mut R,
-    buf: &mut Vec<u8>,
-    pos: &mut usize,
-) -> Result<String, HttpReadError> {
+    buf: &mut [u8],
+    deadline: Option<Instant>,
+) -> Result<usize, HttpReadError> {
     loop {
-        if let Some(rel) = buf[*pos..].windows(2).position(|w| w == b"\r\n") {
-            if rel > MAX_CHUNK_LINE_BYTES {
+        if let Some(dl) = deadline {
+            let Some(remaining) = dl.checked_duration_since(Instant::now()) else {
+                return Err(HttpReadError::Timeout);
+            };
+            if remaining.is_zero() {
+                return Err(HttpReadError::Timeout);
+            }
+            let _ = stream.set_read_timeout_opt(Some(remaining.max(Duration::from_millis(1))));
+        }
+        match stream.read(buf) {
+            Ok(n) => return Ok(n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return Err(HttpReadError::Timeout);
+            }
+            Err(e) => return Err(HttpReadError::Io(e)),
+        }
+    }
+}
+
+struct ChunkReaderState {
+    buf: Vec<u8>,
+    pos: usize,
+    wire_bytes_read: usize,
+    max_wire_bytes: usize,
+    deadline: Option<Instant>,
+}
+
+impl ChunkReaderState {
+    fn read_more<R: DeadlineRead>(
+        &mut self,
+        stream: &mut R,
+        max_read: usize,
+    ) -> Result<usize, HttpReadError> {
+        let mut tmp = [0u8; 8192];
+        let to_read = max_read.min(tmp.len());
+        let n = read_with_deadline(stream, &mut tmp[..to_read], self.deadline)?;
+        if n > 0 {
+            self.wire_bytes_read = self.wire_bytes_read.saturating_add(n);
+            if self.wire_bytes_read > self.max_wire_bytes {
+                return Err(HttpReadError::PayloadTooLarge);
+            }
+            self.buf.extend_from_slice(&tmp[..n]);
+        }
+        Ok(n)
+    }
+
+    fn maybe_compact(&mut self) {
+        if self.pos >= 8192 {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+    }
+
+    fn read_line<R: DeadlineRead>(&mut self, stream: &mut R) -> Result<String, HttpReadError> {
+        loop {
+            if let Some(rel) = self.buf[self.pos..].windows(2).position(|w| w == b"\r\n") {
+                if rel > MAX_CHUNK_LINE_BYTES {
+                    return Err(HttpReadError::BadRequest(
+                        "chunk header line too long".into(),
+                    ));
+                }
+                let line = std::str::from_utf8(&self.buf[self.pos..self.pos + rel])
+                    .map_err(|_| HttpReadError::BadRequest("invalid UTF-8 in chunk header".into()))?
+                    .to_string();
+                self.pos += rel + 2;
+                self.maybe_compact();
+                return Ok(line);
+            }
+            if self.buf.len().saturating_sub(self.pos) > MAX_CHUNK_LINE_BYTES {
                 return Err(HttpReadError::BadRequest(
                     "chunk header line too long".into(),
                 ));
             }
-            let line = std::str::from_utf8(&buf[*pos..*pos + rel])
-                .map_err(|_| HttpReadError::BadRequest("invalid UTF-8 in chunk header".into()))?
-                .to_string();
-            *pos += rel + 2;
-            return Ok(line);
+            let n = self.read_more(stream, 4096)?;
+            if n == 0 {
+                return Err(HttpReadError::BadRequest(
+                    "unexpected EOF in chunked body".into(),
+                ));
+            }
         }
-        if buf.len().saturating_sub(*pos) > MAX_CHUNK_LINE_BYTES {
-            return Err(HttpReadError::BadRequest(
-                "chunk header line too long".into(),
-            ));
+    }
+
+    fn read_exact<R: DeadlineRead>(
+        &mut self,
+        stream: &mut R,
+        needed: usize,
+    ) -> Result<Vec<u8>, HttpReadError> {
+        while self.buf.len().saturating_sub(self.pos) < needed {
+            let remaining = needed - self.buf.len().saturating_sub(self.pos);
+            let n = self.read_more(stream, remaining)?;
+            if n == 0 {
+                return Err(HttpReadError::BadRequest(
+                    "unexpected EOF while reading chunk data".into(),
+                ));
+            }
         }
-        let mut tmp = [0u8; 4096];
-        let n = stream.read(&mut tmp).map_err(HttpReadError::Io)?;
-        if n == 0 {
-            return Err(HttpReadError::BadRequest(
-                "unexpected EOF in chunked body".into(),
-            ));
-        }
-        buf.extend_from_slice(&tmp[..n]);
+        let out = self.buf[self.pos..self.pos + needed].to_vec();
+        self.pos += needed;
+        self.maybe_compact();
+        Ok(out)
     }
 }
 
-fn read_exact_buffered<R: Read>(
-    stream: &mut R,
-    buf: &mut Vec<u8>,
-    pos: &mut usize,
-    needed: usize,
-) -> Result<Vec<u8>, HttpReadError> {
-    while buf.len().saturating_sub(*pos) < needed {
-        let mut tmp = [0u8; 8192];
-        let remaining = needed - buf.len().saturating_sub(*pos);
-        let to_read = remaining.min(tmp.len());
-        let n = stream
-            .read(&mut tmp[..to_read])
-            .map_err(HttpReadError::Io)?;
-        if n == 0 {
-            return Err(HttpReadError::BadRequest(
-                "unexpected EOF while reading chunk data".into(),
-            ));
-        }
-        buf.extend_from_slice(&tmp[..n]);
-    }
-    let out = buf[*pos..*pos + needed].to_vec();
-    *pos += needed;
-    if *pos >= 8192 {
-        buf.drain(..*pos);
-        *pos = 0;
-    }
-    Ok(out)
-}
-
-fn read_chunked_body<R: Read>(
+fn read_chunked_body<R: DeadlineRead>(
     stream: &mut R,
     initial: &[u8],
     max_body_bytes: usize,
+    deadline: Option<Instant>,
 ) -> Result<Vec<u8>, HttpReadError> {
-    let mut buf = initial.to_vec();
-    let mut pos = 0usize;
+    const MAX_CHUNKS: usize = 4096;
+    let max_wire_bytes = max_body_bytes.saturating_mul(2).saturating_add(64 * 1024);
+    if initial.len() > max_wire_bytes {
+        return Err(HttpReadError::PayloadTooLarge);
+    }
+
+    let mut reader = ChunkReaderState {
+        buf: initial.to_vec(),
+        pos: 0,
+        wire_bytes_read: initial.len(),
+        max_wire_bytes,
+        deadline,
+    };
     let mut body = Vec::new();
+    let mut chunk_count: usize = 0;
 
     loop {
-        let size_line = read_chunk_line(stream, &mut buf, &mut pos)?;
+        let size_line = reader.read_line(stream)?;
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
         if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(HttpReadError::BadRequest("invalid chunk size".into()));
@@ -586,12 +690,18 @@ fn read_chunked_body<R: Read>(
         if chunk_size == 0 {
             // Consume optional trailers until empty line.
             for _ in 0..32 {
-                let trailer = read_chunk_line(stream, &mut buf, &mut pos)?;
+                let trailer = reader.read_line(stream)?;
                 if trailer.is_empty() {
                     return Ok(body);
                 }
             }
             return Err(HttpReadError::BadRequest("too many chunk trailers".into()));
+        }
+        chunk_count += 1;
+        if chunk_count > MAX_CHUNKS {
+            return Err(HttpReadError::BadRequest(
+                "too many HTTP chunks in request body".into(),
+            ));
         }
         let next_len = body
             .len()
@@ -600,8 +710,8 @@ fn read_chunked_body<R: Read>(
         if next_len > max_body_bytes {
             return Err(HttpReadError::PayloadTooLarge);
         }
-        let chunk = read_exact_buffered(stream, &mut buf, &mut pos, chunk_size)?;
-        let crlf = read_exact_buffered(stream, &mut buf, &mut pos, 2)?;
+        let chunk = reader.read_exact(stream, chunk_size)?;
+        let crlf = reader.read_exact(stream, 2)?;
         if crlf != b"\r\n" {
             return Err(HttpReadError::BadRequest(
                 "missing CRLF after chunk payload".into(),
@@ -611,10 +721,10 @@ fn read_chunked_body<R: Read>(
     }
 }
 
-fn read_http_request<R: Read>(
+fn read_http_headers<R: DeadlineRead>(
     stream: &mut R,
-    max_body_bytes: usize,
-) -> Result<ParsedHttpRequest, HttpReadError> {
+    deadline: Option<Instant>,
+) -> Result<ParsedHttpHeaders, HttpReadError> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
 
@@ -627,9 +737,7 @@ fn read_http_request<R: Read>(
         }
         let remaining = MAX_HTTP_HEADER_BYTES - buf.len();
         let to_read = remaining.min(tmp.len());
-        let n = stream
-            .read(&mut tmp[..to_read])
-            .map_err(HttpReadError::Io)?;
+        let n = read_with_deadline(stream, &mut tmp[..to_read], deadline)?;
         if n == 0 {
             if buf.is_empty() {
                 return Err(HttpReadError::Eof);
@@ -672,7 +780,7 @@ fn read_http_request<R: Read>(
         .to_string();
 
     let mut headers = Vec::with_capacity(parsed.headers.len());
-    let mut content_length: Option<usize> = None;
+    let mut content_length: Option<Result<usize, ()>> = None;
     let mut transfer_encoding: Option<String> = None;
 
     for h in parsed.headers.iter() {
@@ -699,10 +807,7 @@ fn read_http_request<R: Read>(
                     "invalid Content-Length header".into(),
                 ));
             }
-            let len = val
-                .parse::<usize>()
-                .map_err(|_| HttpReadError::PayloadTooLarge)?;
-            content_length = Some(len);
+            content_length = Some(val.parse::<usize>().map_err(|_| ()));
         } else if h.name.eq_ignore_ascii_case("transfer-encoding") {
             if transfer_encoding.is_some() {
                 return Err(HttpReadError::BadRequest(
@@ -720,41 +825,84 @@ fn read_http_request<R: Read>(
         ));
     }
 
-    let initial_body = &buf[parsed_end..];
-    let body = if let Some(te) = transfer_encoding {
-        if !te.eq_ignore_ascii_case("chunked") {
-            return Err(HttpReadError::BadRequest(format!(
-                "unsupported Transfer-Encoding '{te}'"
-            )));
+    let framing = if let Some(te) = transfer_encoding {
+        if te.eq_ignore_ascii_case("chunked") {
+            BodyFraming::Chunked
+        } else {
+            BodyFraming::UnsupportedTransferEncoding(te)
         }
-        read_chunked_body(stream, initial_body, max_body_bytes)?
-    } else if let Some(len) = content_length {
-        if len > max_body_bytes {
-            return Err(HttpReadError::PayloadTooLarge);
+    } else if let Some(cl_res) = content_length {
+        match cl_res {
+            Ok(len) => BodyFraming::ContentLength(len),
+            Err(()) => BodyFraming::ContentLengthOverflow,
         }
-        let mut body = Vec::with_capacity(len.min(64 * 1024));
-        let take = initial_body.len().min(len);
-        body.extend_from_slice(&initial_body[..take]);
-        while body.len() < len {
-            let mut chunk = [0u8; 16384];
-            let want = (len - body.len()).min(chunk.len());
-            let n = stream.read(&mut chunk[..want]).map_err(HttpReadError::Io)?;
-            if n == 0 {
-                return Err(HttpReadError::BadRequest(
-                    "unexpected EOF while reading request body".into(),
-                ));
-            }
-            body.extend_from_slice(&chunk[..n]);
-        }
-        body
     } else {
-        Vec::new()
+        BodyFraming::None
     };
 
-    Ok(ParsedHttpRequest {
+    Ok(ParsedHttpHeaders {
         method,
         path,
         headers,
+        framing,
+        initial_body: buf[parsed_end..].to_vec(),
+    })
+}
+
+fn read_http_body<R: DeadlineRead>(
+    stream: &mut R,
+    framing: &BodyFraming,
+    initial_body: &[u8],
+    max_body_bytes: usize,
+    deadline: Option<Instant>,
+) -> Result<Vec<u8>, HttpReadError> {
+    match framing {
+        BodyFraming::None => Ok(Vec::new()),
+        BodyFraming::ContentLengthOverflow => Err(HttpReadError::PayloadTooLarge),
+        BodyFraming::UnsupportedTransferEncoding(te) => Err(HttpReadError::BadRequest(format!(
+            "unsupported Transfer-Encoding '{te}'"
+        ))),
+        BodyFraming::Chunked => read_chunked_body(stream, initial_body, max_body_bytes, deadline),
+        BodyFraming::ContentLength(len) => {
+            let len = *len;
+            if len > max_body_bytes {
+                return Err(HttpReadError::PayloadTooLarge);
+            }
+            let mut body = Vec::with_capacity(len.min(64 * 1024));
+            let take = initial_body.len().min(len);
+            body.extend_from_slice(&initial_body[..take]);
+            while body.len() < len {
+                let mut chunk = [0u8; 16384];
+                let want = (len - body.len()).min(chunk.len());
+                let n = read_with_deadline(stream, &mut chunk[..want], deadline)?;
+                if n == 0 {
+                    return Err(HttpReadError::BadRequest(
+                        "unexpected EOF while reading request body".into(),
+                    ));
+                }
+                body.extend_from_slice(&chunk[..n]);
+            }
+            Ok(body)
+        }
+    }
+}
+
+fn read_http_request<R: DeadlineRead>(
+    stream: &mut R,
+    max_body_bytes: usize,
+) -> Result<ParsedHttpRequest, HttpReadError> {
+    let head = read_http_headers(stream, None)?;
+    let body = read_http_body(
+        stream,
+        &head.framing,
+        &head.initial_body,
+        max_body_bytes,
+        None,
+    )?;
+    Ok(ParsedHttpRequest {
+        method: head.method,
+        path: head.path,
+        headers: head.headers,
         body,
     })
 }
@@ -772,6 +920,7 @@ pub fn parse_http_request_slice(
     match read_http_request(&mut cursor, max_body_bytes) {
         Ok(req) => Ok((req.method, req.path, req.headers, req.body)),
         Err(HttpReadError::Eof) => Err("unexpected EOF".to_string()),
+        Err(HttpReadError::Timeout) => Err("HTTP request read timed out".to_string()),
         Err(HttpReadError::BadRequest(msg)) => Err(msg),
         Err(HttpReadError::HeadersTooLarge) => {
             Err("HTTP request headers exceed maximum size".to_string())
@@ -857,52 +1006,62 @@ fn write_json_error<W: Write>(
     )
 }
 
-fn handle_http_stream<S, T>(
-    stream: &mut S,
-    server: &Arc<Mutex<McpServer<T>>>,
-    sessions: &Arc<Mutex<SessionStore>>,
-    state: &HttpRuntimeState,
-) where
-    S: Read + Write,
-    T: GuardTransport,
-{
-    let req = match read_http_request(stream, state.max_body_bytes) {
-        Ok(r) => r,
-        Err(HttpReadError::Eof | HttpReadError::Io(_)) => return,
-        Err(HttpReadError::PayloadTooLarge) => {
+fn write_read_error<W: Write>(stream: &mut W, err: HttpReadError) {
+    match err {
+        HttpReadError::Eof | HttpReadError::Io(_) => {}
+        HttpReadError::Timeout => {
+            let _ = write_json_error(stream, 408, "Request Timeout", "request timed out");
+        }
+        HttpReadError::PayloadTooLarge => {
             let _ = write_json_error(
                 stream,
                 413,
                 "Payload Too Large",
                 "request payload exceeds configured max_body_bytes limit",
             );
-            return;
         }
-        Err(HttpReadError::HeadersTooLarge) => {
+        HttpReadError::HeadersTooLarge => {
             let _ = write_json_error(
                 stream,
                 431,
                 "Request Header Fields Too Large",
                 "HTTP request headers exceed maximum size",
             );
-            return;
         }
-        Err(HttpReadError::BadRequest(msg)) => {
+        HttpReadError::BadRequest(msg) => {
             let _ = write_json_error(stream, 400, "Bad Request", &msg);
+        }
+    }
+}
+
+fn handle_http_stream<S, T>(
+    stream: &mut S,
+    deadline: Instant,
+    server: &Arc<Mutex<McpServer<T>>>,
+    sessions: &Arc<Mutex<SessionStore>>,
+    state: &HttpRuntimeState,
+) where
+    S: DeadlineRead + Write,
+    T: GuardTransport,
+{
+    let head = match read_http_headers(stream, Some(deadline)) {
+        Ok(h) => h,
+        Err(err) => {
+            write_read_error(stream, err);
             return;
         }
     };
 
     // Security check #1: Loopback Host header validation (anti-DNS-rebinding) on ALL routes.
     if state.enforce_loopback_host {
-        if let Err(msg) = check_loopback_host_header(&req.headers) {
+        if let Err(msg) = check_loopback_host_header(&head.headers) {
             let _ = write_json_error(stream, 403, "Forbidden", &msg);
             return;
         }
     }
 
     // Security check #2: Strict Sec-Fetch-Site validation on every request.
-    match find_unique_header(&req.headers, "sec-fetch-site") {
+    match find_unique_header(&head.headers, "sec-fetch-site") {
         Ok(Some(sfs)) => {
             if !sfs.eq_ignore_ascii_case("same-origin") && !sfs.eq_ignore_ascii_case("none") {
                 let _ = write_json_error(stream, 403, "Forbidden", "Sec-Fetch-Site not allowed");
@@ -917,7 +1076,7 @@ fn handle_http_stream<S, T>(
     }
 
     // Security check #3: Authoritative Origin validation against config.allowed_origins.
-    match find_unique_header(&req.headers, "origin") {
+    match find_unique_header(&head.headers, "origin") {
         Ok(Some(origin)) => {
             if !is_origin_allowed(origin, &state.allowed_origins) {
                 let _ = write_json_error(stream, 403, "Forbidden", "Origin not allowed");
@@ -931,9 +1090,9 @@ fn handle_http_stream<S, T>(
         }
     }
 
-    // Health endpoint (no secrets exposed).
-    if req.path == "/healthz" {
-        if req.method == "GET" {
+    // Health endpoint (no secrets exposed; handled before reading any body).
+    if head.path == "/healthz" {
+        if head.method == "GET" {
             let body = serde_json::to_vec(&json!({
                 "status": "ok",
                 "protocol": MCP_HTTP_PROTOCOL_VERSION
@@ -965,13 +1124,13 @@ fn handle_http_stream<S, T>(
         return;
     }
 
-    if req.path != "/mcp" {
+    if head.path != "/mcp" {
         let _ = write_json_error(stream, 404, "Not Found", "unknown endpoint");
         return;
     }
 
-    // Security check #2: Constant-time Bearer token check on /mcp.
-    if !check_bearer_auth(&req.headers, &state.auth_token) {
+    // Security check #4: Constant-time Bearer token check on /mcp BEFORE reading any body.
+    if !check_bearer_auth(&head.headers, &state.auth_token) {
         let body = br#"{"error":"unauthorized"}"#;
         let _ = write_http_response(
             stream,
@@ -987,10 +1146,25 @@ fn handle_http_stream<S, T>(
         return;
     }
 
-    match req.method.as_str() {
-        "POST" => handle_mcp_post(stream, &req, server, sessions),
-        "GET" => handle_mcp_get(stream, &req, sessions),
-        "DELETE" => handle_mcp_delete(stream, &req, sessions),
+    match head.method.as_str() {
+        "POST" => {
+            let body = match read_http_body(
+                stream,
+                &head.framing,
+                &head.initial_body,
+                state.max_body_bytes,
+                Some(deadline),
+            ) {
+                Ok(b) => b,
+                Err(err) => {
+                    write_read_error(stream, err);
+                    return;
+                }
+            };
+            handle_mcp_post(stream, &head.headers, &body, server, sessions);
+        }
+        "GET" => handle_mcp_get(stream, &head.headers, sessions),
+        "DELETE" => handle_mcp_delete(stream, &head.headers, sessions),
         _ => {
             let _ = write_http_response(
                 stream,
@@ -1009,10 +1183,10 @@ fn handle_http_stream<S, T>(
 
 fn handle_mcp_get<W: Write>(
     stream: &mut W,
-    req: &ParsedHttpRequest,
+    headers: &[(String, String)],
     sessions: &Arc<Mutex<SessionStore>>,
 ) {
-    let sid = match find_unique_header(&req.headers, "mcp-session-id") {
+    let sid = match find_unique_header(headers, "mcp-session-id") {
         Ok(Some(s)) if !s.is_empty() => s,
         Ok(_) => {
             let _ = write_json_error(stream, 400, "Bad Request", "missing Mcp-Session-Id header");
@@ -1055,10 +1229,10 @@ fn handle_mcp_get<W: Write>(
 
 fn handle_mcp_delete<W: Write>(
     stream: &mut W,
-    req: &ParsedHttpRequest,
+    headers: &[(String, String)],
     sessions: &Arc<Mutex<SessionStore>>,
 ) {
-    let sid = match find_unique_header(&req.headers, "mcp-session-id") {
+    let sid = match find_unique_header(headers, "mcp-session-id") {
         Ok(Some(s)) if !s.is_empty() => s,
         Ok(_) => {
             let _ = write_json_error(stream, 400, "Bad Request", "missing Mcp-Session-Id header");
@@ -1096,11 +1270,12 @@ fn handle_mcp_delete<W: Write>(
 
 fn handle_mcp_post<W: Write, T: GuardTransport>(
     stream: &mut W,
-    req: &ParsedHttpRequest,
+    headers: &[(String, String)],
+    body: &[u8],
     server: &Arc<Mutex<McpServer<T>>>,
     sessions: &Arc<Mutex<SessionStore>>,
 ) {
-    let req_sid = match find_unique_header(&req.headers, "mcp-session-id") {
+    let req_sid = match find_unique_header(headers, "mcp-session-id") {
         Ok(s) => s,
         Err(msg) => {
             let _ = write_json_error(stream, 400, "Bad Request", &msg);
@@ -1130,7 +1305,7 @@ fn handle_mcp_post<W: Write, T: GuardTransport>(
         }
     }
 
-    let body_str = match std::str::from_utf8(&req.body) {
+    let body_str = match std::str::from_utf8(body) {
         Ok(s) => s.trim(),
         Err(_) => {
             let _ = write_json_error(stream, 400, "Bad Request", "request body must be UTF-8");
@@ -1272,7 +1447,7 @@ fn handle_mcp_post<W: Write, T: GuardTransport>(
         return;
     }
 
-    let wants_sse = req.headers.iter().any(|(k, v)| {
+    let wants_sse = headers.iter().any(|(k, v)| {
         k.eq_ignore_ascii_case("accept") && v.to_ascii_lowercase().contains("text/event-stream")
     });
 

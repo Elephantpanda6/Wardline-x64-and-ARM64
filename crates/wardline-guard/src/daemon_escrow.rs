@@ -130,9 +130,13 @@ impl GuardEngine {
                 old_digest_hex,
                 new_digest_hex,
                 policy,
+                cedar,
             } => {
                 let policy_name = policy.manifest.name.clone();
                 self.cfg.policy = *policy;
+                if let Some(c) = cedar {
+                    self.cedar = Some(*c);
+                }
                 self.deny_all_lockdown = false;
                 self.log_event(AuditEvent::PolicyReloaded {
                     old_digest_hex: old_digest_hex.clone(),
@@ -179,7 +183,10 @@ impl GuardEngine {
         }
     }
 
-    pub(crate) fn handle_policy_reload(&mut self) -> GuardResponse {
+    pub(crate) fn handle_policy_reload(
+        &mut self,
+        verified_cert: Option<&VerifiedCertInfo>,
+    ) -> GuardResponse {
         let payload = self.maybe_reload_policy(true);
         if payload.outcome == "rejected" || payload.outcome == "failed" {
             GuardResponse::denied(
@@ -193,7 +200,13 @@ impl GuardEngine {
                 ),
             )
         } else {
-            self.reset_behavioral_guard();
+            let may_reset_behavioral = verified_cert.is_some_and(|c| c.is_operator_admin)
+                || (self.cfg.cert_root_pubkey.is_none()
+                    && !self.cfg.require_cert
+                    && payload.outcome == "reloaded");
+            if may_reset_behavioral {
+                self.reset_behavioral_guard();
+            }
             GuardResponse::Ok {
                 payload: serde_json::to_value(payload).unwrap_or_default(),
             }

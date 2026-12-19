@@ -2,7 +2,9 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{anyhow, bail, Result};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
@@ -10,11 +12,15 @@ use serde::{Deserialize, Serialize};
 use wardline_core::TargetArch;
 use wardline_log::query::event_metadata;
 use wardline_log::{
-    compute_frame_record_hash, read_log_frames, AuditEvent, AuditFrame, InclusionProof, MerkleTree,
+    compute_frame_record_hash, verify_and_read_log_frames, AuditEvent, AuditFrame, InclusionProof,
+    MerkleTree,
 };
 
 pub const INCIDENT_BUNDLE_FORMAT_VERSION: u32 = 1;
+pub const MAX_BUNDLE_FILE_BYTES: usize = 64 * 1024 * 1024;
 const BUNDLE_SIGNING_DOMAIN: &[u8] = b"wardline.incident.bundle.v1\0";
+
+static TMP_BUNDLE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IncidentProofEntry {
@@ -68,7 +74,9 @@ fn is_high_interest_incident(event: &AuditEvent) -> bool {
         AuditEvent::PanicFreeze { .. }
         | AuditEvent::ProvenanceViolation { .. }
         | AuditEvent::PolicyReloadRejected { .. }
-        | AuditEvent::PolicyReloadFailed { .. } => true,
+        | AuditEvent::PolicyReloadFailed { .. }
+        | AuditEvent::AnomalyTripped { .. }
+        | AuditEvent::SubagentRevoked { .. } => true,
         AuditEvent::ActionOutcome { decision, .. }
         | AuditEvent::PolicyDecision { decision, .. } => {
             let lower = decision.to_ascii_lowercase();
@@ -76,6 +84,21 @@ fn is_high_interest_incident(event: &AuditEvent) -> bool {
         }
         _ => false,
     }
+}
+
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
 }
 
 fn decode_hex_array<const N: usize>(hex_str: &str, field: &str) -> Result<[u8; N]> {
@@ -108,19 +131,27 @@ fn bundle_signing_message(payload_digest: &[u8; 32]) -> Vec<u8> {
 ///
 /// Fails closed if the WAL fails integrity or seal verification, or if `policy_path` cannot be
 /// read. Generates RFC-6962 Merkle inclusion proofs for every high-interest incident frame
-/// (`deny`, `violation`, `panic_freeze`, `policy_reload_rejected`, `policy_reload_failed`).
+/// (`deny`, `violation`, `panic_freeze`, `policy_reload_rejected`, `policy_reload_failed`,
+/// `anomaly_tripped`, `subagent_revoked`).
 pub fn create_signed_incident_bundle(
     log_path: &Path,
-    signing_seed: [u8; 32],
+    mut signing_seed: [u8; 32],
     policy_path: Option<&Path>,
     seal_pubkey_hex: Option<&str>,
     created_unix_ms: u64,
 ) -> Result<SignedIncidentBundle> {
-    let report = crate::verify_path_with_hex_key(log_path, seal_pubkey_hex)?;
-    let frames = read_log_frames(log_path)?;
+    let signing_key = SigningKey::from_bytes(&signing_seed);
+    signing_seed.fill(0);
+    let _ = std::hint::black_box(&signing_seed);
+
+    let seal_pubkey = match seal_pubkey_hex {
+        Some(hex_str) => Some(decode_hex_array::<32>(hex_str, "seal_pubkey_hex")?),
+        None => None,
+    };
+    let (report, frames) = verify_and_read_log_frames(log_path, seal_pubkey.as_ref())?;
     if frames.len() as u64 != report.total_frames {
         bail!(
-            "WAL frame count changed during bundle creation (verified={}, read={})",
+            "WAL frame count mismatch during bundle creation (verified={}, read={})",
             report.total_frames,
             frames.len()
         );
@@ -198,10 +229,10 @@ pub fn create_signed_incident_bundle(
     };
 
     let payload_digest = compute_payload_digest(&payload)?;
-    let signing_key = SigningKey::from_bytes(&signing_seed);
     let signer_pubkey_hex = hex::encode(signing_key.verifying_key().to_bytes());
     let sig_msg = bundle_signing_message(&payload_digest);
     let signature = signing_key.sign(&sig_msg);
+    drop(signing_key);
 
     Ok(SignedIncidentBundle {
         payload,
@@ -438,19 +469,151 @@ pub fn verify_signed_incident_bundle(
     })
 }
 
-/// Serializes a [`SignedIncidentBundle`] to pretty JSON on disk.
+/// Serializes a [`SignedIncidentBundle`] atomically to pretty JSON on disk.
+///
+/// Refuses to overwrite symlinks, Windows reparse points, or directories. Writes to an
+/// exclusively created (`create_new(true)`) owner-only sibling temporary file, fsyncs it,
+/// and atomically renames it into place.
 pub fn write_signed_incident_bundle(path: &Path, bundle: &SignedIncidentBundle) -> Result<()> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) {
+                bail!(
+                    "refusing to write incident bundle to symlink or reparse point '{}'",
+                    path.display()
+                );
+            }
+            if !meta.is_file() {
+                bail!(
+                    "refusing to write incident bundle to non-regular file '{}'",
+                    path.display()
+                );
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
+
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| anyhow!("incident bundle path '{}' has no filename", path.display()))?
+        .to_string_lossy();
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+
     let json = serde_json::to_vec_pretty(bundle)?;
-    fs::write(path, json)?;
+    if json.len() > MAX_BUNDLE_FILE_BYTES {
+        bail!(
+            "serialized incident bundle size {} exceeds maximum allowed {} bytes",
+            json.len(),
+            MAX_BUNDLE_FILE_BYTES
+        );
+    }
+
+    let mut allocated = None;
+    for _ in 0..32 {
+        let seq = TMP_BUNDLE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => {
+                allocated = Some((candidate, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+
+    let (tmp_path, mut tmp_file) = allocated.ok_or_else(|| {
+        anyhow!(
+            "failed to allocate unique temporary file in '{}' for incident bundle",
+            parent.display()
+        )
+    })?;
+
+    let write_res: Result<()> = (|| {
+        tmp_file.write_all(&json)?;
+        tmp_file.sync_all()?;
+        Ok(())
+    })();
+    drop(tmp_file);
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
     Ok(())
 }
 
-/// Reads and deserializes a [`SignedIncidentBundle`] from disk.
+/// Reads and deserializes a [`SignedIncidentBundle`] from disk with fail-closed symlink/reparse,
+/// regular-file, and bounded-size (`MAX_BUNDLE_FILE_BYTES`) checks.
 pub fn read_signed_incident_bundle(path: &Path) -> Result<SignedIncidentBundle> {
-    let raw = fs::read(path)?;
+    let meta = fs::symlink_metadata(path)?;
+    if is_symlink_or_reparse(&meta) {
+        bail!(
+            "refusing to read incident bundle from symlink or reparse point '{}'",
+            path.display()
+        );
+    }
+    if !meta.is_file() {
+        bail!(
+            "refusing to read incident bundle from non-regular file '{}'",
+            path.display()
+        );
+    }
+    if meta.len() > MAX_BUNDLE_FILE_BYTES as u64 {
+        bail!(
+            "incident bundle '{}' size {} exceeds maximum allowed {} bytes",
+            path.display(),
+            meta.len(),
+            MAX_BUNDLE_FILE_BYTES
+        );
+    }
+
+    let file = fs::File::open(path)?;
+    let opened_meta = file.metadata()?;
+    if is_symlink_or_reparse(&opened_meta) || !opened_meta.is_file() {
+        bail!(
+            "refusing to read incident bundle from non-regular file '{}'",
+            path.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.dev() != opened_meta.dev() || meta.ino() != opened_meta.ino() {
+            bail!(
+                "incident bundle '{}' changed identity during open (TOCTOU rejected)",
+                path.display()
+            );
+        }
+    }
+
+    let mut raw = Vec::new();
+    file.take((MAX_BUNDLE_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut raw)?;
+    if raw.len() > MAX_BUNDLE_FILE_BYTES {
+        bail!(
+            "incident bundle '{}' exceeds maximum allowed {} bytes",
+            path.display(),
+            MAX_BUNDLE_FILE_BYTES
+        );
+    }
+
     let bundle: SignedIncidentBundle = serde_json::from_slice(&raw)?;
     Ok(bundle)
 }

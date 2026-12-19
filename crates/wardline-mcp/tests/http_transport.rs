@@ -4,11 +4,14 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use wardline_guard::protocol::{GuardRequest, GuardResponse};
-use wardline_mcp::http::{start_mcp_http_server, McpHttpConfig, MCP_HTTP_PROTOCOL_VERSION};
+use wardline_mcp::http::{
+    parse_http_request_slice, start_mcp_http_server, McpHttpConfig, MCP_HTTP_PROTOCOL_VERSION,
+};
 use wardline_mcp::{GuardTransport, McpServer};
 
 struct MockGuardTransport {
@@ -661,4 +664,259 @@ fn f7_loopback_host_rebinding_sec_fetch_site_and_authoritative_allowed_origins()
 
     strict_handle.shutdown();
     strict_handle.join();
+}
+
+fn send_raw_http_allow_early_close(addr: SocketAddr, wire: &[u8]) -> HttpReply {
+    let mut stream = TcpStream::connect(addr).expect("connect to MCP HTTP server");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .expect("set write timeout");
+    // Server may reject and close before consuming the entire oversized/amplified body.
+    let _ = stream.write_all(wire);
+    let _ = stream.flush();
+
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+                ) && !raw.is_empty() =>
+            {
+                break;
+            }
+            Err(e) => panic!("HTTP response read error: {e}"),
+        }
+    }
+
+    let split_pos = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP response header terminator");
+    let header_str = std::str::from_utf8(&raw[..split_pos]).expect("UTF-8 HTTP headers");
+    let body_str = String::from_utf8(raw[split_pos + 4..].to_vec()).expect("UTF-8 HTTP body");
+
+    let mut lines = header_str.split("\r\n");
+    let status_line = lines.next().expect("HTTP status line");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .expect("HTTP status code")
+        .parse()
+        .expect("numeric status code");
+
+    let mut parsed_headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            parsed_headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    HttpReply {
+        status,
+        headers: parsed_headers,
+        body: body_str,
+    }
+}
+
+#[test]
+fn a2_m4_rejects_unauthenticated_huge_body_with_401_before_reading_body() {
+    let cfg = McpHttpConfig {
+        max_body_bytes: 256,
+        io_timeout_ms: 5_000,
+        ..McpHttpConfig::default()
+    };
+    let handle = spawn_test_server(cfg, vec![]);
+    let addr = handle.bind_addr();
+
+    // 1. Unauthenticated POST /mcp claiming a 100 MB Content-Length with ZERO body sent:
+    //    must immediately return 401 Unauthorized (NOT 413, and must NOT block waiting for body).
+    let unauth_huge = send_raw_http(
+        addr,
+        b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 100000000\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(unauth_huge.status, 401);
+
+    // 2. Unauthenticated chunked POST /mcp with ZERO body sent: immediately 401.
+    let unauth_chunked = send_raw_http(
+        addr,
+        b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(unauth_chunked.status, 401);
+
+    // 3. Disallowed Origin claiming 100 MB Content-Length with ZERO body sent: immediately 403.
+    let bad_origin_huge = send_raw_http(
+        addr,
+        b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nContent-Length: 100000000\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(bad_origin_huge.status, 403);
+
+    // 4. Unknown route claiming 100 MB Content-Length with ZERO body sent: immediately 404.
+    let unknown_route_huge = send_raw_http(
+        addr,
+        b"POST /unknown HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 100000000\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(unknown_route_huge.status, 404);
+
+    handle.shutdown();
+    handle.join();
+}
+
+#[test]
+fn a2_m4_enforces_chunked_wire_amplification_and_max_chunks_limits() {
+    // 1. Chunk-extension wire amplification: 20 bytes decoded body (<< max_body_bytes = 256),
+    //    but ~80 KiB on the wire (> 256 * 2 + 64 KiB = 66,048 bytes) -> 413 Payload Too Large.
+    let ext = "x".repeat(4000);
+    let mut amp_chunked = String::new();
+    for _ in 0..20 {
+        amp_chunked.push_str("1;");
+        amp_chunked.push_str(&ext);
+        amp_chunked.push_str("\r\na\r\n");
+    }
+    amp_chunked.push_str("0\r\n\r\n");
+
+    let amp_slice_req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n{amp_chunked}"
+    );
+    let amp_err = parse_http_request_slice(amp_slice_req.as_bytes(), 256)
+        .expect_err("chunk extension wire amplification must fail");
+    assert!(
+        amp_err.contains("max_body_bytes"),
+        "unexpected amplification error: {amp_err}"
+    );
+
+    let amp_handle = spawn_test_server(
+        McpHttpConfig {
+            max_body_bytes: 256,
+            ..McpHttpConfig::default()
+        },
+        vec![],
+    );
+    let amp_wire = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{amp_chunked}",
+        amp_handle.auth_token()
+    );
+    let amp_reply = send_raw_http_allow_early_close(amp_handle.bind_addr(), amp_wire.as_bytes());
+    assert_eq!(amp_reply.status, 413);
+    amp_handle.shutdown();
+    amp_handle.join();
+
+    // 2. Excess chunk count: 4097 tiny 1-byte chunks (> MAX_CHUNKS = 4096) even when decoded
+    //    body (4097 <= 8192) and wire bytes (~24.5 KiB <= 80 KiB) fit -> 400 Bad Request.
+    let mut many_chunks = String::with_capacity(4097 * 6 + 5);
+    for _ in 0..4097 {
+        many_chunks.push_str("1\r\na\r\n");
+    }
+    many_chunks.push_str("0\r\n\r\n");
+
+    let many_slice_req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n{many_chunks}"
+    );
+    let many_err = parse_http_request_slice(many_slice_req.as_bytes(), 8192)
+        .expect_err("exceeding MAX_CHUNKS must fail");
+    assert!(
+        many_err.contains("too many HTTP chunks"),
+        "unexpected max-chunks error: {many_err}"
+    );
+
+    let many_handle = spawn_test_server(
+        McpHttpConfig {
+            max_body_bytes: 8192,
+            ..McpHttpConfig::default()
+        },
+        vec![],
+    );
+    let many_wire = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{many_chunks}",
+        many_handle.auth_token()
+    );
+    let many_reply = send_raw_http_allow_early_close(many_handle.bind_addr(), many_wire.as_bytes());
+    assert_eq!(many_reply.status, 400);
+    many_handle.shutdown();
+    many_handle.join();
+}
+
+#[test]
+fn a2_m4_enforces_hard_wall_clock_deadline_against_slowloris() {
+    let handle = spawn_test_server(
+        McpHttpConfig {
+            io_timeout_ms: 250,
+            ..McpHttpConfig::default()
+        },
+        vec![],
+    );
+    let addr = handle.bind_addr();
+    let auth_hdr = format!("Bearer {}", handle.auth_token());
+
+    let mut stream = TcpStream::connect(addr).expect("connect slowloris client");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .expect("set write timeout");
+    let headers = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_hdr}\r\nContent-Length: 64\r\nConnection: close\r\n\r\n{{"
+    );
+    stream
+        .write_all(headers.as_bytes())
+        .expect("write initial slowloris headers");
+    stream.flush().expect("flush initial headers");
+    stream
+        .set_nonblocking(true)
+        .expect("set nonblocking for slowloris probe");
+
+    let start = Instant::now();
+    let mut terminated = false;
+    let mut seen_bytes = Vec::new();
+    let mut tmp = [0u8; 512];
+
+    // Trickle 1 byte every 50 ms (5x faster than the 250 ms per-read timeout).
+    // Without a hard wall-clock deadline this would stay open for all 35 iterations (~1.75 s).
+    for _ in 0..35 {
+        thread::sleep(Duration::from_millis(50));
+        match stream.read(&mut tmp) {
+            Ok(0) => {
+                terminated = true;
+                break;
+            }
+            Ok(n) => {
+                seen_bytes.extend_from_slice(&tmp[..n]);
+                if String::from_utf8_lossy(&seen_bytes).contains("408 Request Timeout") {
+                    terminated = true;
+                    break;
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+            Err(_) => {
+                terminated = true;
+                break;
+            }
+        }
+        match stream.write(b" ") {
+            Ok(0) => {
+                terminated = true;
+                break;
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+            Err(_) => {
+                terminated = true;
+                break;
+            }
+        }
+    }
+
+    assert!(
+        terminated,
+        "Slowloris connection was not terminated by hard wall-clock deadline (elapsed {:?})",
+        start.elapsed()
+    );
+
+    handle.shutdown();
+    handle.join();
 }

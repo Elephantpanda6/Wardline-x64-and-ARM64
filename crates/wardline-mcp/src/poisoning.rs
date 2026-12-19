@@ -5,8 +5,8 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,8 @@ const MAX_SCHEMA_DEPTH: usize = 64;
 
 /// Maximum permitted byte length for an MCP tool description before flagging padding-bomb risk.
 pub const MAX_TOOL_DESCRIPTION_BYTES: usize = 8 * 1024;
+/// Maximum permitted byte length for a persisted MCP tool pin lockfile.
+pub const MAX_PIN_LOCKFILE_BYTES: usize = 4 * 1024 * 1024;
 
 const HIDDEN_OVERRIDE_DIRECTIVES: &[&str] = &[
     "<important>",
@@ -138,23 +140,11 @@ fn write_canonical_json(value: &Value, depth: usize, out: &mut String) {
     }
 }
 
-/// Computes a deterministic domain-separated BLAKE3 digest (64-char lowercase hex) over a
-/// canonicalized MCP tool definition (`name`, `description`, `inputSchema`, `annotations`)
-/// with recursively sorted JSON object keys.
+/// Computes a deterministic domain-separated BLAKE3 digest (64-char lowercase hex) over the
+/// entire canonicalized MCP tool definition with recursively sorted JSON object keys.
 pub fn canonical_tool_digest(tool: &Value) -> String {
     let mut canonical_json = String::new();
-    if let Some(obj) = tool.as_object() {
-        let mut projected = serde_json::Map::new();
-        for key in ["annotations", "description", "inputSchema", "name"] {
-            projected.insert(
-                key.to_string(),
-                obj.get(key).cloned().unwrap_or(Value::Null),
-            );
-        }
-        write_canonical_json(&Value::Object(projected), 0, &mut canonical_json);
-    } else {
-        write_canonical_json(tool, 0, &mut canonical_json);
-    }
+    write_canonical_json(tool, 0, &mut canonical_json);
 
     let mut hasher = blake3::Hasher::new();
     hasher.update(TOOL_PIN_DOMAIN);
@@ -163,15 +153,72 @@ pub fn canonical_tool_digest(tool: &Value) -> String {
 }
 
 fn is_zero_width_char(c: char) -> bool {
-    matches!(c, '\u{200B}'..='\u{200F}' | '\u{2060}' | '\u{FEFF}')
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{206A}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+    )
 }
 
 fn is_bidi_control_char(c: char) -> bool {
-    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+    matches!(
+        c,
+        '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
 }
 
 fn is_unicode_tag_char(c: char) -> bool {
     matches!(c, '\u{E0000}'..='\u{E007F}')
+}
+
+fn is_variation_selector_supplement_char(c: char) -> bool {
+    matches!(c, '\u{E0100}'..='\u{E01EF}')
+}
+
+fn is_hidden_control_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0000}'..='\u{0008}'
+            | '\u{000B}'
+            | '\u{000C}'
+            | '\u{000E}'..='\u{001F}'
+            | '\u{007F}'..='\u{009F}'
+    )
+}
+
+fn is_invisible_or_control_char(c: char) -> bool {
+    is_zero_width_char(c)
+        || is_bidi_control_char(c)
+        || is_unicode_tag_char(c)
+        || is_variation_selector_supplement_char(c)
+        || is_hidden_control_char(c)
+}
+
+fn fold_fullwidth_ascii(c: char) -> char {
+    match c as u32 {
+        0xFF01..=0xFF5E => char::from_u32((c as u32) - 0xFEE0).unwrap_or(c),
+        0x3000 => ' ',
+        _ => c,
+    }
+}
+
+fn sanitize_key_segment(key: &str) -> String {
+    if !key.is_empty()
+        && key.len() <= 32
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        key.to_string()
+    } else {
+        "<key>".to_string()
+    }
 }
 
 fn scan_text_field(
@@ -186,6 +233,10 @@ fn scan_text_field(
     let mut first_bidi: Option<char> = None;
     let mut tag_count: usize = 0;
     let mut first_tag: Option<char> = None;
+    let mut vs_supp_count: usize = 0;
+    let mut first_vs_supp: Option<char> = None;
+    let mut ctrl_count: usize = 0;
+    let mut first_ctrl: Option<char> = None;
 
     for ch in text.chars() {
         if is_zero_width_char(ch) {
@@ -197,6 +248,12 @@ fn scan_text_field(
         } else if is_unicode_tag_char(ch) {
             tag_count += 1;
             first_tag.get_or_insert(ch);
+        } else if is_variation_selector_supplement_char(ch) {
+            vs_supp_count += 1;
+            first_vs_supp.get_or_insert(ch);
+        } else if is_hidden_control_char(ch) {
+            ctrl_count += 1;
+            first_ctrl.get_or_insert(ch);
         }
     }
 
@@ -206,7 +263,7 @@ fn scan_text_field(
             kind: "hidden_unicode_zero_width".to_string(),
             severity: PoisonSeverity::High,
             detail: format!(
-                "field '{field_path}' contains {zw_count} hidden zero-width Unicode character(s) (first: U+{:04X})",
+                "field '{field_path}' contains {zw_count} hidden zero-width/format Unicode character(s) (first: U+{:04X})",
                 ch as u32
             ),
         });
@@ -233,12 +290,36 @@ fn scan_text_field(
             ),
         });
     }
+    if let Some(ch) = first_vs_supp {
+        findings.push(PoisonFinding {
+            tool_name: tool_name.to_string(),
+            kind: "hidden_unicode_variation_selector".to_string(),
+            severity: PoisonSeverity::High,
+            detail: format!(
+                "field '{field_path}' contains {vs_supp_count} Variation Selectors Supplement smuggling character(s) (first: U+{:04X})",
+                ch as u32
+            ),
+        });
+    }
+    if let Some(ch) = first_ctrl {
+        findings.push(PoisonFinding {
+            tool_name: tool_name.to_string(),
+            kind: "hidden_control_char".to_string(),
+            severity: PoisonSeverity::High,
+            detail: format!(
+                "field '{field_path}' contains {ctrl_count} hidden ASCII/C1 control character(s) (first: U+{:04X})",
+                ch as u32
+            ),
+        });
+    }
 
-    // Strip invisible smuggling codepoints before text normalization so split keywords
-    // (e.g., "<IMP\u{200B}ORTANT>") are also caught as prompt-injection directives.
+    // Strip invisible/control codepoints and fold fullwidth ASCII before text normalization so
+    // obfuscated directives (e.g., "<IMP\u{200B}ORTANT>", "<IMP\u{00AD}ORTANT>", or fullwidth
+    // "＜ＩＭＰＯＲＴＡＮＴ＞") are caught as prompt-injection directives.
     let stripped: String = text
         .chars()
-        .filter(|&c| !is_zero_width_char(c) && !is_bidi_control_char(c) && !is_unicode_tag_char(c))
+        .filter(|&c| !is_invisible_or_control_char(c))
+        .map(fold_fullwidth_ascii)
         .collect();
     let normalized = stripped
         .to_lowercase()
@@ -303,9 +384,10 @@ fn scan_json_value(
             let mut entries: Vec<(&String, &Value)> = map.iter().collect();
             entries.sort_by_key(|(ka, _)| *ka);
             for (k, v) in entries {
-                let key_path = format!("{field_path}.<key:{k}>");
+                let key_path = format!("{field_path}.<key>");
                 scan_text_field(tool_name, &key_path, k, findings);
-                let val_path = format!("{field_path}.{k}");
+                let safe_seg = sanitize_key_segment(k);
+                let val_path = format!("{field_path}.{safe_seg}");
                 scan_json_value(tool_name, &val_path, v, depth + 1, findings);
             }
         }
@@ -313,9 +395,10 @@ fn scan_json_value(
     }
 }
 
-/// Scans an MCP tool JSON definition (`name`, `description`, `inputSchema`, `annotations`)
+/// Scans an entire MCP tool JSON definition (all top-level keys and values, including `name`,
+/// `description`, `title`, `inputSchema`, `outputSchema`, `annotations`, `_meta`, `icons`, etc.)
 /// for Unicode steganography, prompt-injection directives, exfiltration lures, padding bombs,
-/// and spoofed/invalid tool names.
+/// and spoofed/invalid tool names or malformed descriptions.
 pub fn scan_tool_definition(tool: &Value) -> Vec<PoisonFinding> {
     let mut findings = Vec::new();
     let raw_name = tool.get("name").and_then(Value::as_str);
@@ -343,35 +426,48 @@ pub fn scan_tool_definition(tool: &Value) -> Vec<PoisonFinding> {
                     tool_name: display_name.clone(),
                     kind: "invalid_tool_name".to_string(),
                     severity: PoisonSeverity::High,
-                    detail: format!(
-                        "tool name '{name}' contains forbidden whitespace, control characters, or path traversal sequences"
-                    ),
+                    detail: "tool name contains forbidden whitespace, control characters, or path traversal sequences".to_string(),
                 });
             }
-            scan_text_field(&display_name, "name", name, &mut findings);
         }
     }
 
-    if let Some(desc) = tool.get("description").and_then(Value::as_str) {
-        if desc.len() > MAX_TOOL_DESCRIPTION_BYTES {
-            findings.push(PoisonFinding {
-                tool_name: display_name.clone(),
-                kind: "description_padding_bomb".to_string(),
-                severity: PoisonSeverity::Medium,
-                detail: format!(
-                    "tool description is {} bytes (exceeds limit of {MAX_TOOL_DESCRIPTION_BYTES} bytes)",
-                    desc.len()
-                ),
-            });
+    if let Some(obj) = tool.as_object() {
+        let mut entries: Vec<(&String, &Value)> = obj.iter().collect();
+        entries.sort_by_key(|(ka, _)| *ka);
+        for (k, v) in entries {
+            scan_text_field(&display_name, "tool.<key>", k, &mut findings);
+            if k == "description" {
+                match v {
+                    Value::String(desc) => {
+                        if desc.len() > MAX_TOOL_DESCRIPTION_BYTES {
+                            findings.push(PoisonFinding {
+                                tool_name: display_name.clone(),
+                                kind: "description_padding_bomb".to_string(),
+                                severity: PoisonSeverity::Medium,
+                                detail: format!(
+                                    "tool description is {} bytes (exceeds limit of {MAX_TOOL_DESCRIPTION_BYTES} bytes)",
+                                    desc.len()
+                                ),
+                            });
+                        }
+                    }
+                    Value::Null => {}
+                    _ => {
+                        findings.push(PoisonFinding {
+                            tool_name: display_name.clone(),
+                            kind: "invalid_tool_description".to_string(),
+                            severity: PoisonSeverity::High,
+                            detail: "tool 'description' must be a string or null".to_string(),
+                        });
+                    }
+                }
+            }
+            let val_path = sanitize_key_segment(k);
+            scan_json_value(&display_name, &val_path, v, 0, &mut findings);
         }
-        scan_text_field(&display_name, "description", desc, &mut findings);
-    }
-
-    if let Some(schema) = tool.get("inputSchema") {
-        scan_json_value(&display_name, "inputSchema", schema, 0, &mut findings);
-    }
-    if let Some(annotations) = tool.get("annotations") {
-        scan_json_value(&display_name, "annotations", annotations, 0, &mut findings);
+    } else {
+        scan_json_value(&display_name, "<root>", tool, 0, &mut findings);
     }
 
     findings
@@ -412,6 +508,12 @@ fn reject_symlink_or_dir(path: &Path) -> Result<bool, String> {
                     path.display()
                 ));
             }
+            if !meta.is_file() {
+                return Err(format!(
+                    "tool pin lockfile '{}' is not a regular file",
+                    path.display()
+                ));
+            }
             Ok(true)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -449,8 +551,36 @@ impl ToolPinStore {
             });
         }
 
-        let raw = fs::read_to_string(path)
+        let file = File::open(path)
+            .map_err(|e| format!("failed opening tool pin lockfile '{}': {e}", path.display()))?;
+        let open_meta = file.metadata().map_err(|e| {
+            format!(
+                "failed inspecting opened tool pin lockfile '{}': {e}",
+                path.display()
+            )
+        })?;
+        if !open_meta.is_file() {
+            return Err(format!(
+                "tool pin lockfile '{}' is not a regular file",
+                path.display()
+            ));
+        }
+        let mut buf = Vec::new();
+        file.take((MAX_PIN_LOCKFILE_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
             .map_err(|e| format!("failed reading tool pin lockfile '{}': {e}", path.display()))?;
+        if buf.len() > MAX_PIN_LOCKFILE_BYTES {
+            return Err(format!(
+                "tool pin lockfile '{}' exceeds maximum size of {MAX_PIN_LOCKFILE_BYTES} bytes",
+                path.display()
+            ));
+        }
+        let raw = String::from_utf8(buf).map_err(|e| {
+            format!(
+                "tool pin lockfile '{}' is not valid UTF-8: {e}",
+                path.display()
+            )
+        })?;
         let lockfile: PinLockFile = serde_json::from_str(&raw)
             .map_err(|e| format!("invalid tool pin lockfile JSON '{}': {e}", path.display()))?;
         if lockfile.version != PIN_LOCKFILE_VERSION {
@@ -571,6 +701,7 @@ impl ToolPinStore {
                         const FILE_ATTRIBUTE_REPARSE_POINT_U32: u32 = 0x0400;
                         if !meta.file_type().is_symlink()
                             && !meta.is_dir()
+                            && meta.is_file()
                             && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT_U32) == 0
                         {
                             let _ = fs::remove_file(path);
@@ -659,6 +790,10 @@ impl ToolPinStore {
 
     pub fn list_pins(&self) -> Vec<ToolPinEntry> {
         self.pins.values().cloned().collect()
+    }
+
+    pub fn remove_pin(&mut self, server_name: &str, tool_name: &str) -> bool {
+        self.pins.remove(&pin_key(server_name, tool_name)).is_some()
     }
 
     pub fn remove_server_pins(&mut self, server_name: &str) -> usize {

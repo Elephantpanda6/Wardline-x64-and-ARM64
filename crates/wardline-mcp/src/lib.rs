@@ -16,7 +16,8 @@ pub use http::{
 };
 pub use poisoning::{
     canonical_tool_digest, has_high_severity_findings, scan_tool_definition, PinVerification,
-    PoisonFinding, PoisonSeverity, ToolPinEntry, ToolPinStore, MAX_TOOL_DESCRIPTION_BYTES,
+    PoisonFinding, PoisonSeverity, ToolPinEntry, ToolPinStore, MAX_PIN_LOCKFILE_BYTES,
+    MAX_TOOL_DESCRIPTION_BYTES,
 };
 
 use std::io::{BufRead, Write};
@@ -730,10 +731,11 @@ impl<T: GuardTransport> McpServer<T> {
                 Some(Value::String(s)) => {
                     let trimmed = s.trim();
                     if trimmed.is_empty() {
-                        None
-                    } else {
-                        Some(trimmed.to_string())
+                        return Err(
+                            "invalid 'agent_id': must not be empty or whitespace".to_string()
+                        );
                     }
+                    Some(trimmed.to_string())
                 }
                 Some(_) => return Err("invalid 'agent_id': expected string".to_string()),
             }

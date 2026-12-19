@@ -36,8 +36,9 @@ use wardline_core::{
 use wardline_egress::proxy::{start_egress_proxy, ProxyConfig};
 use wardline_egress::BudgetStore;
 use wardline_guard::{
-    compute_request_pop_digest, decode_hex_32, init_guard_engine, send_pipe_request,
-    serve_hardened_pipe, GuardInitOptions, GuardRequest, GuardResponse, DEFAULT_PIPE_NAME,
+    compute_request_pop_digest, decode_hex_32, init_guard_engine,
+    init_guard_engine_with_policy_options, send_pipe_request, serve_hardened_pipe,
+    GuardInitOptions, GuardRequest, GuardResponse, PolicySignatureOptions, DEFAULT_PIPE_NAME,
 };
 use wardline_log::{
     compute_stats, create_signed_checkpoint, export_events_filtered, query_events, read_log_frames,
@@ -55,8 +56,8 @@ use wardline_mcp::{
 use wardline_policy::replay::{replay_records, semantic_diff_policies, ReplayAction, ReplayRecord};
 use wardline_policy::{
     diff_policies, evaluate_action, evaluate_action_explained, generate_policy_schema_json,
-    generate_starter_policy, render_policy_summary, validate_toml_against_schema, CompiledPolicy,
-    ExecContext, SessionPhase,
+    generate_starter_policy, render_policy_summary, validate_toml_against_schema, AbacContext,
+    CedarEvaluator, CompiledPolicy, ExecContext, SessionPhase,
 };
 use wardline_sandbox::{
     find_firecracker_binary, find_runsc_binary, probe_capabilities, probe_firecracker_version,
@@ -246,6 +247,8 @@ struct McpGatewayArgs {
     policy: PathBuf,
     #[arg(long, default_value = "wardline-mcp-pins.json")]
     pins: PathBuf,
+    #[arg(long)]
+    vault: Option<PathBuf>,
     #[arg(long, default_value_t = false)]
     strict_pins: bool,
     #[arg(long, default_value_t = false)]
@@ -1680,44 +1683,117 @@ fn load_signing_seed_hex_or_file(
     }
 }
 
+const MAX_POLICY_FILE_BYTES: usize = 4 * 1024 * 1024;
+
+struct LoadedPolicyBytes {
+    policy_bytes: Vec<u8>,
+    cedar_bytes: Option<Vec<u8>>,
+    policy_pubkey: Option<[u8; 32]>,
+    verified_signature: Option<wardline_cert::VerifiedPolicySignature>,
+}
+
+fn read_file_bounded(path: &Path, label: &str, max_bytes: usize) -> Result<Vec<u8>> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("opening {label} '{}'", path.display()))?;
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("reading {label} '{}'", path.display()))?;
+    if buf.len() > max_bytes {
+        bail!(
+            "{label} '{}' exceeds maximum allowed size of {max_bytes} bytes",
+            path.display()
+        );
+    }
+    Ok(buf)
+}
+
+fn load_and_verify_policy_bytes(
+    policy_path: &Path,
+    policy_pubkey_hex: Option<&str>,
+    sig_path: Option<&Path>,
+    cedar_path: Option<&Path>,
+) -> Result<LoadedPolicyBytes> {
+    if sig_path.is_some() && policy_pubkey_hex.is_none() {
+        bail!("--policy-sig requires --policy-pubkey");
+    }
+    let trusted_pk = policy_pubkey_hex
+        .map(|h| decode_hex_32(h, "policy-pubkey"))
+        .transpose()?;
+    let policy_bytes = read_file_bounded(policy_path, "policy", MAX_POLICY_FILE_BYTES)?;
+    let cedar_bytes = cedar_path
+        .map(|p| read_file_bounded(p, "companion Cedar policy", MAX_POLICY_FILE_BYTES))
+        .transpose()?;
+
+    let verified_signature = if let Some(ref pk) = trusted_pk {
+        let resolved_sig = sig_path
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| wardline_cert::default_policy_sig_path(policy_path));
+        let envelope = wardline_cert::read_policy_envelope(&resolved_sig).with_context(|| {
+            format!(
+                "reading policy signature envelope '{}'",
+                resolved_sig.display()
+            )
+        })?;
+        let verified = wardline_cert::verify_policy_bytes(
+            &policy_bytes,
+            cedar_bytes.as_deref(),
+            &envelope,
+            pk,
+            unix_now_secs(),
+        )
+        .with_context(|| {
+            format!(
+                "policy signature verification failed for '{}' using envelope '{}'",
+                policy_path.display(),
+                resolved_sig.display()
+            )
+        })?;
+        Some(verified)
+    } else {
+        None
+    };
+
+    Ok(LoadedPolicyBytes {
+        policy_bytes,
+        cedar_bytes,
+        policy_pubkey: trusted_pk,
+        verified_signature,
+    })
+}
+
 fn verify_policy_file_signature(
     policy_path: &Path,
     pubkey_hex: &str,
     sig_path: Option<&Path>,
     cedar_path: Option<&Path>,
 ) -> Result<wardline_cert::VerifiedPolicySignature> {
-    let trusted_pk = decode_hex_32(pubkey_hex, "policy-pubkey")?;
-    let policy_bytes = std::fs::read(policy_path)
-        .with_context(|| format!("reading policy '{}'", policy_path.display()))?;
-    let cedar_bytes = cedar_path
-        .map(|p| {
-            std::fs::read(p)
-                .with_context(|| format!("reading companion Cedar policy '{}'", p.display()))
-        })
-        .transpose()?;
-    let resolved_sig = sig_path
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| wardline_cert::default_policy_sig_path(policy_path));
-    let envelope = wardline_cert::read_policy_envelope(&resolved_sig).with_context(|| {
+    let loaded = load_and_verify_policy_bytes(policy_path, Some(pubkey_hex), sig_path, cedar_path)?;
+    loaded
+        .verified_signature
+        .ok_or_else(|| anyhow::anyhow!("policy signature verification produced no result"))
+}
+
+fn compile_cedar_optional(
+    cedar_bytes: Option<&[u8]>,
+    cedar_path: Option<&Path>,
+) -> Result<Option<CedarEvaluator>> {
+    let Some(bytes) = cedar_bytes else {
+        return Ok(None);
+    };
+    let display_path = cedar_path.unwrap_or_else(|| Path::new("<cedar>"));
+    let cedar_str = std::str::from_utf8(bytes).with_context(|| {
         format!(
-            "reading policy signature envelope '{}'",
-            resolved_sig.display()
+            "Cedar policy '{}' is not valid UTF-8",
+            display_path.display()
         )
     })?;
-    wardline_cert::verify_policy_bytes(
-        &policy_bytes,
-        cedar_bytes.as_deref(),
-        &envelope,
-        &trusted_pk,
-        unix_now_secs(),
-    )
-    .with_context(|| {
-        format!(
-            "policy signature verification failed for '{}' using envelope '{}'",
-            policy_path.display(),
-            resolved_sig.display()
-        )
-    })
+    let evaluator = CedarEvaluator::from_cedar_str(cedar_str)
+        .with_context(|| format!("parsing Cedar policy '{}'", display_path.display()))?;
+    Ok(Some(evaluator))
 }
 
 fn parse_cli_session_phase(raw: &str) -> Result<SessionPhase> {
@@ -2418,15 +2494,11 @@ fn handle_policy(cmd: PolicyCmd) -> Result<()> {
                 args.signing_key_hex.as_deref(),
                 args.signing_key_file.as_deref(),
             )?;
-            let policy_bytes = std::fs::read(&args.policy)
-                .with_context(|| format!("reading policy '{}'", args.policy.display()))?;
+            let policy_bytes = read_file_bounded(&args.policy, "policy", MAX_POLICY_FILE_BYTES)?;
             let cedar_bytes = args
                 .cedar
                 .as_deref()
-                .map(|p| {
-                    std::fs::read(p)
-                        .with_context(|| format!("reading Cedar policy '{}'", p.display()))
-                })
+                .map(|p| read_file_bounded(p, "Cedar policy", MAX_POLICY_FILE_BYTES))
                 .transpose()?;
             let now = unix_now_secs();
             let expires_unix_s = args.ttl_secs.map(|ttl| now.saturating_add(ttl));
@@ -4330,6 +4402,22 @@ impl Drop for StdioUpstreamProcess {
     }
 }
 
+const MAX_SKIPPED_FRAMES: usize = 64;
+
+#[derive(Debug, PartialEq, Eq)]
+enum RpcCallError {
+    Fatal(String),
+    JsonRpc(String),
+}
+
+impl RpcCallError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Fatal(msg) | Self::JsonRpc(msg) => msg,
+        }
+    }
+}
+
 struct StdioUpstreamBackend {
     spec: GatewayUpstreamSpec,
     proc: Option<StdioUpstreamProcess>,
@@ -4399,7 +4487,8 @@ impl StdioUpstreamBackend {
             writeln!(proc.stdin, "{init_line}")
                 .and_then(|()| proc.stdin.flush())
                 .map_err(|e| format!("write initialize to upstream '{}': {e}", self.spec.name))?;
-            let _ = Self::read_rpc_response(&mut proc, &self.spec.name)?;
+            let _ = Self::read_rpc_response(&mut proc, &self.spec.name, 1)
+                .map_err(RpcCallError::into_message)?;
             let notif = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
             writeln!(proc.stdin, "{notif}")
                 .and_then(|()| proc.stdin.flush())
@@ -4419,27 +4508,118 @@ impl StdioUpstreamBackend {
     fn read_rpc_response(
         proc: &mut StdioUpstreamProcess,
         server_name: &str,
-    ) -> std::result::Result<serde_json::Value, String> {
+        expected_id: u64,
+    ) -> std::result::Result<serde_json::Value, RpcCallError> {
+        Self::read_rpc_response_io(&mut proc.stdout, &mut proc.stdin, server_name, expected_id)
+    }
+
+    fn read_rpc_response_io<R: std::io::BufRead, W: Write>(
+        stdout: &mut R,
+        stdin: &mut W,
+        server_name: &str,
+        expected_id: u64,
+    ) -> std::result::Result<serde_json::Value, RpcCallError> {
+        let mut skipped_frames = 0usize;
         loop {
-            let Some(line) = read_line_bounded(&mut proc.stdout, MAX_RPC_FRAME_BYTES)
-                .map_err(|e| format!("read from upstream '{server_name}': {e}"))?
+            let Some(line) = read_line_bounded(stdout, MAX_RPC_FRAME_BYTES).map_err(|e| {
+                RpcCallError::Fatal(format!("read from upstream '{server_name}': {e}"))
+            })?
             else {
-                return Err(format!("upstream MCP server '{server_name}' closed stdout"));
+                return Err(RpcCallError::Fatal(format!(
+                    "upstream MCP server '{server_name}' closed stdout"
+                )));
             };
             let trimmed = line.trim();
             if trimmed.is_empty() {
+                skipped_frames += 1;
+                if skipped_frames > MAX_SKIPPED_FRAMES {
+                    return Err(RpcCallError::Fatal(format!(
+                        "upstream MCP server '{server_name}' exceeded {MAX_SKIPPED_FRAMES} skipped frames without responding to id {expected_id}"
+                    )));
+                }
                 continue;
             }
             let val: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
-                format!("invalid JSON-RPC frame from upstream '{server_name}': {e}")
+                RpcCallError::Fatal(format!(
+                    "invalid JSON-RPC frame from upstream '{server_name}': {e}"
+                ))
             })?;
-            if val.get("id").is_none() {
+            let Some(obj) = val.as_object() else {
+                return Err(RpcCallError::Fatal(format!(
+                    "non-object JSON-RPC frame from upstream '{server_name}'"
+                )));
+            };
+
+            let has_method = match obj.get("method") {
+                Some(serde_json::Value::String(_)) => true,
+                Some(_) => {
+                    return Err(RpcCallError::Fatal(format!(
+                        "malformed non-string 'method' in JSON-RPC frame from upstream '{server_name}'"
+                    )));
+                }
+                None => false,
+            };
+            let raw_id = obj.get("id");
+
+            // Skip pure notifications (no "id", or "id": null with a "method").
+            if raw_id.is_none() || (raw_id == Some(&serde_json::Value::Null) && has_method) {
+                skipped_frames += 1;
+                if skipped_frames > MAX_SKIPPED_FRAMES {
+                    return Err(RpcCallError::Fatal(format!(
+                        "upstream MCP server '{server_name}' exceeded {MAX_SKIPPED_FRAMES} skipped frames without responding to id {expected_id}"
+                    )));
+                }
                 continue;
             }
-            if let Some(err) = val.get("error") {
-                return Err(format!("upstream '{server_name}' JSON-RPC error: {err}"));
+
+            // Server-initiated JSON-RPC request (both "method" and non-null "id"): reply with
+            // -32601 Method not found and continue waiting for our pending RPC response.
+            if has_method {
+                let Some(req_id) = raw_id else {
+                    unreachable!("checked raw_id.is_none() above");
+                };
+                if !matches!(
+                    req_id,
+                    serde_json::Value::Number(_) | serde_json::Value::String(_)
+                ) {
+                    return Err(RpcCallError::Fatal(format!(
+                        "upstream MCP server '{server_name}' sent server request with invalid id {req_id:?}"
+                    )));
+                }
+                let err_reply = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32601,
+                        "message": "server-initiated JSON-RPC requests are not supported by wardline-mcp-gateway"
+                    }
+                });
+                if let Ok(encoded) = serde_json::to_string(&err_reply) {
+                    let _ = writeln!(stdin, "{encoded}").and_then(|()| stdin.flush());
+                }
+                skipped_frames += 1;
+                if skipped_frames > MAX_SKIPPED_FRAMES {
+                    return Err(RpcCallError::Fatal(format!(
+                        "upstream MCP server '{server_name}' exceeded {MAX_SKIPPED_FRAMES} skipped frames without responding to id {expected_id}"
+                    )));
+                }
+                continue;
             }
-            return Ok(val
+
+            // JSON-RPC response: strictly match our pending request ID.
+            let resp_id = raw_id.and_then(serde_json::Value::as_u64);
+            if resp_id != Some(expected_id) {
+                return Err(RpcCallError::Fatal(format!(
+                    "upstream MCP server '{server_name}' JSON-RPC id mismatch: expected {expected_id}, got {raw_id:?}"
+                )));
+            }
+
+            if let Some(err) = obj.get("error") {
+                return Err(RpcCallError::JsonRpc(format!(
+                    "upstream '{server_name}' JSON-RPC error: {err}"
+                )));
+            }
+            return Ok(obj
                 .get("result")
                 .cloned()
                 .unwrap_or(serde_json::Value::Null));
@@ -4452,21 +4632,40 @@ impl StdioUpstreamBackend {
         params: serde_json::Value,
     ) -> std::result::Result<serde_json::Value, String> {
         let server_name = self.spec.name.clone();
-        let proc = self.ensure_started()?;
-        let id = proc.next_id;
-        proc.next_id = proc.next_id.saturating_add(1);
-        let payload = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        });
-        let encoded =
-            serde_json::to_string(&payload).map_err(|e| format!("encode RPC request: {e}"))?;
-        writeln!(proc.stdin, "{encoded}")
-            .and_then(|()| proc.stdin.flush())
-            .map_err(|e| format!("write RPC '{method}' to upstream '{server_name}': {e}"))?;
-        Self::read_rpc_response(proc, &server_name)
+        let outcome = {
+            let proc = self.ensure_started()?;
+            let id = proc.next_id;
+            proc.next_id = proc.next_id.saturating_add(1);
+            let payload = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            });
+            match serde_json::to_string(&payload) {
+                Ok(encoded) => {
+                    if let Err(e) =
+                        writeln!(proc.stdin, "{encoded}").and_then(|()| proc.stdin.flush())
+                    {
+                        Err(RpcCallError::Fatal(format!(
+                            "write RPC '{method}' to upstream '{server_name}': {e}"
+                        )))
+                    } else {
+                        Self::read_rpc_response(proc, &server_name, id)
+                    }
+                }
+                Err(e) => Err(RpcCallError::Fatal(format!("encode RPC request: {e}"))),
+            }
+        };
+        match outcome {
+            Ok(val) => Ok(val),
+            Err(RpcCallError::Fatal(msg)) => {
+                // Immediately drop (kill + reap) dead or desynchronized child process.
+                self.proc = None;
+                Err(msg)
+            }
+            Err(RpcCallError::JsonRpc(msg)) => Err(msg),
+        }
     }
 }
 
@@ -4500,9 +4699,14 @@ impl UpstreamMcpBackend for StdioUpstreamBackend {
 }
 
 fn handle_mcp_gateway(args: McpGatewayArgs) -> Result<()> {
-    let policy_raw = std::fs::read_to_string(&args.policy)
-        .with_context(|| format!("reading gateway policy '{}'", args.policy.display()))?;
-    let compiled = CompiledPolicy::from_toml_str(&policy_raw)?;
+    let policy_bytes = read_file_bounded(&args.policy, "gateway policy", MAX_POLICY_FILE_BYTES)?;
+    let policy_raw = std::str::from_utf8(&policy_bytes).with_context(|| {
+        format!(
+            "gateway policy '{}' is not valid UTF-8",
+            args.policy.display()
+        )
+    })?;
+    let compiled = CompiledPolicy::from_toml_str(policy_raw)?;
     let pin_store = ToolPinStore::load(&args.pins, args.strict_pins).map_err(anyhow::Error::msg)?;
 
     let mut specs = Vec::new();
@@ -4519,16 +4723,57 @@ fn handle_mcp_gateway(args: McpGatewayArgs) -> Result<()> {
 
     let mut gateway = McpGateway::new(compiled.clone(), pin_store)
         .with_block_poisoned_tools(!args.allow_poisoned);
+    if let Some(ref vault_dir) = args.vault {
+        let vault = VaultStore::open(vault_dir)
+            .with_context(|| format!("opening vault '{}'", vault_dir.display()))?;
+        let secrets: Vec<(String, Vec<u8>)> = vault
+            .all_secrets_for_scrubbing()
+            .with_context(|| {
+                format!(
+                    "loading vault secrets for scrubbing from '{}'",
+                    vault_dir.display()
+                )
+            })?
+            .into_iter()
+            .map(|(grant_id, secret)| (grant_id, secret.as_bytes().to_vec()))
+            .collect();
+        gateway = gateway.with_scrub_secrets(secrets);
+    }
 
-    for spec in specs {
+    for mut spec in specs {
         if spec.command.trim().is_empty() || spec.command.contains('\0') {
             bail!(
                 "invalid upstream command for gateway server '{}'",
                 spec.name
             );
         }
-        let resolved = resolve_exec_for_eval(&spec.command);
-        let binary_info = inspect_binary_file(&resolved).ok();
+        if spec.args.iter().any(|a| a.contains('\0')) {
+            bail!(
+                "invalid upstream argument containing NUL byte for gateway server '{}'",
+                spec.name
+            );
+        }
+        if spec
+            .working_dir
+            .as_deref()
+            .is_some_and(|wd| wd.contains('\0'))
+        {
+            bail!(
+                "invalid upstream working_dir containing NUL byte for gateway server '{}'",
+                spec.name
+            );
+        }
+        let resolved_raw = resolve_exec_for_eval(&spec.command);
+        let is_bare =
+            !Path::new(&spec.command).is_absolute() && !spec.command.contains(['\\', '/']);
+        let resolved_existing =
+            if resolved_raw.is_file() && (!is_bare || resolved_raw.is_absolute()) {
+                Some(clean_canonical_cli(&resolved_raw))
+            } else {
+                None
+            };
+        let eval_path = resolved_existing.as_deref().unwrap_or(&resolved_raw);
+        let binary_info = inspect_binary_file(eval_path).ok();
         let pe_class = binary_info
             .as_ref()
             .map(|b| b.to_pe_class())
@@ -4536,7 +4781,7 @@ fn handle_mcp_gateway(args: McpGatewayArgs) -> Result<()> {
         let explained = evaluate_action_explained(
             &compiled,
             &ActionRequest::ProcessExec {
-                executable: resolved.to_string_lossy().into_owned(),
+                executable: eval_path.to_string_lossy().into_owned(),
                 args: spec.args.clone(),
             },
             Some(ExecContext {
@@ -4546,14 +4791,33 @@ fn handle_mcp_gateway(args: McpGatewayArgs) -> Result<()> {
                 binary_info,
             }),
         );
-        if let Decision::Deny { reason } = explained.decision {
-            bail!(
-                "gateway upstream server '{}' command '{}' denied by policy ({}): {reason}",
-                spec.name,
-                spec.command,
-                explained.matched_rule
-            );
+        match explained.decision {
+            Decision::Allow => {}
+            Decision::Deny { reason } => {
+                bail!(
+                    "gateway upstream server '{}' command '{}' denied by policy ({}): {reason}",
+                    spec.name,
+                    spec.command,
+                    explained.matched_rule
+                );
+            }
+            Decision::RequireApproval { reason, .. } => {
+                bail!(
+                    "gateway upstream server '{}' command '{}' requires operator approval ({}) and cannot be auto-spawned by MCP gateway: {reason}",
+                    spec.name,
+                    spec.command,
+                    explained.matched_rule
+                );
+            }
         }
+        let Some(exact_resolved) = resolved_existing else {
+            bail!(
+                "gateway upstream server '{}' command '{}' did not resolve to an existing executable file",
+                spec.name,
+                spec.command
+            );
+        };
+        spec.command = exact_resolved.to_string_lossy().into_owned();
         let srv_cfg = GatewayServerConfig {
             name: spec.name.clone(),
             trusted: spec.trusted,
@@ -5230,18 +5494,17 @@ fn run_main() -> Result<()> {
                     bail!("--isolation unisolated is forbidden unless --unsafe-no-isolation is explicitly set");
                 }
             }
-            if policy_sig.is_some() && policy_pubkey.is_none() {
-                bail!("--policy-sig requires --policy-pubkey");
-            }
-            if let Some(ref pubkey_hex) = policy_pubkey {
-                verify_policy_file_signature(
-                    &policy,
-                    pubkey_hex,
-                    policy_sig.as_deref(),
-                    cedar.as_deref(),
-                )?;
-            }
-            let compiled = CompiledPolicy::from_toml_str(&std::fs::read_to_string(&policy)?)?;
+            let loaded = load_and_verify_policy_bytes(
+                &policy,
+                policy_pubkey.as_deref(),
+                policy_sig.as_deref(),
+                cedar.as_deref(),
+            )?;
+            let policy_str = std::str::from_utf8(&loaded.policy_bytes)
+                .with_context(|| format!("policy '{}' is not valid UTF-8", policy.display()))?;
+            let compiled = CompiledPolicy::from_toml_str(policy_str)?;
+            let cedar_eval =
+                compile_cedar_optional(loaded.cedar_bytes.as_deref(), cedar.as_deref())?;
             if !allow_workspace_control_files {
                 reject_control_files_in_workspace(&policy, base_dir.as_deref(), &compiled)?;
                 if let Some(ref cp) = cert {
@@ -5295,12 +5558,13 @@ fn run_main() -> Result<()> {
                     .as_ref()
                     .map(|b| b.to_pe_class())
                     .unwrap_or(PeClass::NotPe);
-                let explained = evaluate_action_explained(
+                let action = ActionRequest::ProcessExec {
+                    executable: resolved.to_string_lossy().into_owned(),
+                    args,
+                };
+                let mut explained = evaluate_action_explained(
                     &compiled,
-                    &ActionRequest::ProcessExec {
-                        executable: resolved.to_string_lossy().into_owned(),
-                        args,
-                    },
+                    &action,
                     Some(ExecContext {
                         host_os: TargetOs::host(),
                         host_arch: TargetArch::host(),
@@ -5308,6 +5572,38 @@ fn run_main() -> Result<()> {
                         binary_info,
                     }),
                 );
+                if let Some(ref cedar_evaluator) = cedar_eval {
+                    if matches!(
+                        explained.decision,
+                        Decision::Allow | Decision::RequireApproval { .. }
+                    ) {
+                        let initial_phase = if compiled.manifest.session.is_some() {
+                            "setup"
+                        } else {
+                            "run"
+                        };
+                        let effective_iso = isolation
+                            .map(IsolationLevel::from)
+                            .unwrap_or(compiled.manifest.execution.isolation);
+                        let ctx = AbacContext {
+                            principal: "agent".into(),
+                            session_phase: initial_phase.into(),
+                            isolation_tier: effective_iso.as_str().into(),
+                            tainted: false,
+                            host_os: std::env::consts::OS.into(),
+                            host_arch: std::env::consts::ARCH.into(),
+                        };
+                        match cedar_evaluator.evaluate(&action, &ctx) {
+                            Decision::Allow => {}
+                            Decision::Deny { reason }
+                            | Decision::RequireApproval { reason, .. } => {
+                                explained.decision = Decision::Deny { reason };
+                                explained.matched_rule = "cedar.abac".to_string();
+                                explained.remediation = None;
+                            }
+                        }
+                    }
+                }
                 if json {
                     println!("{}", serde_json::to_string_pretty(&explained)?);
                 } else {
@@ -5366,16 +5662,25 @@ fn run_main() -> Result<()> {
             let resp = if let Some(pipe_name) = pipe {
                 send_pipe_request(&pipe_name, &req)?
             } else {
-                let mut engine = init_guard_engine(GuardInitOptions {
-                    policy_path: &policy,
-                    base_dir: base_dir.as_deref(),
-                    state_dir: state_dir.as_deref(),
-                    root_pubkey_hex: root_pubkey.as_deref(),
-                    require_cert: cert.is_some() || root_pubkey.is_some(),
-                    require_holder_pop: holder_key.is_some(),
-                    seal_key_hex: seal_key.as_deref(),
-                    revocation_file: revocation_file.as_deref(),
-                })?;
+                let mut engine = init_guard_engine_with_policy_options(
+                    GuardInitOptions {
+                        policy_path: &policy,
+                        base_dir: base_dir.as_deref(),
+                        state_dir: state_dir.as_deref(),
+                        root_pubkey_hex: root_pubkey.as_deref(),
+                        require_cert: cert.is_some() || root_pubkey.is_some(),
+                        require_holder_pop: holder_key.is_some(),
+                        seal_key_hex: seal_key.as_deref(),
+                        revocation_file: revocation_file.as_deref(),
+                    },
+                    PolicySignatureOptions {
+                        policy_pubkey: loaded.policy_pubkey,
+                        policy_sig_path: policy_sig.as_deref(),
+                        cedar_path: cedar.as_deref(),
+                        preloaded_policy_bytes: Some(loaded.policy_bytes.as_slice()),
+                        preloaded_cedar_bytes: loaded.cedar_bytes.as_deref(),
+                    },
+                )?;
                 if let Some(cli_iso) = isolation {
                     engine.set_isolation_override(cli_iso.into());
                 }
@@ -5495,19 +5800,17 @@ fn run_main() -> Result<()> {
             background,
             allow_workspace_control_files,
         } => {
-            if policy_sig.is_some() && policy_pubkey.is_none() {
-                bail!("--policy-sig requires --policy-pubkey");
-            }
-            if let Some(ref pubkey_hex) = policy_pubkey {
-                verify_policy_file_signature(
-                    &policy,
-                    pubkey_hex,
-                    policy_sig.as_deref(),
-                    cedar.as_deref(),
-                )?;
-            }
+            let loaded = load_and_verify_policy_bytes(
+                &policy,
+                policy_pubkey.as_deref(),
+                policy_sig.as_deref(),
+                cedar.as_deref(),
+            )?;
+            let policy_str = std::str::from_utf8(&loaded.policy_bytes)
+                .with_context(|| format!("policy '{}' is not valid UTF-8", policy.display()))?;
+            let compiled = CompiledPolicy::from_toml_str(policy_str)?;
+            let _ = compile_cedar_optional(loaded.cedar_bytes.as_deref(), cedar.as_deref())?;
             if !allow_workspace_control_files {
-                let compiled = CompiledPolicy::from_toml_str(&std::fs::read_to_string(&policy)?)?;
                 reject_control_files_in_workspace(&policy, base_dir.as_deref(), &compiled)?;
                 if let Some(ref rf) = revocation_file {
                     reject_control_file_in_workspace(
@@ -5578,16 +5881,25 @@ fn run_main() -> Result<()> {
                 println!("guard_daemon_pid={}", child.id());
                 return Ok(());
             }
-            let mut engine = init_guard_engine(GuardInitOptions {
-                policy_path: &policy,
-                base_dir: base_dir.as_deref(),
-                state_dir: state_dir.as_deref(),
-                root_pubkey_hex: root_pubkey.as_deref(),
-                require_cert: require_cert || root_pubkey.is_some(),
-                require_holder_pop,
-                seal_key_hex: seal_key.as_deref(),
-                revocation_file: revocation_file.as_deref(),
-            })?;
+            let mut engine = init_guard_engine_with_policy_options(
+                GuardInitOptions {
+                    policy_path: &policy,
+                    base_dir: base_dir.as_deref(),
+                    state_dir: state_dir.as_deref(),
+                    root_pubkey_hex: root_pubkey.as_deref(),
+                    require_cert: require_cert || root_pubkey.is_some(),
+                    require_holder_pop,
+                    seal_key_hex: seal_key.as_deref(),
+                    revocation_file: revocation_file.as_deref(),
+                },
+                PolicySignatureOptions {
+                    policy_pubkey: loaded.policy_pubkey,
+                    policy_sig_path: policy_sig.as_deref(),
+                    cedar_path: cedar.as_deref(),
+                    preloaded_policy_bytes: Some(loaded.policy_bytes.as_slice()),
+                    preloaded_cedar_bytes: loaded.cedar_bytes.as_deref(),
+                },
+            )?;
             eprintln!("{} serving {}", wardline_guard::guard_banner(), pipe);
             serve_hardened_pipe(
                 &pipe,
@@ -6727,6 +7039,8 @@ workspace_write = ["."]
                 "p.toml",
                 "--pins",
                 "pins.json",
+                "--vault",
+                ".wardline/vault",
                 "--strict-pins",
                 "--allow-poisoned",
                 "--server",
@@ -6746,5 +7060,76 @@ workspace_write = ["."]
         assert!(parse_gateway_server_spec("no_equals").is_err());
         assert!(parse_gateway_server_spec("=node").is_err());
         assert!(parse_gateway_server_spec("docs=   ").is_err());
+    }
+
+    #[test]
+    fn stdio_upstream_rpc_enforces_id_matching_server_request_reply_and_skip_cap() {
+        // 1. Notifications (no id, or id:null + method) and server-initiated requests (method + id,
+        //    even colliding with expected_id) are handled without returning premature Value::Null.
+        let frames = concat!(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"level\":\"info\"}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"notifications/progress\",\"params\":{}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"roots/list\",\"params\":{}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":\"srv-ping\",\"method\":\"ping\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"ok\"}]}}\n"
+        );
+        let mut stdout_reader = std::io::Cursor::new(frames.as_bytes());
+        let mut stdin_buf = Vec::new();
+        let res = StdioUpstreamBackend::read_rpc_response_io(
+            &mut stdout_reader,
+            &mut stdin_buf,
+            "demo",
+            2,
+        )
+        .expect("must return matching id=2 response");
+        assert_eq!(res["tools"][0]["name"], "ok");
+
+        // Verify -32601 error replies were emitted for both server-initiated requests.
+        let written = String::from_utf8(stdin_buf).expect("utf8 replies");
+        let replies: Vec<serde_json::Value> = written
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("valid json reply"))
+            .collect();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[0]["id"], 2);
+        assert_eq!(replies[0]["error"]["code"], -32601);
+        assert_eq!(replies[1]["id"], "srv-ping");
+        assert_eq!(replies[1]["error"]["code"], -32601);
+
+        // 2. Mismatched response ID fails closed with Fatal error.
+        let mismatch = "{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{}}\n";
+        let mut mismatch_reader = std::io::Cursor::new(mismatch.as_bytes());
+        let mut dummy_stdin = Vec::new();
+        let err = StdioUpstreamBackend::read_rpc_response_io(
+            &mut mismatch_reader,
+            &mut dummy_stdin,
+            "demo",
+            2,
+        )
+        .expect_err("mismatched response id must fail closed");
+        assert!(
+            matches!(err, RpcCallError::Fatal(ref msg) if msg.contains("id mismatch")),
+            "expected Fatal id mismatch, got {err:?}"
+        );
+
+        // 3. Exceeding MAX_SKIPPED_FRAMES fails closed with Fatal error.
+        let mut flood = String::new();
+        for _ in 0..=MAX_SKIPPED_FRAMES {
+            flood.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/ping\"}\n");
+        }
+        flood.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\n");
+        let mut flood_reader = std::io::Cursor::new(flood.as_bytes());
+        let mut flood_stdin = Vec::new();
+        let flood_err = StdioUpstreamBackend::read_rpc_response_io(
+            &mut flood_reader,
+            &mut flood_stdin,
+            "demo",
+            2,
+        )
+        .expect_err("exceeding MAX_SKIPPED_FRAMES must fail closed");
+        assert!(
+            matches!(flood_err, RpcCallError::Fatal(ref msg) if msg.contains("skipped frames")),
+            "expected Fatal skipped-frame cap error, got {flood_err:?}"
+        );
     }
 }
