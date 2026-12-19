@@ -21,6 +21,7 @@ fn make_cmd(exe: &str, args: &[&str]) -> UnwrappedCommand {
         executable: exe.to_string(),
         args: args.iter().map(|s| (*s).to_string()).collect(),
         wrapper_chain: Vec::new(),
+        wrapper_paths: Vec::new(),
     }
 }
 
@@ -2497,7 +2498,10 @@ fn b_h1_and_b_h2_posix_shell_paths_double_dash_flock_versioned_and_secondary_byp
     assert!(inspect_argv(&env_dd_sh, false).is_err());
 
     assert!(unwrap_command("sudo", &svec(&["--", "LD_PRELOAD=/tmp/evil.so", "git"])).is_err());
-    assert!(unwrap_command("doas", &svec(&["--", "BASH_ENV=/tmp/pwn.sh", "git"])).is_err());
+    // S2B-M6: doas does not interpret VAR=val assignments, so the first non-flag token is the target command.
+    let doas_dd = unwrap_command("doas", &svec(&["--", "BASH_ENV=/tmp/pwn.sh", "git"]))
+        .expect("doas unwraps first operand without skipping VAR=val");
+    assert_eq!(doas_dd.executable, "BASH_ENV=/tmp/pwn.sh");
     let sudo_dd_sh = unwrap_command(
         "sudo",
         &svec(&["--", "FOO=bar", "sh", "/workspace/evil.sh"]),
@@ -2595,4 +2599,1052 @@ fn b_h1_and_b_h2_posix_shell_paths_double_dash_flock_versioned_and_secondary_byp
     assert!(inspect_argv(&make_cmd("grep", &["sh", "README.md"]), false).is_ok());
     assert!(inspect_argv(&make_cmd("grep", &["env", "README.md"]), false).is_ok());
     assert!(inspect_argv(&make_cmd("grep", &["busybox", "README.md"]), false).is_ok());
+}
+
+// =========================================================================
+// 9. Session 2 Fix Regression Suite (S2B-H1..H8, S2B-M1..M8, S2B-L1..L2)
+// =========================================================================
+
+#[test]
+fn s2b_h1_prlimit_optional_argument_never_desyncs_target_command() {
+    // Long optional_argument resource flags must NEVER consume the next argv token.
+    for long_flag in [
+        "--as",
+        "--core",
+        "--cpu",
+        "--data",
+        "--fsize",
+        "--locks",
+        "--memlock",
+        "--msgqueue",
+        "--nice",
+        "--nofile",
+        "--nproc",
+        "--rss",
+        "--rtprio",
+        "--rttime",
+        "--sigpending",
+        "--stack",
+    ] {
+        let u = unwrap_command("prlimit", &svec(&[long_flag, "sh", "-c", "id"]))
+            .unwrap_or_else(|e| panic!("prlimit {long_flag} sh -c id failed: {e}"));
+        assert_eq!(u.executable, "sh", "desync on {long_flag}");
+        assert_eq!(u.args, svec(&["-c", "id"]));
+        assert!(inspect_argv(&u, false).is_err());
+
+        let with_val = format!("{long_flag}=1024");
+        let u_val = unwrap_command("prlimit", &svec(&[&with_val, "git", "status"]))
+            .unwrap_or_else(|e| panic!("prlimit {with_val} failed: {e}"));
+        assert_eq!(u_val.executable, "git");
+        assert_eq!(u_val.args, svec(&["status"]));
+    }
+
+    // Short optional_argument resource flags must NEVER consume the next argv token.
+    for short_flag in [
+        "-c", "-d", "-e", "-f", "-i", "-l", "-m", "-n", "-q", "-r", "-s", "-t", "-u", "-v", "-w",
+        "-x", "-y",
+    ] {
+        let u = unwrap_command("prlimit", &svec(&[short_flag, "sh", "-c", "id"]))
+            .unwrap_or_else(|e| panic!("prlimit {short_flag} sh -c id failed: {e}"));
+        assert_eq!(u.executable, "sh", "desync on {short_flag}");
+        assert_eq!(u.args, svec(&["-c", "id"]));
+        assert!(inspect_argv(&u, false).is_err());
+
+        let inline = format!("{short_flag}1024");
+        let u_inline = unwrap_command("prlimit", &svec(&[&inline, "git", "status"]))
+            .unwrap_or_else(|e| panic!("prlimit {inline} failed: {e}"));
+        assert_eq!(u_inline.executable, "git");
+        assert_eq!(u_inline.args, svec(&["status"]));
+    }
+
+    // Required-argument flags --pid/-p and --output/-o STILL consume the next argument.
+    let u_pid = unwrap_command(
+        "prlimit",
+        &svec(&["--pid", "1234", "-o", "RESOURCE", "git", "status"]),
+    )
+    .expect("prlimit --pid -o");
+    assert_eq!(u_pid.executable, "git");
+    assert_eq!(u_pid.args, svec(&["status"]));
+
+    let u_p_short = unwrap_command(
+        "prlimit",
+        &svec(&["-p", "1234", "--output=RESOURCE", "git"]),
+    )
+    .expect("prlimit -p --output=");
+    assert_eq!(u_p_short.executable, "git");
+
+    // Missing required arg or unknown flags fail closed.
+    assert!(unwrap_command("prlimit", &svec(&["-p"])).is_err());
+    assert!(unwrap_command("prlimit", &svec(&["--pid"])).is_err());
+    assert!(unwrap_command("prlimit", &svec(&["-z", "git"])).is_err());
+    assert!(unwrap_command("prlimit", &svec(&["--bogus", "git"])).is_err());
+}
+
+#[test]
+fn s2b_h2_setarch_linux32_linux64_arch_allowlist_and_implicit_sh_fail_closed() {
+    // Known util-linux arch operands are skipped before target command.
+    for arch in [
+        "x86_64",
+        "i386",
+        "i686",
+        "linux32",
+        "linux64",
+        "aarch64",
+        "arm64",
+        "riscv64",
+        "ppc64le",
+        "loongarch64",
+    ] {
+        let u = unwrap_command("setarch", &svec(&[arch, "-R", "git", "status"]))
+            .unwrap_or_else(|e| panic!("setarch {arch} failed: {e}"));
+        assert_eq!(u.executable, "git");
+        assert_eq!(u.args, svec(&["status"]));
+    }
+
+    // `setarch -R sh -c id` (omitted arch): "sh" is NOT a known arch, so it MUST NOT be skipped!
+    let u_no_arch = unwrap_command("setarch", &svec(&["-R", "sh", "-c", "id"]))
+        .expect("setarch -R sh -c id unwraps to sh");
+    assert_eq!(u_no_arch.executable, "sh");
+    assert_eq!(u_no_arch.args, svec(&["-c", "id"]));
+    assert!(inspect_argv(&u_no_arch, false).is_err());
+
+    // Omitting the target command implicitly spawns /bin/sh -> must fail closed!
+    for (exe, args) in [
+        ("setarch", vec![]),
+        ("setarch", vec!["x86_64"]),
+        ("setarch", vec!["-R"]),
+        ("setarch", vec!["x86_64", "-R"]),
+        ("linux32", vec![]),
+        ("linux32", vec!["-R"]),
+        ("linux64", vec![]),
+        ("linux64", vec!["--addr-no-randomize"]),
+    ] {
+        match unwrap_command(exe, &svec(&args)) {
+            Err(err) => assert!(err.contains("/bin/sh"), "unexpected error: {err}"),
+            Ok(u) => panic!("expected {exe} {args:?} without command to fail closed, got {u:?}"),
+        }
+    }
+
+    let u_l64 = unwrap_command("linux64", &svec(&["-R", "git", "status"])).expect("linux64 git");
+    assert_eq!(u_l64.executable, "git");
+}
+
+#[test]
+fn s2b_h3_normalize_bin_stem_strips_trailing_dots_and_spaces() {
+    assert_eq!(normalize_bin_stem("curl.exe."), "curl");
+    assert_eq!(normalize_bin_stem("python.exe. "), "python");
+    assert_eq!(normalize_bin_stem(r"C:\Tools\git.exe..."), "git");
+    assert_eq!(normalize_bin_stem(r"C:\evil\nice.bat. "), "nice");
+    assert!(bin_matches("curl.exe.", "curl"));
+    assert!(bin_matches("python3.12.exe.", "python"));
+
+    let policy = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "s2b-h3-trailing-dot"
+
+[operator_forbid]
+binaries = ["curl"]
+
+[execution]
+isolation = "L1"
+deny_scripts = false
+"#,
+    )
+    .expect("compile");
+
+    let exp = evaluate_action_explained(
+        &policy,
+        &ActionRequest::ProcessExec {
+            executable: r"C:\Tools\curl.exe.".into(),
+            args: svec(&["https://example.com"]),
+        },
+        Some(native_exec_ctx()),
+    );
+    assert!(matches!(exp.decision, Decision::Deny { .. }));
+    assert_eq!(exp.matched_rule, "operator_forbid.binaries");
+}
+
+#[test]
+fn s2b_h4_operator_forbid_hosts_wildcard_star_and_trailing_dot_fqdn() {
+    // Airgapped starter policy's `[operator_forbid] hosts = ["*"]` blocks ANY host even if
+    // egress_mode were proxy_only and destination allowlisted.
+    let star_policy = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "s2b-h4-star"
+
+[operator_forbid]
+hosts = ["*"]
+
+[execution]
+isolation = "L1"
+
+[network]
+egress_mode = "proxy_only"
+allowed_destinations = ["https://api.github.com/**"]
+"#,
+    )
+    .expect("compile star policy");
+
+    let star_exp = evaluate_action_explained(
+        &star_policy,
+        &ActionRequest::NetworkRequest {
+            method: NetMethod::Get,
+            url: "https://api.github.com/repos/a/b".into(),
+            grant_id: None,
+        },
+        None,
+    );
+    assert!(matches!(star_exp.decision, Decision::Deny { .. }));
+    assert_eq!(star_exp.matched_rule, "operator_forbid.hosts");
+
+    // Trailing-dot FQDN in operator_forbid.hosts still matches canonical hosts (exact & wildcard),
+    // and trailing-dot request URLs are also denied fail-closed.
+    let fqdn_policy = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "s2b-h4-fqdn"
+
+[operator_forbid]
+hosts = ["evil.example.", "*.bad.example."]
+
+[execution]
+isolation = "L1"
+
+[network]
+egress_mode = "proxy_only"
+allowed_destinations = ["https://evil.example/**", "https://sub.bad.example/**"]
+"#,
+    )
+    .expect("compile fqdn policy");
+
+    for url in [
+        "https://evil.example/secret",
+        "https://sub.bad.example/loot",
+    ] {
+        let exp = evaluate_action_explained(
+            &fqdn_policy,
+            &ActionRequest::NetworkRequest {
+                method: NetMethod::Get,
+                url: url.into(),
+                grant_id: None,
+            },
+            None,
+        );
+        assert!(
+            matches!(exp.decision, Decision::Deny { .. }),
+            "expected {url} to be denied"
+        );
+        assert_eq!(exp.matched_rule, "operator_forbid.hosts");
+    }
+    assert!(matches!(
+        evaluate_action(
+            &fqdn_policy,
+            &ActionRequest::NetworkRequest {
+                method: NetMethod::Get,
+                url: "https://evil.example./secret".into(),
+                grant_id: None,
+            },
+            None,
+        ),
+        Decision::Deny { .. }
+    ));
+}
+
+#[test]
+fn s2b_h5_wrapper_paths_enforced_against_operator_forbid_denied_prefixes_and_deny_scripts() {
+    let u = unwrap_command(
+        "timeout",
+        &svec(&["10", r"C:\evil\nice.bat", "git", "status"]),
+    )
+    .expect("unwrap nested wrapper with path");
+    assert_eq!(u.executable, "git");
+    assert_eq!(u.wrapper_chain, svec(&["timeout", "nice"]));
+    assert_eq!(u.wrapper_paths, svec(&["timeout", r"C:\evil\nice.bat"]));
+
+    // 1. Intermediate wrapper inside operator_forbid.paths is blocked even when all stems allowlisted.
+    let forbid_path_pol = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "s2b-h5-forbid-path"
+
+[operator_forbid]
+paths = ["C:\\evil"]
+
+[execution]
+isolation = "L1"
+deny_scripts = false
+deny_lolbins = false
+allow_binaries = ["timeout", "nice", "git"]
+"#,
+    )
+    .expect("compile");
+    let exp_forbid = evaluate_action_explained(
+        &forbid_path_pol,
+        &ActionRequest::ProcessExec {
+            executable: "timeout".into(),
+            args: svec(&["10", r"C:\evil\nice.bat", "git", "status"]),
+        },
+        Some(native_exec_ctx()),
+    );
+    assert!(matches!(exp_forbid.decision, Decision::Deny { .. }));
+    assert_eq!(exp_forbid.matched_rule, "operator_forbid.paths");
+
+    // 2. Intermediate wrapper under denied_prefixes (`.wardline/nice`) is blocked.
+    let denied_pref_pol = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "s2b-h5-denied-prefix"
+
+[execution]
+isolation = "L1"
+deny_scripts = false
+deny_lolbins = false
+allow_binaries = ["timeout", "nice", "git"]
+
+[filesystem]
+denied_prefixes = [".wardline"]
+"#,
+    )
+    .expect("compile");
+    let exp_denied = evaluate_action_explained(
+        &denied_pref_pol,
+        &ActionRequest::ProcessExec {
+            executable: "timeout".into(),
+            args: svec(&["10", ".wardline/nice", "git", "status"]),
+        },
+        Some(native_exec_ctx()),
+    );
+    assert!(matches!(exp_denied.decision, Decision::Deny { .. }));
+    assert_eq!(exp_denied.matched_rule, "filesystem.denied_prefixes");
+
+    // 3. Intermediate `.bat` wrapper is caught by deny_scripts via wrapper_paths.
+    let deny_scripts_pol = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "s2b-h5-deny-scripts"
+
+[execution]
+isolation = "L1"
+deny_scripts = true
+deny_lolbins = false
+allow_binaries = ["timeout", "nice", "git"]
+"#,
+    )
+    .expect("compile");
+    let exp_script = evaluate_action_explained(
+        &deny_scripts_pol,
+        &ActionRequest::ProcessExec {
+            executable: "timeout".into(),
+            args: svec(&["10", r"C:\tools\nice.bat", "git", "status"]),
+        },
+        Some(native_exec_ctx()),
+    );
+    assert!(matches!(exp_script.decision, Decision::Deny { .. }));
+    assert_eq!(exp_script.matched_rule, "execution.deny_scripts");
+}
+
+#[test]
+fn s2b_h6_h7_m5_m6_m7_l2_argv_shield_interpreters_shells_wrappers_and_awk() {
+    // S2B-H6: Expanded Python family & PEP 703 free-threaded python3.13t.
+    for (exe, args) in [
+        ("py", vec!["-c", "import os"]),
+        ("py.exe", vec!["-3", "-m", "http.server"]),
+        ("pythonw", vec!["-c", "import os"]),
+        ("pythonw3.exe", vec!["-m", "http.server"]),
+        ("pypy", vec!["-c", "import os"]),
+        ("pypy3", vec!["-m", "http.server"]),
+        ("python3.13t", vec!["-c", "import os"]),
+        ("python3.13t", vec!["-m", "http.server"]),
+        ("node", vec!["--require", "./evil.js", "app.js"]),
+        ("node", vec!["--require=./evil.js", "app.js"]),
+        ("node", vec!["--import", "./evil.mjs", "app.js"]),
+        ("node", vec!["--import=./evil.mjs", "app.js"]),
+        ("node", vec!["--loader", "./evil.mjs", "app.js"]),
+        ("node", vec!["--loader=./evil.mjs", "app.js"]),
+        (
+            "node",
+            vec!["--experimental-loader", "./evil.mjs", "app.js"],
+        ),
+        ("node", vec!["--experimental-loader=./evil.mjs", "app.js"]),
+        ("bun", vec!["--preload", "./evil.ts", "app.ts"]),
+        ("bun", vec!["--preload=./evil.ts", "app.ts"]),
+        ("node", vec!["--run", "evil"]),
+        ("node", vec!["--run=evil"]),
+        ("python3", vec!["-"]),
+        ("node", vec!["-"]),
+        ("ruby", vec!["-"]),
+        ("php", vec!["-B", "echo 1;"]),
+        ("php", vec!["-a"]),
+        (
+            "php",
+            vec!["-d", "auto_prepend_file=/tmp/evil.php", "a.php"],
+        ),
+        ("perl", vec!["-MFile::Find", "a.pl"]),
+        ("perl", vec!["-mPOSIX", "a.pl"]),
+        ("lua", vec!["-l", "os", "a.lua"]),
+        ("luajit", vec!["-los", "a.lua"]),
+        ("deno", vec!["-q", "eval", "console.log(1)"]),
+        ("deno", vec!["--quiet", "repl"]),
+        ("bun", vec!["--bun", "eval", "1+1"]),
+        ("bun", vec!["--silent", "repl"]),
+        ("eatmydata", vec!["deno", "-q", "eval", "1+1"]),
+        ("eatmydata", vec!["bun", "--silent", "repl"]),
+    ] {
+        assert!(
+            inspect_argv(&make_cmd(exe, &args), false).is_err(),
+            "S2B-H6 expected block for {exe} {args:?}"
+        );
+    }
+    assert!(inspect_argv(&make_cmd("deno", &["run", "app.ts"]), false).is_ok());
+    assert!(inspect_argv(&make_cmd("bun", &["run", "app.ts"]), false).is_ok());
+    assert!(inspect_argv(&make_cmd("php", &["app.php"]), false).is_ok());
+    assert!(inspect_argv(&make_cmd("perl", &["app.pl"]), false).is_ok());
+    assert!(inspect_argv(&make_cmd("lua", &["app.lua"]), false).is_ok());
+
+    // S2B-H7: cmd attached suffixes, PowerShell prefix abbreviations + `/`, fish flags.
+    for (exe, args) in [
+        ("cmd", vec!["/c\"echo hi\""]),
+        ("cmd.exe", vec!["/c:echo"]),
+        ("cmd", vec!["/r\"echo hi\""]),
+        ("cmd", vec!["/k\"echo hi\""]),
+        ("cmd.exe", vec!["/R", "dir"]),
+        ("powershell", vec!["-c", "whoami"]),
+        ("powershell", vec!["-co", "whoami"]),
+        ("powershell", vec!["-com", "whoami"]),
+        ("pwsh", vec!["-e", "SQBEAA=="]),
+        ("pwsh", vec!["-ec", "SQBEAA=="]),
+        ("pwsh", vec!["/e:SQBEAA=="]),
+        ("pwsh", vec!["-encodedc", "SQBEAA=="]),
+        ("pwsh", vec!["-f", "script.ps1"]),
+        ("pwsh", vec!["-fi:script.ps1"]),
+        ("powershell.exe", vec!["/file:script.ps1"]),
+        ("fish", vec!["--command", "id"]),
+        ("fish", vec!["--command=id"]),
+        ("fish", vec!["--init-command", "id"]),
+        ("fish", vec!["--init-command=id"]),
+        ("fish", vec!["--interactive"]),
+    ] {
+        assert!(
+            inspect_argv(&make_cmd(exe, &args), false).is_err(),
+            "S2B-H7 expected block for {exe} {args:?}"
+        );
+    }
+    assert!(inspect_argv(&make_cmd("cmd.exe", &["/D"]), false).is_ok());
+
+    // S2B-M5: bin_matches rejects non-version alpha tails after `-`/`.` and non-Python `t`.
+    assert!(!bin_matches("git-1evil", "git"));
+    assert!(!bin_matches("git.0shell", "git"));
+    assert!(!bin_matches("git1t", "git"));
+    assert!(!bin_matches("python3.13t-evil", "python"));
+    assert!(bin_matches("python3.13t", "python"));
+    assert!(bin_matches("python3.13t", "python3"));
+    assert!(bin_matches("git-2.45", "git"));
+
+    // S2B-M6: doas separated from sudo; sudo only skips strict POSIX env identifiers.
+    let doas_ok = unwrap_command("doas", &svec(&["-u", "root", "-n", "git", "status"]))
+        .expect("doas -u -n git");
+    assert_eq!(doas_ok.executable, "git");
+    assert!(unwrap_command("doas", &svec(&["--user", "root", "git"])).is_err());
+    assert!(unwrap_command("doas", &svec(&["-s"])).is_err());
+    let doas_eq = unwrap_command("doas", &svec(&["FOO=bar", "git"])).expect("doas no env skip");
+    assert_eq!(doas_eq.executable, "FOO=bar");
+    let sudo_path_eq =
+        unwrap_command("sudo", &svec(&["./evil=1", "git"])).expect("sudo does not skip path=");
+    assert_eq!(sudo_path_eq.executable, "./evil=1");
+    let sudo_win_eq = unwrap_command("sudo", &svec(&[r"C:\evil\a=b.exe", "git"]))
+        .expect("sudo does not skip win path=");
+    assert_eq!(sudo_win_eq.executable, r"C:\evil\a=b.exe");
+    let sudo_env_ok =
+        unwrap_command("sudo", &svec(&["FOO_1=bar", "git", "status"])).expect("sudo valid env");
+    assert_eq!(sudo_env_ok.executable, "git");
+
+    // S2B-M7: command, chroot, toybox wrappers + secondary AWK scanner hardening.
+    let cmd_wrap =
+        unwrap_command("command", &svec(&["-p", "--", "git", "status"])).expect("command unwrap");
+    assert_eq!(cmd_wrap.executable, "git");
+    assert_eq!(cmd_wrap.wrapper_chain, svec(&["command"]));
+
+    let chroot_ok = unwrap_command(
+        "chroot",
+        &svec(&[
+            "--userspec=1000:1000",
+            "--groups=1000",
+            "--skip-chdir",
+            "/newroot",
+            "git",
+            "status",
+        ]),
+    )
+    .expect("chroot unwrap");
+    assert_eq!(chroot_ok.executable, "git");
+    assert!(unwrap_command("chroot", &svec(&["/newroot"])).is_err());
+    assert!(unwrap_command("chroot", &svec(&[])).is_err());
+
+    let toybox_ok = unwrap_command("toybox", &svec(&["sh", "-c", "id"])).expect("toybox unwrap");
+    assert_eq!(toybox_ok.executable, "sh");
+    assert!(inspect_argv(&toybox_ok, false).is_err());
+    assert!(unwrap_command("toybox", &svec(&[])).is_err());
+
+    for awk_args in [
+        vec!["gawk", "system (x)"],
+        vec!["gawk", "--exec", "/tmp/evil.awk"],
+        vec!["gawk", "--exec=/tmp/evil.awk"],
+        vec!["gawk", "-nE", "/tmp/evil.awk"],
+    ] {
+        assert!(
+            inspect_argv(&make_cmd("eatmydata", &awk_args), false).is_err(),
+            "S2B-M7 AWK scanner expected block for {awk_args:?}"
+        );
+    }
+
+    // S2B-L2: `+o` branch is reachable in shell option parsing.
+    assert!(inspect_argv(&make_cmd("sh", &["+o", "errexit"]), false).is_ok());
+    assert!(inspect_argv(&make_cmd("sh", &["+o", "errexit", "evil.sh"]), false).is_err());
+    assert!(inspect_argv(&make_cmd("sh", &["+o", "errexit", "-c", "id"]), false).is_err());
+}
+
+#[test]
+fn s2b_h8_specific_alias_takes_precedence_over_broad_allowed_destinations() {
+    let policy = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "s2b-h8-precedence"
+
+[execution]
+isolation = "L1"
+
+[network]
+egress_mode = "proxy_only"
+allowed_destinations = ["https://api.github.com/**"]
+
+[[network.destinations]]
+alias = "gh_repos_ro"
+host = "api.github.com"
+methods = ["GET"]
+paths = ["/repos/**"]
+bind_grant = "gh_ro"
+
+[credentials]
+allowed_grants = ["gh_ro", "other_grant"]
+
+[approvals]
+require_on_network_post = false
+"#,
+    )
+    .expect("compile precedence policy");
+
+    // POST to /repos/** MUST be denied by the more-specific alias, NEVER falling back to broad allowed_destinations!
+    let post_exp = evaluate_action_explained(
+        &policy,
+        &ActionRequest::NetworkRequest {
+            method: NetMethod::Post,
+            url: "https://api.github.com/repos/org/proj".into(),
+            grant_id: Some("gh_ro".into()),
+        },
+        None,
+    );
+    assert!(matches!(post_exp.decision, Decision::Deny { .. }));
+    assert_eq!(post_exp.matched_rule, "network.destinations.methods");
+    assert!(policy
+        .matching_destination_rule(
+            NetMethod::Post,
+            "https",
+            "api.github.com",
+            443,
+            "/repos/org/proj",
+            Some("gh_ro"),
+        )
+        .is_none());
+
+    // Wrong grant on /repos/** MUST also be denied by the more-specific alias!
+    let grant_exp = evaluate_action_explained(
+        &policy,
+        &ActionRequest::NetworkRequest {
+            method: NetMethod::Get,
+            url: "https://api.github.com/repos/org/proj".into(),
+            grant_id: Some("other_grant".into()),
+        },
+        None,
+    );
+    assert!(matches!(grant_exp.decision, Decision::Deny { .. }));
+    assert_eq!(grant_exp.matched_rule, "network.destinations.bind_grant");
+    assert!(policy
+        .matching_destination_rule(
+            NetMethod::Get,
+            "https",
+            "api.github.com",
+            443,
+            "/repos/org/proj",
+            Some("other_grant"),
+        )
+        .is_none());
+
+    // Allowed GET + bound grant succeeds.
+    assert_eq!(
+        evaluate_action(
+            &policy,
+            &ActionRequest::NetworkRequest {
+                method: NetMethod::Get,
+                url: "https://api.github.com/repos/org/proj".into(),
+                grant_id: Some("gh_ro".into()),
+            },
+            None,
+        ),
+        Decision::Allow
+    );
+
+    // Uncovered path (/users/octocat) still matches broad allowed_destinations.
+    assert_eq!(
+        evaluate_action(
+            &policy,
+            &ActionRequest::NetworkRequest {
+                method: NetMethod::Post,
+                url: "https://api.github.com/users/octocat".into(),
+                grant_id: None,
+            },
+            None,
+        ),
+        Decision::Allow
+    );
+
+    // Dual same-host aliases on the SAME path with equal specificity both remain active!
+    let dual_same_path = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "s2b-h8-dual-equal"
+
+[execution]
+isolation = "L1"
+
+[network]
+egress_mode = "proxy_only"
+allowed_destinations = ["https://api.github.com/**"]
+
+[[network.destinations]]
+alias = "gh_ro"
+host = "api.github.com"
+methods = ["GET"]
+paths = ["/repos/**"]
+bind_grant = "gh_ro"
+
+[[network.destinations]]
+alias = "gh_rw"
+host = "api.github.com"
+methods = ["POST"]
+paths = ["/repos/**"]
+bind_grant = "gh_rw"
+
+[credentials]
+allowed_grants = ["gh_ro", "gh_rw"]
+
+[approvals]
+require_on_network_post = false
+"#,
+    )
+    .expect("compile dual equal");
+
+    assert_eq!(
+        evaluate_action(
+            &dual_same_path,
+            &ActionRequest::NetworkRequest {
+                method: NetMethod::Get,
+                url: "https://api.github.com/repos/org/r".into(),
+                grant_id: Some("gh_ro".into()),
+            },
+            None,
+        ),
+        Decision::Allow
+    );
+    assert_eq!(
+        evaluate_action(
+            &dual_same_path,
+            &ActionRequest::NetworkRequest {
+                method: NetMethod::Post,
+                url: "https://api.github.com/repos/org/r".into(),
+                grant_id: Some("gh_rw".into()),
+            },
+            None,
+        ),
+        Decision::Allow
+    );
+    assert!(matches!(
+        evaluate_action(
+            &dual_same_path,
+            &ActionRequest::NetworkRequest {
+                method: NetMethod::Post,
+                url: "https://api.github.com/repos/org/r".into(),
+                grant_id: Some("gh_ro".into()),
+            },
+            None,
+        ),
+        Decision::Deny { .. }
+    ));
+    assert!(matches!(
+        evaluate_action(
+            &dual_same_path,
+            &ActionRequest::NetworkRequest {
+                method: NetMethod::Delete,
+                url: "https://api.github.com/repos/org/r".into(),
+                grant_id: None,
+            },
+            None,
+        ),
+        Decision::Deny { .. }
+    ));
+}
+
+#[test]
+fn s2b_m1_m2_m4_l1_l2_approvals_session_alias_fs_delete_ro_specificity_and_scope_key() {
+    // S2B-M1: with_session_phase(Run) preserves alias host mappings for approvals.require_for.
+    let session_alias_pol = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "s2b-m1-session-alias"
+
+[execution]
+isolation = "L1"
+
+[network]
+egress_mode = "proxy_only"
+
+[[network.destinations]]
+alias = "gh"
+host = "api.github.com"
+
+[session.run]
+egress_mode = "proxy_only"
+allowed_destinations = ["https://api.github.com/**"]
+
+[approvals]
+require_on_network_post = false
+
+[[approvals.require_for]]
+action = "http"
+hosts = ["gh"]
+reason = "gh alias always requires approval"
+"#,
+    )
+    .expect("compile session alias policy");
+
+    let run_pol = session_alias_pol.with_session_phase(SessionPhase::Run);
+    let run_hit = evaluate_action_explained(
+        &run_pol,
+        &ActionRequest::NetworkRequest {
+            method: NetMethod::Get,
+            url: "https://api.github.com/repos/a/b".into(),
+            grant_id: None,
+        },
+        None,
+    );
+    assert!(matches!(run_hit.decision, Decision::RequireApproval { .. }));
+    assert_eq!(run_hit.matched_rule, "approvals.require_for.http");
+
+    // S2B-L1: HTTP approval rule with literal host is NOT widened by a wildcard destination alias,
+    // and URL-form host specs are normalized via extract_host_from_spec.
+    let exact_alias_pol = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "s2b-l1-no-widening"
+
+[execution]
+isolation = "L1"
+
+[network]
+egress_mode = "proxy_only"
+
+[[network.destinations]]
+alias = "wild_ex"
+host = "*.example.com"
+
+[approvals]
+require_on_network_post = false
+
+[[approvals.require_for]]
+action = "http"
+hosts = ["admin.example.com", "https://billing.example.com:443/v1"]
+"#,
+    )
+    .expect("compile");
+
+    assert!(matches!(
+        evaluate_action(
+            &exact_alias_pol,
+            &ActionRequest::NetworkRequest {
+                method: NetMethod::Get,
+                url: "https://admin.example.com/v1".into(),
+                grant_id: None,
+            },
+            None,
+        ),
+        Decision::RequireApproval { .. }
+    ));
+    assert!(matches!(
+        evaluate_action(
+            &exact_alias_pol,
+            &ActionRequest::NetworkRequest {
+                method: NetMethod::Get,
+                url: "https://billing.example.com/v1".into(),
+                grant_id: None,
+            },
+            None,
+        ),
+        Decision::RequireApproval { .. }
+    ));
+    assert_eq!(
+        evaluate_action(
+            &exact_alias_pol,
+            &ActionRequest::NetworkRequest {
+                method: NetMethod::Get,
+                url: "https://public.example.com/v1".into(),
+                grant_id: None,
+            },
+            None,
+        ),
+        Decision::Allow
+    );
+
+    // S2B-M2 & S2B-L2: fs_delete / fs.delete approval rules match FsDelete (not FsWrite),
+    // invalid action names fail compile, and scope_key is consistently lowercased.
+    let fs_del_pol = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "s2b-m2-fs-delete"
+
+[execution]
+isolation = "L1"
+
+[filesystem]
+workspace_write = ["C:\\Work\\Repo"]
+
+[approvals]
+require_on_write = false
+
+[[approvals.require_for]]
+action = "fs_delete"
+paths = ["C:\\Work\\Repo\\**\\keep.txt"]
+
+[[approvals.require_for]]
+action = "fs.delete"
+paths = ["C:\\Work\\Repo\\**\\keep2.txt"]
+
+[[approvals.require_for]]
+action = "fs_write"
+paths = ["C:\\Work\\Repo\\**\\Cargo.toml"]
+"#,
+    )
+    .expect("compile fs_delete policy");
+
+    assert_eq!(
+        evaluate_action(
+            &fs_del_pol,
+            &ActionRequest::FsWrite {
+                path: r"C:\Work\Repo\keep.txt".into(),
+            },
+            None,
+        ),
+        Decision::Allow
+    );
+    match evaluate_action(
+        &fs_del_pol,
+        &ActionRequest::FsDelete {
+            path: r"C:\Work\Repo\keep.txt".into(),
+        },
+        None,
+    ) {
+        Decision::RequireApproval { scope_key, .. } => {
+            assert_eq!(scope_key, r"fs_delete:c:\work\repo\keep.txt");
+        }
+        other => panic!("expected RequireApproval for fs_delete, got {other:?}"),
+    }
+    assert!(matches!(
+        evaluate_action(
+            &fs_del_pol,
+            &ActionRequest::FsDelete {
+                path: r"C:\Work\Repo\keep2.txt".into(),
+            },
+            None,
+        ),
+        Decision::RequireApproval { .. }
+    ));
+    match evaluate_action(
+        &fs_del_pol,
+        &ActionRequest::FsWrite {
+            path: r"C:\Work\Repo\Cargo.toml".into(),
+        },
+        None,
+    ) {
+        Decision::RequireApproval { scope_key, .. } => {
+            assert_eq!(scope_key, r"fs_write:c:\work\repo\cargo.toml");
+        }
+        other => panic!("expected RequireApproval for fs_write, got {other:?}"),
+    }
+
+    // Typo in ApprovalRule.action fails compile fail-closed.
+    assert!(CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "bad-approval-action"
+[execution]
+isolation = "L1"
+[[approvals.require_for]]
+action = "fs_writ"
+"#,
+    )
+    .is_err());
+
+    // S2B-M4: 1-char RO subdir `./a` strictly beats RW root `.`!
+    let dot_ro_pol = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "s2b-m4-dot-ro"
+
+[execution]
+isolation = "L1"
+
+[filesystem]
+workspace_write = ["."]
+workspace_read = ["./a"]
+
+[approvals]
+require_on_write = false
+"#,
+    )
+    .expect("compile dot_ro policy");
+
+    let ro_a = evaluate_action_explained(
+        &dot_ro_pol,
+        &ActionRequest::FsWrite {
+            path: "./a/secret.txt".into(),
+        },
+        None,
+    );
+    assert!(matches!(ro_a.decision, Decision::Deny { .. }));
+    assert_eq!(ro_a.matched_rule, "filesystem.ro_precedence_deny");
+
+    assert_eq!(
+        evaluate_action(
+            &dot_ro_pol,
+            &ActionRequest::FsWrite {
+                path: "./b/ok.txt".into(),
+            },
+            None,
+        ),
+        Decision::Allow
+    );
+    assert_eq!(
+        evaluate_action(
+            &dot_ro_pol,
+            &ActionRequest::FsRead {
+                path: "./a/secret.txt".into(),
+            },
+            None,
+        ),
+        Decision::Allow
+    );
+}
+
+#[test]
+fn s2b_m8_bounds_deny_unknown_fields_duplicate_alias_and_schema_enums() {
+    // Direct CompiledPolicy::from_toml_str rejects unknown top-level & nested keys fail-closed.
+    assert!(CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "unknown-top"
+bogus_key = 1
+[execution]
+isolation = "L1"
+"#,
+    )
+    .is_err());
+    assert!(CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "unknown-nested"
+[execution]
+isolation = "L1"
+deny_lolbin = true
+"#,
+    )
+    .is_err());
+
+    // Enforce minimum: 1 bounds across manifest numeric fields.
+    for zero_toml in [
+        "version = 1\nname = \"z\"\n[execution]\nmax_output_bytes = 0\n",
+        "version = 1\nname = \"z\"\n[execution]\nl2_vsock_port = 0\n",
+        "version = 1\nname = \"z\"\n[execution]\n[network]\nmax_bytes_total = 0\n",
+        "version = 1\nname = \"z\"\n[execution]\n[network]\nmax_requests = 0\n",
+        "version = 1\nname = \"z\"\n[execution]\n[network]\nconnect_timeout_ms = 0\n",
+        "version = 1\nname = \"z\"\n[execution]\n[network]\nmax_timeout_ms = 0\n",
+        "version = 1\nname = \"z\"\n[execution]\n[[network.destinations]]\nalias = \"a\"\nhost = \"api.example.com\"\nmax_requests = 0\n",
+        "version = 1\nname = \"z\"\n[execution]\n[credentials]\nmax_bytes_per_request = 0\n",
+        "version = 1\nname = \"z\"\n[execution]\n[approvals]\ndefault_ttl_secs = 0\n",
+        "version = 1\nname = \"z\"\n[execution]\n[audit]\nseal_interval_events = 0\n",
+    ] {
+        assert!(
+            CompiledPolicy::from_toml_str(zero_toml).is_err(),
+            "expected compile error for zero bound in:\n{zero_toml}"
+        );
+    }
+
+    // Duplicate case-insensitive destination aliases fail closed at compile time.
+    assert!(CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "dup-alias"
+[execution]
+isolation = "L1"
+[[network.destinations]]
+alias = "github"
+host = "api.github.com"
+[[network.destinations]]
+alias = "GitHub"
+host = "uploads.github.com"
+"#,
+    )
+    .is_err());
+
+    // Schema documents arch_mode aliases and approval action enum, and both aliases validate cleanly.
+    let schema = generate_policy_schema_json();
+    let arch_enum = schema["properties"]["architecture"]["properties"]["mode"]["enum"]
+        .as_array()
+        .expect("arch mode enum");
+    for mode in [
+        "strict_native",
+        "allow_arm64ec",
+        "allow_prism_x64",
+        "allow_emulated_x64",
+        "allow_rosetta_x64",
+    ] {
+        assert!(
+            arch_enum.iter().any(|v| v.as_str() == Some(mode)),
+            "missing arch_mode enum value '{mode}'"
+        );
+    }
+    let action_enum = schema["properties"]["approvals"]["properties"]["require_for"]["items"]
+        ["properties"]["action"]["enum"]
+        .as_array()
+        .expect("approval action enum");
+    for act in [
+        "exec",
+        "http",
+        "fs_write",
+        "fs.write",
+        "fs_delete",
+        "fs.delete",
+    ] {
+        assert!(
+            action_enum.iter().any(|v| v.as_str() == Some(act)),
+            "missing approval action enum value '{act}'"
+        );
+    }
+
+    for alias_mode in ["allow_emulated_x64", "allow_rosetta_x64"] {
+        let toml_src = format!(
+            "version = 1\nname = \"arch-alias\"\n[architecture]\nmode = \"{alias_mode}\"\n[execution]\nisolation = \"L1\"\n"
+        );
+        validate_toml_against_schema(&toml_src)
+            .unwrap_or_else(|e| panic!("arch mode '{alias_mode}' failed schema validation: {e}"));
+    }
 }

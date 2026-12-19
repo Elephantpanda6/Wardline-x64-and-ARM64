@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 use wardline_core::capability::{host_matches_pattern, parse_canonical_destination};
 use wardline_core::path::{looks_like_windows_path, normalize_host_lexical_path};
@@ -18,6 +20,7 @@ pub enum EgressMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArchitectureConfig {
     #[serde(default)]
     pub mode: ArchExecutionMode,
@@ -32,6 +35,7 @@ impl Default for ArchitectureConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExecutionConfig {
     #[serde(default)]
     pub isolation: IsolationLevel,
@@ -87,6 +91,7 @@ pub enum WorkspaceMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FilesystemConfig {
     #[serde(default)]
     pub workspace_read: Vec<String>,
@@ -99,6 +104,7 @@ pub struct FilesystemConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DestinationAlias {
     pub alias: String,
     pub host: String,
@@ -119,6 +125,7 @@ pub struct DestinationAlias {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NetworkConfig {
     #[serde(default)]
     pub egress_mode: EgressMode,
@@ -160,6 +167,7 @@ impl Default for NetworkConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CredentialsConfig {
     #[serde(default)]
     pub allowed_grants: Vec<String>,
@@ -177,6 +185,7 @@ impl Default for CredentialsConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApprovalRule {
     pub action: String,
     #[serde(default)]
@@ -192,6 +201,7 @@ pub struct ApprovalRule {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApprovalConfig {
     #[serde(default = "default_true")]
     pub require_on_write: bool,
@@ -215,6 +225,7 @@ impl Default for ApprovalConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OperatorForbidConfig {
     #[serde(default)]
     pub binaries: Vec<String>,
@@ -225,6 +236,7 @@ pub struct OperatorForbidConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuditConfig {
     #[serde(default = "default_log_path")]
     pub log_path: String,
@@ -245,6 +257,7 @@ impl Default for AuditConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProvenancePolicyConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -271,6 +284,7 @@ impl Default for ProvenancePolicyConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyManifest {
     pub version: u32,
     pub name: String,
@@ -345,6 +359,15 @@ impl DestinationRule {
             _ => true,
         }
     }
+
+    pub(crate) fn specificity(&self) -> (bool, bool, usize, bool) {
+        (
+            self.alias.is_some(),
+            !self.host_pattern.starts_with("*."),
+            self.path_prefix.len(),
+            !self.allow_subpaths,
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -354,6 +377,9 @@ pub struct CompiledPolicy {
     pub write_roots: Vec<String>,
     pub denied_prefixes_raw_lc: Vec<String>,
     pub destination_rules: Vec<DestinationRule>,
+    /// Preserved snapshot of compiled `[[network.destinations]]` aliases so `[approvals.require_for]`
+    /// alias references stay resolvable even after `with_session_phase` replaces phase destinations.
+    pub known_destination_aliases: Vec<DestinationAlias>,
 }
 
 fn default_dot() -> String {
@@ -427,6 +453,87 @@ impl CompiledPolicy {
                 "max_processes must be >= 1 and cpu_rate_percent in 1..=100".into(),
             ));
         }
+        if manifest.execution.max_output_bytes == 0 {
+            return Err(PolicyError::Validation(
+                "execution.max_output_bytes must be >= 1".into(),
+            ));
+        }
+        if manifest.execution.l2_vsock_port == Some(0) {
+            return Err(PolicyError::Validation(
+                "execution.l2_vsock_port must be >= 1".into(),
+            ));
+        }
+        if manifest.network.max_bytes_total == Some(0) {
+            return Err(PolicyError::Validation(
+                "network.max_bytes_total must be >= 1".into(),
+            ));
+        }
+        if manifest.network.max_requests == Some(0) {
+            return Err(PolicyError::Validation(
+                "network.max_requests must be >= 1".into(),
+            ));
+        }
+        if manifest.network.connect_timeout_ms == 0 || manifest.network.max_timeout_ms == 0 {
+            return Err(PolicyError::Validation(
+                "network.connect_timeout_ms and network.max_timeout_ms must be >= 1".into(),
+            ));
+        }
+        if manifest.credentials.max_bytes_per_request == 0 {
+            return Err(PolicyError::Validation(
+                "credentials.max_bytes_per_request must be >= 1".into(),
+            ));
+        }
+        if manifest.approvals.default_ttl_secs == 0 {
+            return Err(PolicyError::Validation(
+                "approvals.default_ttl_secs must be >= 1".into(),
+            ));
+        }
+        if manifest.audit.seal_interval_events == 0 {
+            return Err(PolicyError::Validation(
+                "audit.seal_interval_events must be >= 1".into(),
+            ));
+        }
+
+        const VALID_APPROVAL_ACTIONS: &[&str] = &[
+            "exec",
+            "http",
+            "fs_write",
+            "fs.write",
+            "fs_delete",
+            "fs.delete",
+        ];
+        for (idx, rule) in manifest.approvals.require_for.iter().enumerate() {
+            let act_lc = rule.action.trim().to_ascii_lowercase();
+            if !VALID_APPROVAL_ACTIONS.contains(&act_lc.as_str()) {
+                return Err(PolicyError::Validation(format!(
+                    "approvals.require_for[{idx}].action '{}' is invalid; expected one of: exec, http, fs_write, fs.write, fs_delete, fs.delete",
+                    rule.action
+                )));
+            }
+        }
+
+        let mut seen_aliases = BTreeSet::new();
+        for (idx, dest) in manifest.network.destinations.iter().enumerate() {
+            let alias_key = dest.alias.trim().to_ascii_lowercase();
+            if alias_key.is_empty() {
+                return Err(PolicyError::Validation(format!(
+                    "network.destinations[{idx}].alias cannot be empty"
+                )));
+            }
+            if !seen_aliases.insert(alias_key) {
+                return Err(PolicyError::Validation(format!(
+                    "duplicate destination alias '{}' in [[network.destinations]]",
+                    dest.alias
+                )));
+            }
+            // Note: `dest.max_bytes_total == Some(0)` is intentionally permitted as a hard
+            // zero-byte cap that denies even zero-body GETs before dialing.
+            if dest.max_requests == Some(0) {
+                return Err(PolicyError::Validation(format!(
+                    "network.destinations[{idx}].max_requests must be >= 1"
+                )));
+            }
+        }
 
         let mut read_roots = Vec::with_capacity(manifest.filesystem.workspace_read.len());
         for raw in &manifest.filesystem.workspace_read {
@@ -460,6 +567,7 @@ impl CompiledPolicy {
             .collect();
 
         let destination_rules = compile_destination_rules(&manifest.network)?;
+        let known_destination_aliases = manifest.network.destinations.clone();
 
         if let Some(ref session) = manifest.session {
             for phase_cfg in [&session.setup, &session.run].into_iter().flatten() {
@@ -477,6 +585,7 @@ impl CompiledPolicy {
             write_roots,
             denied_prefixes_raw_lc,
             destination_rules,
+            known_destination_aliases,
         })
     }
 
@@ -541,6 +650,53 @@ impl CompiledPolicy {
         None
     }
 
+    /// Resolves ONLY an exact destination alias name (case-insensitive) to its extracted host
+    /// pattern, falling back to `known_destination_aliases` preserved before `with_session_phase`.
+    /// Never widens a literal hostname into a wildcard destination alias.
+    pub fn resolve_exact_alias_host(&self, alias_name: &str) -> Option<&str> {
+        let query = alias_name.trim();
+        self.manifest
+            .network
+            .destinations
+            .iter()
+            .chain(self.known_destination_aliases.iter())
+            .find(|d| d.alias.trim().eq_ignore_ascii_case(query))
+            .map(|d| extract_host_from_spec(&d.host))
+    }
+
+    pub(crate) fn most_specific_destination_rules(
+        &self,
+        scheme: &str,
+        host: &str,
+        port: u16,
+        path: &str,
+    ) -> Vec<&DestinationRule> {
+        let mut max_spec: Option<(bool, bool, usize, bool)> = None;
+        let mut matched: Vec<&DestinationRule> = Vec::new();
+        for rule in &self.destination_rules {
+            if !rule.matches(scheme, host, port, path) {
+                continue;
+            }
+            let spec = rule.specificity();
+            match max_spec {
+                None => {
+                    max_spec = Some(spec);
+                    matched.push(rule);
+                }
+                Some(best) if spec > best => {
+                    max_spec = Some(spec);
+                    matched.clear();
+                    matched.push(rule);
+                }
+                Some(best) if spec == best => {
+                    matched.push(rule);
+                }
+                Some(_) => {}
+            }
+        }
+        matched
+    }
+
     pub fn matching_destination_rule(
         &self,
         method: wardline_core::NetMethod,
@@ -550,29 +706,22 @@ impl CompiledPolicy {
         path: &str,
         grant_id: Option<&str>,
     ) -> Option<&DestinationRule> {
-        type RuleScore = (bool, bool, usize, bool, bool, bool);
-        let mut best: Option<(&DestinationRule, RuleScore)> = None;
-        for rule in &self.destination_rules {
-            if !rule.matches(scheme, host, port, path)
-                || !rule.allows_method(method)
-                || !rule.allows_grant(grant_id)
-            {
+        let most_specific = self.most_specific_destination_rules(scheme, host, port, path);
+        let mut best: Option<(&DestinationRule, (bool, bool))> = None;
+        for rule in most_specific {
+            if !rule.allows_method(method) || !rule.allows_grant(grant_id) {
                 continue;
             }
-            let score = (
-                rule.alias.is_some(),
-                !rule.host_pattern.starts_with("*."),
-                rule.path_prefix.len(),
-                !rule.allow_subpaths,
+            let tie_break = (
                 rule.bind_grant.is_some() && grant_id.is_some(),
                 !rule.methods.is_empty(),
             );
             let replace = match best {
                 None => true,
-                Some((_, best_score)) => score > best_score,
+                Some((_, best_tb)) => tie_break > best_tb,
             };
             if replace {
-                best = Some((rule, score));
+                best = Some((rule, tie_break));
             }
         }
         best.map(|(rule, _)| rule)

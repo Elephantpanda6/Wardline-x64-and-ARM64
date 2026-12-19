@@ -4,8 +4,36 @@ use crate::CoreError;
 
 const FORBIDDEN_PREFIXES: &[&str] = &[r"\\?\", r"\\.\", r"\??\"];
 const RESERVED_DOS_NAMES: &[&str] = &[
-    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
-    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+    "con",
+    "conin$",
+    "conout$",
+    "prn",
+    "aux",
+    "nul",
+    "com1",
+    "com2",
+    "com3",
+    "com4",
+    "com5",
+    "com6",
+    "com7",
+    "com8",
+    "com9",
+    "com\u{00b9}",
+    "com\u{00b2}",
+    "com\u{00b3}",
+    "lpt1",
+    "lpt2",
+    "lpt3",
+    "lpt4",
+    "lpt5",
+    "lpt6",
+    "lpt7",
+    "lpt8",
+    "lpt9",
+    "lpt\u{00b9}",
+    "lpt\u{00b2}",
+    "lpt\u{00b3}",
 ];
 
 pub fn validate_safe_windows_path(raw: &str) -> Result<(), CoreError> {
@@ -15,6 +43,11 @@ pub fn validate_safe_windows_path(raw: &str) -> Result<(), CoreError> {
     if raw.contains('\0') {
         return Err(CoreError::UnsafeWindowsPath(
             "embedded NUL byte rejected".to_string(),
+        ));
+    }
+    if raw.bytes().any(|b| b < 0x20) {
+        return Err(CoreError::UnsafeWindowsPath(
+            "ASCII control character rejected in path".to_string(),
         ));
     }
     let normalized_slashes = raw.replace('/', "\\");
@@ -58,7 +91,16 @@ pub fn validate_safe_windows_path(raw: &str) -> Result<(), CoreError> {
     }
     for seg in normalized_slashes.split('\\') {
         let trimmed = seg.trim_end_matches([' ', '.']);
-        let stem = trimmed.split('.').next().unwrap_or("");
+        if !seg.is_empty() && seg != "." && seg != ".." && trimmed.is_empty() {
+            return Err(CoreError::UnsafeWindowsPath(format!(
+                "ambiguous dot/space path segment '{seg}' rejected"
+            )));
+        }
+        let stem = trimmed
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(' ');
         if !stem.is_empty() && RESERVED_DOS_NAMES.contains(&stem.to_ascii_lowercase().as_str()) {
             return Err(CoreError::UnsafeWindowsPath(format!(
                 "reserved Windows DOS device name '{seg}' rejected"
@@ -86,11 +128,10 @@ pub fn normalize_windows_lexical_path(raw: &str) -> Result<String, CoreError> {
 
     let mut stack: Vec<&str> = Vec::new();
     for comp in rest.split('\\') {
-        let trimmed = comp.trim_end_matches(' ');
-        if trimmed.is_empty() || trimmed == "." {
+        if comp.is_empty() || comp == "." {
             continue;
         }
-        if trimmed == ".." {
+        if comp == ".." {
             if stack.is_empty() {
                 if prefix.is_empty() {
                     return Err(CoreError::UnsafeWindowsPath(
@@ -102,7 +143,7 @@ pub fn normalize_windows_lexical_path(raw: &str) -> Result<String, CoreError> {
             }
             continue;
         }
-        let cleaned = trimmed.trim_end_matches('.');
+        let cleaned = comp.trim_end_matches([' ', '.']);
         if cleaned.is_empty() {
             return Err(CoreError::UnsafeWindowsPath(
                 "dot-only path segment rejected".to_string(),
@@ -307,27 +348,54 @@ pub fn path_matches_glob(path: &str, pattern: &str) -> bool {
         return p_str == gt || p_str.starts_with(&format!("{gt}/"));
     }
 
-    glob_match_bytes(p_str.as_bytes(), g_str.as_bytes())
+    if glob_match_chars(&p_str, &g_str) {
+        return true;
+    }
+
+    // Trailing `/**` also matches the exact stripped prefix without a trailing slash
+    // (e.g. `/v1/admin/**` matches `/v1/admin`).
+    let mut trimmed = g_str.as_str();
+    while let Some(stripped) = trimmed.strip_suffix("/**") {
+        if stripped.is_empty() {
+            break;
+        }
+        if glob_match_chars(&p_str, stripped) {
+            return true;
+        }
+        trimmed = stripped;
+    }
+    false
 }
 
-fn glob_match_bytes(text: &[u8], pat: &[u8]) -> bool {
+fn glob_match_chars(text: &str, pat: &str) -> bool {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Tok {
         DoubleStar,
+        DoubleStarSlashBoundary,
+        DoubleStarSlashMid,
         SingleStar,
         Question,
-        Lit(u8),
+        Lit(char),
     }
 
-    let mut tokens: Vec<Tok> = Vec::with_capacity(pat.len());
+    let pat_chars: Vec<char> = pat.chars().collect();
+    let mut tokens: Vec<Tok> = Vec::with_capacity(pat_chars.len());
     let mut i = 0usize;
-    while i < pat.len() {
-        if pat[i] == b'*' {
-            if i + 1 < pat.len() && pat[i + 1] == b'*' {
-                while i < pat.len() && pat[i] == b'*' {
+    while i < pat_chars.len() {
+        if pat_chars[i] == '*' {
+            if i + 1 < pat_chars.len() && pat_chars[i + 1] == '*' {
+                while i < pat_chars.len() && pat_chars[i] == '*' {
                     i += 1;
                 }
-                if tokens.last() != Some(&Tok::DoubleStar) {
+                let at_seg_boundary = tokens.is_empty()
+                    || matches!(tokens.last(), Some(Tok::Lit('/') | Tok::DoubleStarSlashMid));
+                if at_seg_boundary && i < pat_chars.len() && pat_chars[i] == '/' {
+                    i += 1; // consume the '/'
+                    if tokens.last() != Some(&Tok::DoubleStarSlashMid) {
+                        tokens.push(Tok::DoubleStarSlashBoundary);
+                        tokens.push(Tok::DoubleStarSlashMid);
+                    }
+                } else if tokens.last() != Some(&Tok::DoubleStar) {
                     tokens.push(Tok::DoubleStar);
                 }
             } else {
@@ -338,11 +406,11 @@ fn glob_match_bytes(text: &[u8], pat: &[u8]) -> bool {
                     tokens.push(Tok::SingleStar);
                 }
             }
-        } else if pat[i] == b'?' {
+        } else if pat_chars[i] == '?' {
             i += 1;
             tokens.push(Tok::Question);
         } else {
-            tokens.push(Tok::Lit(pat[i]));
+            tokens.push(Tok::Lit(pat_chars[i]));
             i += 1;
         }
     }
@@ -357,17 +425,13 @@ fn glob_match_bytes(text: &[u8], pat: &[u8]) -> bool {
                 continue;
             }
             match tokens[idx] {
-                Tok::SingleStar => {
+                Tok::SingleStar | Tok::DoubleStar => {
                     states[idx + 1] = true;
                 }
-                Tok::DoubleStar => {
-                    states[idx + 1] = true;
-                    // `**/` matches zero path segments (skipping both `**` and the following `/`).
-                    if idx + 1 < m && tokens[idx + 1] == Tok::Lit(b'/') {
-                        states[idx + 2] = true;
-                    }
+                Tok::DoubleStarSlashBoundary => {
+                    states[idx + 2] = true;
                 }
-                Tok::Question | Tok::Lit(_) => {}
+                Tok::DoubleStarSlashMid | Tok::Question | Tok::Lit(_) => {}
             }
         }
     };
@@ -375,7 +439,7 @@ fn glob_match_bytes(text: &[u8], pat: &[u8]) -> bool {
     cur[0] = true;
     apply_epsilons(&mut cur);
 
-    for &b in text {
+    for ch in text.chars() {
         next.fill(false);
         for idx in 0..m {
             if !cur[idx] {
@@ -385,18 +449,32 @@ fn glob_match_bytes(text: &[u8], pat: &[u8]) -> bool {
                 Tok::DoubleStar => {
                     next[idx] = true;
                 }
+                Tok::DoubleStarSlashBoundary => {
+                    if ch == '/' {
+                        next[idx] = true;
+                    } else {
+                        next[idx + 1] = true;
+                    }
+                }
+                Tok::DoubleStarSlashMid => {
+                    if ch == '/' {
+                        next[idx - 1] = true;
+                    } else {
+                        next[idx] = true;
+                    }
+                }
                 Tok::SingleStar => {
-                    if b != b'/' {
+                    if ch != '/' {
                         next[idx] = true;
                     }
                 }
                 Tok::Question => {
-                    if b != b'/' {
+                    if ch != '/' {
                         next[idx + 1] = true;
                     }
                 }
                 Tok::Lit(expected) => {
-                    if b == expected {
+                    if ch == expected {
                         next[idx + 1] = true;
                     }
                 }
@@ -453,5 +531,72 @@ mod tests {
                 r"C:\work\repo"
             ));
         }
+    }
+
+    #[test]
+    fn blocks_control_chars_active_dos_devices_and_dot_space_segments() {
+        for bad in [
+            "C:\\work\\a\r\nb.txt",
+            "C:\\work\\tab\tfile.txt",
+            "C:\\work\\ctrl\x07.txt",
+            r"C:\work\CONIN$",
+            r"C:\work\conout$.txt",
+            "C:\\work\\COM\u{00b9}.txt",
+            "C:\\work\\COM\u{00b2}",
+            "C:\\work\\COM\u{00b3}.bin",
+            "C:\\work\\LPT\u{00b9}.dat",
+            "C:\\work\\LPT\u{00b2}",
+            "C:\\work\\LPT\u{00b3}.log",
+            r"C:\work\CON .txt",
+            r"C:\work\NUL .txt",
+            r"C:\work\.. \secret",
+            r"C:\work\.. .\secret",
+            r"C:\work\. .\secret",
+            r"C:\work\   \secret",
+            r"C:\work\...\secret",
+        ] {
+            assert!(
+                validate_safe_windows_path(bad).is_err(),
+                "expected '{bad:?}' to fail validate_safe_windows_path"
+            );
+            assert!(
+                normalize_windows_lexical_path(bad).is_err(),
+                "expected '{bad:?}' to fail normalize_windows_lexical_path"
+            );
+        }
+        assert_eq!(
+            normalize_windows_lexical_path(r"C:\Work\file.txt. . ").unwrap(),
+            r"C:\Work\file.txt"
+        );
+    }
+
+    #[test]
+    fn glob_segment_exact_double_star_unicode_question_and_trailing_double_star() {
+        // S2A-H2: segment-exact `**/` prevents substring prefix erasure.
+        assert!(!path_matches_glob(
+            "/workspace/nonpublic/secret.txt",
+            "/workspace/**/public/**"
+        ));
+        assert!(!path_matches_glob("work/notsecrets/key", "**/secrets/**"));
+        assert!(path_matches_glob(
+            "/workspace/public/file.txt",
+            "/workspace/**/public/**"
+        ));
+        assert!(path_matches_glob(
+            "/workspace/a/b/public/file.txt",
+            "/workspace/**/public/**"
+        ));
+        assert!(path_matches_glob("secrets/key", "**/secrets/**"));
+
+        // S2A-L1: Unicode scalar `?` matching.
+        assert!(path_matches_glob("caf\u{00e9}.txt", "caf?.txt"));
+        assert!(!path_matches_glob("caf\u{00e9}\u{00e9}.txt", "caf?.txt"));
+
+        // S2B-M3: trailing `/**` matches exact stripped prefix without trailing slash.
+        assert!(path_matches_glob("/v1/admin", "/v1/admin/**"));
+        assert!(path_matches_glob("/v1/admin/", "/v1/admin/**"));
+        assert!(path_matches_glob("/v1/admin/users/42", "/v1/admin/**"));
+        assert!(!path_matches_glob("/v1/administrator", "/v1/admin/**"));
+        assert!(path_matches_glob("workspace/secrets", "**/secrets/**"));
     }
 }

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use serde::{Deserialize, Serialize};
 use wardline_core::Decision;
 
@@ -104,7 +106,7 @@ pub fn remediation_for_rule(rule_id: &str) -> Option<String> {
         | "approvals.require_for.exec"
         | "approvals.require_for.http"
         | "approvals.require_on_network_post" => {
-            "Inspect pending tickets with 'wardline approval list' and approve the exact digest with 'wardline approval approve <ticket-id>'."
+            "Inspect pending tickets with 'wardline approve list' and approve the exact digest with 'wardline approve grant --ticket <ticket-id>'."
         }
         "filesystem.workspace_read"
         | "filesystem.workspace_write"
@@ -195,6 +197,17 @@ mod tests {
                     !text.contains("wardline inspect"),
                     "stale CLI reference in remediation for {rule}"
                 );
+                if rule.starts_with("approvals.") {
+                    assert!(
+                        text.contains("wardline approve list")
+                            && text.contains("wardline approve grant --ticket <ticket-id>"),
+                        "approval remediation for {rule} must match actual 'wardline approve' CLI subcommands: {text}"
+                    );
+                    assert!(
+                        !text.contains("wardline approval "),
+                        "stale 'wardline approval' reference in remediation for {rule}: {text}"
+                    );
+                }
             }
         }
     }

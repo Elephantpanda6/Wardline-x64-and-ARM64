@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use wardline_core::binary::{
     inspect_binary_bytes, inspect_binary_file, validate_binary_policy, BinaryArch, BinaryFormat,
 };
-use wardline_core::capability::{host_matches_pattern, parse_canonical_destination, NetMethod};
+use wardline_core::capability::{
+    host_matches_pattern, parse_canonical_destination, CapabilityScope, NetMethod,
+};
 use wardline_core::lolbin::{classify_executable_for_os, ExecutableRisk};
 use wardline_core::path::{
     is_host_prefix_match, is_lexical_prefix_match, normalize_host_lexical_path,
@@ -15,7 +17,7 @@ use wardline_core::path::{
     validate_safe_host_path, validate_safe_posix_path, validate_safe_windows_path,
 };
 use wardline_core::pe::{
-    inspect_pe_bytes, PeClass, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64,
+    inspect_pe_bytes, inspect_pe_file, PeClass, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64,
     IMAGE_FILE_MACHINE_ARM64EC, IMAGE_FILE_MACHINE_I386,
 };
 use wardline_core::provenance::{
@@ -57,6 +59,8 @@ fn synthetic_pe(machine: u16, is_pe32_plus: bool, dll_chars: u16) -> Vec<u8> {
     buf[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
     buf[0x80..0x84].copy_from_slice(b"PE\0\0");
     buf[0x84..0x86].copy_from_slice(&machine.to_le_bytes());
+    let opt_size: u16 = if is_pe32_plus { 240 } else { 224 };
+    buf[0x80 + 20..0x80 + 22].copy_from_slice(&opt_size.to_le_bytes());
     let opt = 0x80 + 24;
     let opt_magic: u16 = if is_pe32_plus { 0x020B } else { 0x010B };
     buf[opt..opt + 2].copy_from_slice(&opt_magic.to_le_bytes());
@@ -111,15 +115,21 @@ fn synthetic_macho64(cputype: u32, flags: u32) -> Vec<u8> {
 }
 
 fn synthetic_macho_fat(cputypes: &[u32]) -> Vec<u8> {
-    let mut buf = vec![0u8; 8 + cputypes.len() * 20];
+    let stride = 4096usize;
+    let mut buf = vec![0u8; 4096 + cputypes.len() * stride];
     buf[0..4].copy_from_slice(&[0xCA, 0xFE, 0xBA, 0xBE]);
     buf[4..8].copy_from_slice(&(cputypes.len() as u32).to_be_bytes());
     for (i, &cpu) in cputypes.iter().enumerate() {
         let off = 8 + i * 20;
+        let slice_off = 4096 + i * stride;
         buf[off..off + 4].copy_from_slice(&cpu.to_be_bytes());
-        buf[off + 8..off + 12].copy_from_slice(&4096u32.to_be_bytes());
+        buf[off + 8..off + 12].copy_from_slice(&(slice_off as u32).to_be_bytes());
         buf[off + 12..off + 16].copy_from_slice(&1024u32.to_be_bytes());
-        buf[off + 16..off + 20].copy_from_slice(&14u32.to_be_bytes());
+        buf[off + 16..off + 20].copy_from_slice(&12u32.to_be_bytes());
+
+        buf[slice_off..slice_off + 4].copy_from_slice(&[0xCF, 0xFA, 0xED, 0xFE]);
+        buf[slice_off + 4..slice_off + 8].copy_from_slice(&cpu.to_le_bytes());
+        buf[slice_off + 24..slice_off + 28].copy_from_slice(&0x0020_0000u32.to_le_bytes());
     }
     buf
 }
@@ -893,15 +903,23 @@ fn inspect_binary_bytes_parses_elf32_and_big_endian_elf64() {
 
 #[test]
 fn inspect_binary_bytes_macho_fat64_and_invalid_fat_alignment() {
-    let mut fat64 = vec![0u8; 8 + 32];
+    let mut fat64 = vec![0u8; 128];
     fat64[0..4].copy_from_slice(&[0xCA, 0xFE, 0xBA, 0xBF]); // FAT_MAGIC_64 BE
     fat64[4..8].copy_from_slice(&1u32.to_be_bytes());
     fat64[8..12].copy_from_slice(&0x0100_000Cu32.to_be_bytes()); // ARM64
+    fat64[16..24].copy_from_slice(&64u64.to_be_bytes()); // offset = 64
+    fat64[24..32].copy_from_slice(&64u64.to_be_bytes()); // size = 64
     fat64[32..36].copy_from_slice(&14u32.to_be_bytes()); // align = 14
+                                                         // Real 32-byte ARM64 Mach-O header at offset 64.
+    fat64[64..68].copy_from_slice(&[0xCF, 0xFA, 0xED, 0xFE]);
+    fat64[68..72].copy_from_slice(&0x0100_000Cu32.to_le_bytes());
+    fat64[88..92].copy_from_slice(&0x0020_0000u32.to_le_bytes()); // MH_PIE
     let info = inspect_binary_bytes(&fat64);
     assert_eq!(info.format, BinaryFormat::MachOUniversal);
     assert_eq!(info.arches, vec![BinaryArch::Arm64]);
     assert!(info.is_64bit);
+    assert!(info.has_pie_or_aslr);
+    assert!(info.has_nx_stack);
 
     // Alignment > 30 must be rejected as non-Mach-O.
     fat64[32..36].copy_from_slice(&31u32.to_be_bytes());
@@ -934,4 +952,225 @@ fn target_arch_and_os_helpers_are_consistent() {
     } else {
         assert!(host_os.is_unix());
     }
+}
+
+// =========================================================================
+// 7. Session 2 security hardening regressions (S2A / S2B)
+// =========================================================================
+
+#[test]
+fn s2a_h1_m2_windows_path_control_chars_active_dos_devices_and_dot_space_traversal() {
+    for bad in [
+        "C:\\work\\line\nbreak.txt",
+        "C:\\work\\cr\rbreak.txt",
+        "C:\\work\\ctrl\x1f.txt",
+        r"C:\work\CONIN$",
+        r"C:\work\CONOUT$.log",
+        "C:\\work\\COM\u{00b9}.txt",
+        "C:\\work\\COM\u{00b2}.txt",
+        "C:\\work\\COM\u{00b3}.txt",
+        "C:\\work\\LPT\u{00b9}.txt",
+        "C:\\work\\LPT\u{00b2}.txt",
+        "C:\\work\\LPT\u{00b3}.txt",
+        r"C:\work\CON .txt",
+        r"C:\work\NUL .txt",
+        r"C:\work\.. \secret.txt",
+        r"C:\work\.. .\secret.txt",
+        r"C:\work\. .\secret.txt",
+        r"C:\work\   \secret.txt",
+    ] {
+        assert!(
+            validate_safe_windows_path(bad).is_err(),
+            "expected '{bad:?}' to be rejected by validate_safe_windows_path"
+        );
+        assert!(
+            normalize_windows_lexical_path(bad).is_err(),
+            "expected '{bad:?}' to be rejected by normalize_windows_lexical_path"
+        );
+    }
+
+    assert_eq!(
+        normalize_windows_lexical_path(r"C:\Work\dir. . \note.txt. . ").unwrap(),
+        r"C:\Work\dir\note.txt"
+    );
+}
+
+#[test]
+fn s2a_h2_l1_s2b_m3_glob_segment_exact_double_star_unicode_and_trailing_prefix() {
+    assert!(!path_matches_glob(
+        "/workspace/nonpublic/secret.txt",
+        "/workspace/**/public/**"
+    ));
+    assert!(!path_matches_glob("work/notsecrets/key", "**/secrets/**"));
+    assert!(path_matches_glob(
+        "/workspace/public/secret.txt",
+        "/workspace/**/public/**"
+    ));
+    assert!(path_matches_glob(
+        "/workspace/a/b/public/secret.txt",
+        "/workspace/**/public/**"
+    ));
+    assert!(path_matches_glob("caf\u{00e9}.txt", "caf?.txt"));
+    assert!(path_matches_glob("/v1/admin", "/v1/admin/**"));
+    assert!(path_matches_glob("/v1/admin/", "/v1/admin/**"));
+    assert!(path_matches_glob("/v1/admin/users", "/v1/admin/**"));
+    assert!(!path_matches_glob("/v1/admin2", "/v1/admin/**"));
+}
+
+#[test]
+fn s2a_h3_lolbin_versioned_interpreters_cross_os_and_basename_hardening() {
+    for unix_bin in [
+        "/usr/bin/python3.12",
+        "python3.11",
+        "perl5.38",
+        "ruby3.2",
+        "php8.3",
+        "lua5.4",
+        "pwsh",
+        "pwsh7",
+        " /bin/bash5/ ",
+    ] {
+        assert!(
+            matches!(
+                classify_executable_for_os(unix_bin, TargetOs::Linux),
+                ExecutableRisk::LolBin(_)
+            ),
+            "expected '{unix_bin}' to be classified as Unix LolBin"
+        );
+    }
+
+    for win_bin in [
+        r"C:\Windows\System32\cmd.exe\",
+        r"C:\Windows\System32\cmd.exe::$DATA",
+        r"C:\tools\python.exe",
+        r"C:\tools\python3.12.exe",
+        r"C:\tools\sh.exe",
+        r"C:\tools\perl.exe",
+        r"C:\tools\ruby.exe",
+        r"C:\tools\php.exe",
+        r"C:\tools\lua.exe",
+        r"C:\tools\pwsh7.exe",
+    ] {
+        assert!(
+            matches!(
+                classify_executable_for_os(win_bin, TargetOs::Windows),
+                ExecutableRisk::LolBin(_)
+            ),
+            "expected '{win_bin}' to be classified as Windows LolBin"
+        );
+    }
+}
+
+#[test]
+fn s2a_h4_m3_url_canonicalization_host_matching_and_ipv6_capability_scope() {
+    let (_, ipv6_host, _, _) =
+        parse_canonical_destination("https://[0::1]/status").expect("canonical ipv6");
+    assert_eq!(ipv6_host, "::1");
+
+    for bad_url in [
+        "https://example.com/ok\r\n",
+        "https://example.com:+443/ok",
+        "https://foo:bar:443/ok",
+        "https://evil.com./ok",
+        "https://evil%2f.com/ok",
+        "https://evil\u{3002}com/ok",
+        "https://evil].com/ok",
+        "https://a..b.com/ok",
+    ] {
+        assert!(
+            parse_canonical_destination(bad_url).is_err(),
+            "expected '{bad_url:?}' to be rejected"
+        );
+    }
+
+    assert!(host_matches_pattern("evil.com.", "evil.com"));
+    assert!(host_matches_pattern("sub.evil.com.", "*.evil.com"));
+    assert!(!host_matches_pattern("evil.com..", "evil.com"));
+    assert!(!host_matches_pattern("evil%2f.com", "evil%2f.com"));
+
+    let scope: CapabilityScope = "net:GET:[2001:db8::1]:/api".parse().unwrap();
+    assert_eq!(scope.to_string(), "net:GET:[2001:db8::1]:/api");
+    assert_eq!(
+        "net:[2001:db8::1]:/api"
+            .parse::<CapabilityScope>()
+            .unwrap()
+            .to_string(),
+        "net:[2001:db8::1]:/api"
+    );
+    assert!("net:INVALID:api.github.com:/repos"
+        .parse::<CapabilityScope>()
+        .is_err());
+    assert!("net:GET,INVALID:api.github.com:/repos"
+        .parse::<CapabilityScope>()
+        .is_err());
+    assert!("net:api.github.com:".parse::<CapabilityScope>().is_err());
+    assert!("net:api.github.com:no-slash"
+        .parse::<CapabilityScope>()
+        .is_err());
+    assert!("net:bad,host:/api".parse::<CapabilityScope>().is_err());
+    assert!("net:bad/host:/api".parse::<CapabilityScope>().is_err());
+}
+
+#[test]
+fn s2a_h5_m1_pe_large_lfanew_and_macho_universal_file_verification() {
+    let dir = TempDirGuard::new("s2a-h5-m1");
+
+    // Large e_lfanew PE file past 16 KiB buffer.
+    let pe_off = 0x5000usize;
+    let mut large_pe = vec![0u8; pe_off + 256];
+    large_pe[0] = b'M';
+    large_pe[1] = b'Z';
+    large_pe[0x3C..0x40].copy_from_slice(&(pe_off as u32).to_le_bytes());
+    large_pe[pe_off..pe_off + 4].copy_from_slice(b"PE\0\0");
+    large_pe[pe_off + 4..pe_off + 6].copy_from_slice(&IMAGE_FILE_MACHINE_AMD64.to_le_bytes());
+    large_pe[pe_off + 20..pe_off + 22].copy_from_slice(&240u16.to_le_bytes());
+    let opt = pe_off + 24;
+    large_pe[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
+    large_pe[opt + 68..opt + 70].copy_from_slice(&3u16.to_le_bytes());
+    large_pe[opt + 70..opt + 72].copy_from_slice(&0x0140u16.to_le_bytes());
+
+    let pe_file = dir.path.join("large_lfanew.exe");
+    fs::write(&pe_file, &large_pe).expect("write large lfanew pe");
+
+    let pe_info = inspect_pe_file(&pe_file).expect("inspect_pe_file large lfanew");
+    assert_eq!(pe_info.class, PeClass::Amd64);
+    assert!(pe_info.has_aslr);
+    assert!(pe_info.has_dep_nx);
+
+    let bin_info = inspect_binary_file(&pe_file).expect("inspect_binary_file large lfanew");
+    assert_eq!(bin_info.format, BinaryFormat::Pe);
+    assert_eq!(bin_info.arches, vec![BinaryArch::X64]);
+    assert!(bin_info.has_pie_or_aslr);
+    assert!(bin_info.has_nx_stack);
+
+    // Universal Mach-O on disk with slice past 16 KiB and mismatched cputype rejected.
+    let mut spoofed_fat = vec![0u8; 0x6400];
+    spoofed_fat[0..4].copy_from_slice(&[0xCA, 0xFE, 0xBA, 0xBE]);
+    spoofed_fat[4..8].copy_from_slice(&1u32.to_be_bytes());
+    spoofed_fat[8..12].copy_from_slice(&0x0100_000Cu32.to_be_bytes()); // claims ARM64
+    spoofed_fat[16..20].copy_from_slice(&0x6000u32.to_be_bytes()); // offset 24 KiB
+    spoofed_fat[20..24].copy_from_slice(&1024u32.to_be_bytes());
+    spoofed_fat[24..28].copy_from_slice(&12u32.to_be_bytes());
+    // Actual slice at 0x6000 is X64 (mismatch!).
+    spoofed_fat[0x6000..0x6004].copy_from_slice(&[0xCF, 0xFA, 0xED, 0xFE]);
+    spoofed_fat[0x6004..0x6008].copy_from_slice(&0x0100_0007u32.to_le_bytes());
+    spoofed_fat[0x6018..0x601C].copy_from_slice(&0x0020_0000u32.to_le_bytes());
+
+    let fat_file = dir.path.join("spoofed_universal.macho");
+    fs::write(&fat_file, &spoofed_fat).expect("write spoofed universal");
+    assert_eq!(
+        inspect_binary_file(&fat_file)
+            .expect("inspect spoofed fat")
+            .format,
+        BinaryFormat::ScriptOrRaw
+    );
+
+    // Fix inner slice cputype to ARM64 -> accepted via seek past 16 KiB.
+    spoofed_fat[0x6004..0x6008].copy_from_slice(&0x0100_000Cu32.to_le_bytes());
+    fs::write(&fat_file, &spoofed_fat).expect("write valid universal");
+    let valid_fat = inspect_binary_file(&fat_file).expect("inspect valid fat");
+    assert_eq!(valid_fat.format, BinaryFormat::MachOUniversal);
+    assert_eq!(valid_fat.arches, vec![BinaryArch::Arm64]);
+    assert!(valid_fat.has_pie_or_aslr);
+    assert!(valid_fat.has_nx_stack);
 }

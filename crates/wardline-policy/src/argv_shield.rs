@@ -9,11 +9,15 @@ pub struct UnwrappedCommand {
     pub executable: String,
     pub args: Vec<String>,
     pub wrapper_chain: Vec<String>,
+    pub wrapper_paths: Vec<String>,
 }
 
 pub fn normalize_bin_stem(raw: &str) -> String {
     let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
-    let lower = base.trim().to_ascii_lowercase();
+    let lower = base
+        .trim()
+        .trim_end_matches(['.', ' '])
+        .to_ascii_lowercase();
     for ext in [".exe", ".cmd", ".bat", ".com"] {
         if let Some(stripped) = lower.strip_suffix(ext) {
             return stripped.to_string();
@@ -22,8 +26,9 @@ pub fn normalize_bin_stem(raw: &str) -> String {
     lower
 }
 
-/// Version-tolerant basename matcher (e.g. `python3.12` or `python3` matches `python`),
-/// rejecting unrelated prefix collisions (e.g. `pythonista` or `shred`).
+/// Version-tolerant basename matcher (e.g. `python3.12`, `python3`, or PEP 703 `python3.13t`
+/// matches `python`), rejecting unrelated prefix or suffix collisions (e.g. `pythonista`,
+/// `shred`, `git-1evil`, `git.0shell`).
 pub fn bin_matches(candidate: &str, canonical: &str) -> bool {
     let cand = normalize_bin_stem(candidate);
     let canon = normalize_bin_stem(canonical);
@@ -33,16 +38,32 @@ pub fn bin_matches(candidate: &str, canonical: &str) -> bool {
     if cand == canon {
         return true;
     }
+    let allow_free_threaded_t = matches!(
+        canon.as_str(),
+        "python" | "python3" | "pythonw" | "pythonw3"
+    );
     if let Some(rest) = cand.strip_prefix(&canon) {
+        if allow_free_threaded_t && canon.ends_with(|c: char| c.is_ascii_digit()) && rest == "t" {
+            return true;
+        }
         if let Some(first) = rest.chars().next() {
-            if first.is_ascii_digit() {
-                return rest
-                    .chars()
-                    .all(|c| c.is_ascii_digit() || c == '.' || c == '-');
-            }
-            if (first == '-' || first == '.') && rest.len() > 1 {
-                let tail = &rest[1..];
-                return tail.chars().next().is_some_and(|c| c.is_ascii_digit());
+            let tail_opt = if first.is_ascii_digit() {
+                Some(rest)
+            } else if (first == '-' || first == '.') && rest.len() > 1 {
+                Some(&rest[1..])
+            } else {
+                None
+            };
+            if let Some(raw_tail) = tail_opt {
+                let tail = if allow_free_threaded_t {
+                    raw_tail.strip_suffix('t').unwrap_or(raw_tail)
+                } else {
+                    raw_tail
+                };
+                return tail.chars().next().is_some_and(|c| c.is_ascii_digit())
+                    && tail
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || c == '.' || c == '-');
             }
         }
     }
@@ -51,6 +72,20 @@ pub fn bin_matches(candidate: &str, canonical: &str) -> bool {
 
 fn is_env_assignment(tok: &str) -> bool {
     !tok.starts_with('-') && tok.contains('=') && !tok.starts_with('=')
+}
+
+/// Strict POSIX identifier `KEY=VALUE` matcher for `sudo` (rejects path separators or invalid keys
+/// like `./evil=1` or `C:\evil\a=b` so paths containing `=` are never skipped as env vars).
+fn is_posix_env_assignment(tok: &str) -> bool {
+    let Some((key, _)) = tok.split_once('=') else {
+        return false;
+    };
+    let mut chars = key.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn is_dangerous_env_key(key: &str) -> bool {
@@ -92,7 +127,7 @@ fn is_dangerous_env_key(key: &str) -> bool {
 }
 
 fn is_known_wrapper(exe: &str) -> bool {
-    if bin_matches(exe, "busybox") {
+    if bin_matches(exe, "busybox") || bin_matches(exe, "toybox") {
         return true;
     }
     matches!(
@@ -105,6 +140,9 @@ fn is_known_wrapper(exe: &str) -> bool {
             | "sudo"
             | "doas"
             | "busybox"
+            | "toybox"
+            | "command"
+            | "chroot"
             | "ionice"
             | "taskset"
             | "chrt"
@@ -217,6 +255,7 @@ pub fn unwrap_command(executable: &str, args: &[String]) -> Result<UnwrappedComm
     let mut cur_exe = executable.to_string();
     let mut cur_args: Vec<String> = args.to_vec();
     let mut chain = Vec::new();
+    let mut wrapper_paths = Vec::new();
 
     for step in 0..=MAX_WRAPPER_UNWRAP_DEPTH {
         if !is_known_wrapper(&cur_exe) {
@@ -304,6 +343,7 @@ pub fn unwrap_command(executable: &str, args: &[String]) -> Result<UnwrappedComm
                 break;
             };
             chain.push(stem);
+            wrapper_paths.push(cur_exe);
             cur_exe = cur_args[idx].clone();
             cur_args = cur_args[idx + 1..].to_vec();
             continue;
@@ -342,6 +382,7 @@ pub fn unwrap_command(executable: &str, args: &[String]) -> Result<UnwrappedComm
             // Skip duration token (e.g., "10", "5s") before target command.
             if i + 1 < cur_args.len() {
                 chain.push(stem);
+                wrapper_paths.push(cur_exe);
                 cur_exe = cur_args[i + 1].clone();
                 cur_args = cur_args[i + 2..].to_vec();
                 continue;
@@ -373,6 +414,7 @@ pub fn unwrap_command(executable: &str, args: &[String]) -> Result<UnwrappedComm
             }
             if i < cur_args.len() {
                 chain.push(stem);
+                wrapper_paths.push(cur_exe);
                 cur_exe = cur_args[i].clone();
                 cur_args = cur_args[i + 1..].to_vec();
                 continue;
@@ -393,6 +435,7 @@ pub fn unwrap_command(executable: &str, args: &[String]) -> Result<UnwrappedComm
             }
             if i < cur_args.len() {
                 chain.push(stem);
+                wrapper_paths.push(cur_exe);
                 cur_exe = cur_args[i].clone();
                 cur_args = cur_args[i + 1..].to_vec();
                 continue;
@@ -425,6 +468,7 @@ pub fn unwrap_command(executable: &str, args: &[String]) -> Result<UnwrappedComm
             }
             if i < cur_args.len() {
                 chain.push(stem);
+                wrapper_paths.push(cur_exe);
                 cur_exe = cur_args[i].clone();
                 cur_args = cur_args[i + 1..].to_vec();
                 continue;
@@ -432,7 +476,7 @@ pub fn unwrap_command(executable: &str, args: &[String]) -> Result<UnwrappedComm
             break;
         }
 
-        if stem == "sudo" || stem == "doas" {
+        if stem == "sudo" {
             let mut i = 0usize;
             while i < cur_args.len() {
                 let a = cur_args[i].as_str();
@@ -440,13 +484,14 @@ pub fn unwrap_command(executable: &str, args: &[String]) -> Result<UnwrappedComm
                     i += 1;
                     while i < cur_args.len() {
                         let tok = cur_args[i].as_str();
-                        if is_env_assignment(tok) {
-                            let key = tok.split_once('=').map(|(k, _)| k).unwrap_or("");
-                            if is_dangerous_env_key(key) {
+                        if let Some((key, _)) = tok.split_once('=') {
+                            if !key.contains(['/', '\\']) && is_dangerous_env_key(key) {
                                 return Err(format!(
-                                    "wrapper '{stem}' assignment to dangerous variable '{key}' is blocked by argv shield"
+                                    "wrapper 'sudo' assignment to dangerous variable '{key}' is blocked by argv shield"
                                 ));
                             }
+                        }
+                        if is_posix_env_assignment(tok) {
                             i += 1;
                         } else {
                             break;
@@ -456,7 +501,7 @@ pub fn unwrap_command(executable: &str, args: &[String]) -> Result<UnwrappedComm
                 }
                 if a.starts_with("--") {
                     i = parse_long_option(
-                        &stem,
+                        "sudo",
                         &cur_args,
                         i,
                         &[
@@ -490,7 +535,7 @@ pub fn unwrap_command(executable: &str, args: &[String]) -> Result<UnwrappedComm
                     )?;
                 } else if a.starts_with('-') {
                     i = parse_short_cluster(
-                        &stem,
+                        "sudo",
                         &cur_args,
                         i,
                         &['A', 'b', 'B', 'H', 'k', 'K', 'n', 'P', 'S', 'v', 'L'],
@@ -499,20 +544,60 @@ pub fn unwrap_command(executable: &str, args: &[String]) -> Result<UnwrappedComm
                         ],
                         &['s', 'i', 'E'],
                     )?;
-                } else if is_env_assignment(a) {
-                    let key = a.split_once('=').map(|(k, _)| k).unwrap_or("");
-                    if is_dangerous_env_key(key) {
+                } else if let Some((key, _)) = a.split_once('=') {
+                    if !key.contains(['/', '\\']) && is_dangerous_env_key(key) {
                         return Err(format!(
-                            "wrapper '{stem}' assignment to dangerous variable '{key}' is blocked by argv shield"
+                            "wrapper 'sudo' assignment to dangerous variable '{key}' is blocked by argv shield"
                         ));
                     }
-                    i += 1;
+                    if is_posix_env_assignment(a) {
+                        i += 1;
+                    } else {
+                        break;
+                    }
                 } else {
                     break;
                 }
             }
             if i < cur_args.len() {
                 chain.push(stem);
+                wrapper_paths.push(cur_exe);
+                cur_exe = cur_args[i].clone();
+                cur_args = cur_args[i + 1..].to_vec();
+                continue;
+            }
+            break;
+        }
+
+        if stem == "doas" {
+            let mut i = 0usize;
+            while i < cur_args.len() {
+                let a = cur_args[i].as_str();
+                if a == "--" {
+                    i += 1;
+                    break;
+                }
+                if a.starts_with("--") {
+                    return Err(format!(
+                        "wrapper 'doas' unrecognized long flag '{a}'; denied fail-closed"
+                    ));
+                }
+                if a.starts_with('-') {
+                    i = parse_short_cluster(
+                        "doas",
+                        &cur_args,
+                        i,
+                        &['L', 'n'],
+                        &['C', 'u'],
+                        &['s'],
+                    )?;
+                } else {
+                    break;
+                }
+            }
+            if i < cur_args.len() {
+                chain.push(stem);
+                wrapper_paths.push(cur_exe);
                 cur_exe = cur_args[i].clone();
                 cur_args = cur_args[i + 1..].to_vec();
                 continue;
@@ -529,10 +614,96 @@ pub fn unwrap_command(executable: &str, args: &[String]) -> Result<UnwrappedComm
                     "wrapper 'busybox' unrecognized flag '{first}' before applet; denied fail-closed"
                 ));
             }
+            let next_exe = first.clone();
             chain.push(stem);
-            cur_exe = first.clone();
+            wrapper_paths.push(cur_exe);
+            cur_exe = next_exe;
             cur_args = cur_args[1..].to_vec();
             continue;
+        }
+
+        if bin_matches(&cur_exe, "toybox") {
+            let Some(first) = cur_args.first() else {
+                return Err("wrapper 'toybox' missing applet operand; denied fail-closed".into());
+            };
+            if first.starts_with('-') {
+                return Err(format!(
+                    "wrapper 'toybox' unrecognized flag '{first}' before applet; denied fail-closed"
+                ));
+            }
+            let next_exe = first.clone();
+            chain.push(stem);
+            wrapper_paths.push(cur_exe);
+            cur_exe = next_exe;
+            cur_args = cur_args[1..].to_vec();
+            continue;
+        }
+
+        if stem == "command" {
+            let mut i = 0usize;
+            while i < cur_args.len() {
+                let a = cur_args[i].as_str();
+                if a == "--" {
+                    i += 1;
+                    break;
+                }
+                if a.starts_with("--") {
+                    return Err(format!(
+                        "wrapper 'command' unrecognized long flag '{a}'; denied fail-closed"
+                    ));
+                }
+                if a.starts_with('-') {
+                    i = parse_short_cluster("command", &cur_args, i, &['p'], &[], &[])?;
+                } else {
+                    break;
+                }
+            }
+            if i < cur_args.len() {
+                chain.push(stem);
+                wrapper_paths.push(cur_exe);
+                cur_exe = cur_args[i].clone();
+                cur_args = cur_args[i + 1..].to_vec();
+                continue;
+            }
+            break;
+        }
+
+        if stem == "chroot" {
+            let mut i = 0usize;
+            while i < cur_args.len() {
+                let a = cur_args[i].as_str();
+                if a == "--" {
+                    i += 1;
+                    break;
+                }
+                if a.starts_with("--") {
+                    i = parse_long_option(
+                        "chroot",
+                        &cur_args,
+                        i,
+                        &["--skip-chdir"],
+                        &["--userspec", "--groups"],
+                        &[],
+                    )?;
+                } else if a.starts_with('-') {
+                    i = parse_short_cluster("chroot", &cur_args, i, &[], &[], &[])?;
+                } else {
+                    break;
+                }
+            }
+            // Skip <newroot> operand at `i`; target command is at `i + 1`.
+            // Omitting <cmd> makes GNU chroot implicitly spawn `${SHELL:-/bin/sh} -i`.
+            if i + 1 < cur_args.len() {
+                chain.push(stem);
+                wrapper_paths.push(cur_exe);
+                cur_exe = cur_args[i + 1].clone();
+                cur_args = cur_args[i + 2..].to_vec();
+                continue;
+            }
+            return Err(
+                "wrapper 'chroot' without target command implicitly spawns /bin/sh (blocked fail-closed)"
+                    .into(),
+            );
         }
 
         if stem == "ionice" {
@@ -567,6 +738,7 @@ pub fn unwrap_command(executable: &str, args: &[String]) -> Result<UnwrappedComm
             }
             if i < cur_args.len() {
                 chain.push(stem);
+                wrapper_paths.push(cur_exe);
                 cur_exe = cur_args[i].clone();
                 cur_args = cur_args[i + 1..].to_vec();
                 continue;
@@ -600,6 +772,7 @@ pub fn unwrap_command(executable: &str, args: &[String]) -> Result<UnwrappedComm
             // Skip CPU mask token before target command.
             if i + 1 < cur_args.len() {
                 chain.push(stem);
+                wrapper_paths.push(cur_exe);
                 cur_exe = cur_args[i + 1].clone();
                 cur_args = cur_args[i + 2..].to_vec();
                 continue;
@@ -649,6 +822,7 @@ pub fn unwrap_command(executable: &str, args: &[String]) -> Result<UnwrappedComm
             // Skip priority token before target command.
             if i + 1 < cur_args.len() {
                 chain.push(stem);
+                wrapper_paths.push(cur_exe);
                 cur_exe = cur_args[i + 1].clone();
                 cur_args = cur_args[i + 2..].to_vec();
                 continue;
@@ -736,6 +910,7 @@ pub fn unwrap_command(executable: &str, args: &[String]) -> Result<UnwrappedComm
                 }
                 if cmd_idx < cur_args.len() {
                     chain.push(stem);
+                    wrapper_paths.push(cur_exe);
                     cur_exe = cur_args[cmd_idx].clone();
                     cur_args = cur_args[cmd_idx + 1..].to_vec();
                     continue;
@@ -776,6 +951,7 @@ pub fn unwrap_command(executable: &str, args: &[String]) -> Result<UnwrappedComm
             }
             if i < cur_args.len() {
                 chain.push(stem);
+                wrapper_paths.push(cur_exe);
                 cur_exe = cur_args[i].clone();
                 cur_args = cur_args[i + 1..].to_vec();
                 continue;
@@ -808,6 +984,7 @@ pub fn unwrap_command(executable: &str, args: &[String]) -> Result<UnwrappedComm
             }
             if i < cur_args.len() {
                 chain.push(stem);
+                wrapper_paths.push(cur_exe);
                 cur_exe = cur_args[i].clone();
                 cur_args = cur_args[i + 1..].to_vec();
                 continue;
@@ -832,6 +1009,36 @@ pub fn unwrap_command(executable: &str, args: &[String]) -> Result<UnwrappedComm
             ];
             const SETARCH_SHORT_NO_ARG: &[char] =
                 &['v', 'R', 'F', 'Z', 'L', 'B', 'I', 'T', 'X', '3', 'u'];
+            const SETARCH_KNOWN_ARCHES: &[&str] = &[
+                "x86_64",
+                "i386",
+                "i486",
+                "i586",
+                "i686",
+                "linux32",
+                "linux64",
+                "uname26",
+                "aarch64",
+                "arm64",
+                "arm",
+                "armv7l",
+                "armv8l",
+                "ppc",
+                "ppc64",
+                "ppc64le",
+                "s390",
+                "s390x",
+                "riscv64",
+                "sparc",
+                "sparc64",
+                "mips",
+                "mips64",
+                "alpha",
+                "ia64",
+                "parisc",
+                "parisc64",
+                "loongarch64",
+            ];
             let mut i = 0usize;
             let mut saw_double_dash = false;
             while i < cur_args.len() {
@@ -850,8 +1057,9 @@ pub fn unwrap_command(executable: &str, args: &[String]) -> Result<UnwrappedComm
                 }
             }
             if stem == "setarch" {
-                // Skip architecture token, then allow post-arch flags if `--` was not seen.
-                if i < cur_args.len() {
+                // Only advance past the architecture operand if it matches a known util-linux arch;
+                // otherwise `setarch -R <cmd>` omits arch and <cmd> starts directly at `i`.
+                if i < cur_args.len() && SETARCH_KNOWN_ARCHES.contains(&cur_args[i].as_str()) {
                     i += 1;
                 }
                 while !saw_double_dash && i < cur_args.len() {
@@ -878,14 +1086,43 @@ pub fn unwrap_command(executable: &str, args: &[String]) -> Result<UnwrappedComm
             }
             if i < cur_args.len() {
                 chain.push(stem);
+                wrapper_paths.push(cur_exe);
                 cur_exe = cur_args[i].clone();
                 cur_args = cur_args[i + 1..].to_vec();
                 continue;
             }
-            break;
+            return Err(
+                "setarch/linux32/linux64 without command implicitly spawns /bin/sh (blocked fail-closed)"
+                    .into(),
+            );
         }
 
         if stem == "prlimit" {
+            // In util-linux prlimit, all 16 long and 17 short resource flags are GNU getopt
+            // `optional_argument`: values may ONLY be attached inline (`--nofile=1024`, `-n1024`)
+            // and NEVER consume `cur_args[i + 1]`. Only `--pid`/`-p` and `--output`/`-o` take a
+            // separate required argument.
+            const PRLIMIT_LONG_OPT_ARG: &[&str] = &[
+                "--as",
+                "--core",
+                "--cpu",
+                "--data",
+                "--fsize",
+                "--locks",
+                "--memlock",
+                "--msgqueue",
+                "--nice",
+                "--nofile",
+                "--nproc",
+                "--rss",
+                "--rtprio",
+                "--rttime",
+                "--sigpending",
+                "--stack",
+            ];
+            const PRLIMIT_SHORT_OPT_ARG: &[char] = &[
+                'c', 'd', 'e', 'f', 'i', 'l', 'm', 'n', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y',
+            ];
             let mut i = 0usize;
             while i < cur_args.len() {
                 let a = cur_args[i].as_str();
@@ -894,51 +1131,34 @@ pub fn unwrap_command(executable: &str, args: &[String]) -> Result<UnwrappedComm
                     break;
                 }
                 if a.starts_with("--") {
-                    i = parse_long_option(
-                        "prlimit",
-                        &cur_args,
-                        i,
-                        &["--noheadings", "--raw", "--verbose"],
-                        &[
-                            "--as",
-                            "--core",
-                            "--cpu",
-                            "--data",
-                            "--fsize",
-                            "--locks",
-                            "--memlock",
-                            "--msgqueue",
-                            "--nice",
-                            "--nofile",
-                            "--nproc",
-                            "--rss",
-                            "--rtprio",
-                            "--rttime",
-                            "--sigpending",
-                            "--stack",
-                            "--pid",
-                            "--output",
-                        ],
-                        &[],
-                    )?;
-                } else if a.starts_with('-') {
-                    i = parse_short_cluster(
-                        "prlimit",
-                        &cur_args,
-                        i,
-                        &[],
-                        &[
-                            'c', 'd', 'e', 'f', 'i', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't',
-                            'u', 'v', 'w', 'x', 'y',
-                        ],
-                        &[],
-                    )?;
+                    let opt_name = a.split_once('=').map(|(n, _)| n).unwrap_or(a);
+                    if PRLIMIT_LONG_OPT_ARG.contains(&opt_name) {
+                        i += 1;
+                    } else {
+                        i = parse_long_option(
+                            "prlimit",
+                            &cur_args,
+                            i,
+                            &["--noheadings", "--raw", "--verbose"],
+                            &["--pid", "--output"],
+                            &[],
+                        )?;
+                    }
+                } else if let Some(body) = a.strip_prefix('-') {
+                    if let Some(first) = body.chars().next() {
+                        if PRLIMIT_SHORT_OPT_ARG.contains(&first) {
+                            i += 1;
+                            continue;
+                        }
+                    }
+                    i = parse_short_cluster("prlimit", &cur_args, i, &[], &['o', 'p'], &[])?;
                 } else {
                     break;
                 }
             }
             if i < cur_args.len() {
                 chain.push(stem);
+                wrapper_paths.push(cur_exe);
                 cur_exe = cur_args[i].clone();
                 cur_args = cur_args[i + 1..].to_vec();
                 continue;
@@ -953,6 +1173,7 @@ pub fn unwrap_command(executable: &str, args: &[String]) -> Result<UnwrappedComm
         executable: cur_exe,
         args: cur_args,
         wrapper_chain: chain,
+        wrapper_paths,
     })
 }
 
@@ -976,8 +1197,8 @@ fn is_shell_binary(exe: &str) -> bool {
 
 fn is_interpreter_binary(exe: &str) -> bool {
     const INTERPS: &[&str] = &[
-        "python", "python2", "python3", "perl", "ruby", "node", "nodejs", "lua", "luajit", "php",
-        "bun", "deno",
+        "py", "python", "python2", "python3", "pythonw", "pythonw3", "pypy", "pypy3", "perl",
+        "ruby", "node", "nodejs", "lua", "luajit", "php", "bun", "deno",
     ];
     INTERPS.iter().any(|s| bin_matches(exe, s))
 }
@@ -987,8 +1208,71 @@ fn is_awk_binary(exe: &str) -> bool {
     AWKS.iter().any(|a| bin_matches(exe, a))
 }
 
-fn is_shell_inline_flag(arg: &str) -> bool {
+/// Detects whitespace-tolerant `system\s*\(` calls in a lowercased AWK program string.
+fn has_awk_system_call(lower: &str) -> bool {
+    let mut rest = lower;
+    while let Some(pos) = rest.find("system") {
+        let after = &rest[pos + "system".len()..];
+        if after.trim_start().starts_with('(') {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+fn is_shell_inline_flag(stem: &str, arg: &str) -> bool {
     let al = arg.to_ascii_lowercase();
+    if (stem == "cmd" || bin_matches(stem, "cmd"))
+        && (al.starts_with("/c") || al.starts_with("/k") || al.starts_with("/r"))
+    {
+        return true;
+    }
+    if bin_matches(stem, "powershell") || bin_matches(stem, "pwsh") {
+        let rest = al.strip_prefix('-').or_else(|| al.strip_prefix('/'));
+        if let Some(rest) = rest {
+            let key = rest.split_once(':').map(|(k, _)| k).unwrap_or(rest);
+            if matches!(
+                key,
+                "c" | "co"
+                    | "com"
+                    | "comm"
+                    | "comma"
+                    | "comman"
+                    | "command"
+                    | "e"
+                    | "ec"
+                    | "en"
+                    | "enc"
+                    | "enco"
+                    | "encod"
+                    | "encode"
+                    | "encoded"
+                    | "encodedc"
+                    | "encodedco"
+                    | "encodedcom"
+                    | "encodedcomm"
+                    | "encodedcomma"
+                    | "encodedcomman"
+                    | "encodedcommand"
+                    | "f"
+                    | "fi"
+                    | "fil"
+                    | "file"
+            ) {
+                return true;
+            }
+        }
+    }
+    if bin_matches(stem, "fish")
+        && (matches!(
+            al.as_str(),
+            "--command" | "--init-command" | "--interactive"
+        ) || al.starts_with("--command=")
+            || al.starts_with("--init-command="))
+    {
+        return true;
+    }
     let short_cluster = al.starts_with('-') && !al.starts_with("--") && al.len() > 1;
     let short_has_bad = short_cluster
         && al[1..]
@@ -998,6 +1282,7 @@ fn is_shell_inline_flag(arg: &str) -> bool {
         al.as_str(),
         "-c" | "/c"
             | "/k"
+            | "/r"
             | "-command"
             | "-encodedcommand"
             | "-enc"
@@ -1015,26 +1300,61 @@ fn is_shell_inline_flag(arg: &str) -> bool {
 fn is_interpreter_inline_flag(
     exe: &str,
     arg: &str,
-    is_first_after_interp: bool,
+    is_first_non_flag: bool,
     secondary_scan: bool,
 ) -> bool {
-    let is_python =
-        bin_matches(exe, "python") || bin_matches(exe, "python3") || bin_matches(exe, "python2");
+    if arg == "-" {
+        return true;
+    }
+    let is_python = bin_matches(exe, "py")
+        || bin_matches(exe, "python")
+        || bin_matches(exe, "python3")
+        || bin_matches(exe, "python2")
+        || bin_matches(exe, "pythonw")
+        || bin_matches(exe, "pythonw3")
+        || bin_matches(exe, "pypy")
+        || bin_matches(exe, "pypy3");
     let is_node = bin_matches(exe, "node") || bin_matches(exe, "nodejs");
     let is_deno_or_bun = bin_matches(exe, "deno") || bin_matches(exe, "bun");
-    if is_first_after_interp && is_deno_or_bun && arg.eq_ignore_ascii_case("eval") {
+    let is_php = bin_matches(exe, "php");
+    let is_perl = bin_matches(exe, "perl");
+    let is_lua = bin_matches(exe, "lua") || bin_matches(exe, "luajit");
+    if is_first_non_flag
+        && is_deno_or_bun
+        && (arg.eq_ignore_ascii_case("eval") || arg.eq_ignore_ascii_case("repl"))
+    {
         return true;
     }
     let al = arg.to_ascii_lowercase();
     if matches!(
         al.as_str(),
-        "-c" | "-e" | "-p" | "-r" | "-x" | "-i" | "--eval" | "--interactive" | "--print"
-    ) || (is_node && (arg == "-P" || al == "--print"))
+        "-c" | "-e"
+            | "-p"
+            | "-r"
+            | "-x"
+            | "-i"
+            | "--eval"
+            | "--interactive"
+            | "--print"
+            | "--require"
+            | "--import"
+            | "--loader"
+            | "--experimental-loader"
+            | "--preload"
+            | "--run"
+            | "--input-type"
+    ) || (is_node && arg == "-P")
         || al.starts_with("-c=")
         || al.starts_with("-e=")
         || al.starts_with("-p=")
         || al.starts_with("--eval=")
         || al.starts_with("--print=")
+        || al.starts_with("--require=")
+        || al.starts_with("--import=")
+        || al.starts_with("--loader=")
+        || al.starts_with("--experimental-loader=")
+        || al.starts_with("--preload=")
+        || al.starts_with("--run=")
         || al.starts_with("--input-type=")
         || ((is_python || secondary_scan) && (al == "-m" || al.starts_with("-m=")))
     {
@@ -1044,7 +1364,10 @@ fn is_interpreter_inline_flag(
         for ch in arg[1..].chars() {
             let bad = matches!(ch, 'c' | 'e' | 'E' | 'p' | 'r' | 'R' | 'x' | 'i')
                 || (is_node && ch == 'P')
-                || (is_python && ch == 'm');
+                || (is_python && ch == 'm')
+                || (is_php && matches!(ch, 'B' | 'a' | 'd'))
+                || (is_perl && matches!(ch, 'M' | 'm'))
+                || (is_lua && ch == 'l');
             if bad {
                 return true;
             }
@@ -1094,17 +1417,17 @@ pub fn inspect_argv(
             }
             if !saw_double_dash {
                 let al = arg.to_ascii_lowercase();
-                if is_shell_inline_flag(arg) {
+                if is_shell_inline_flag(&stem, arg) {
                     return Err((
                         format!("shell '{stem}' inline/startup/interactive flag '{arg}' blocked by argv shield"),
                         "Set [execution].allow_inline_shell = true only if inline shell evaluation is strictly intended.".into(),
                     ));
                 }
+                if matches!(al.as_str(), "-o" | "+o") {
+                    i += 2;
+                    continue;
+                }
                 if al.starts_with('-') || (stem == "cmd" && al.starts_with('/')) {
-                    if matches!(al.as_str(), "-o" | "+o") {
-                        i += 2;
-                        continue;
-                    }
                     i += 1;
                     continue;
                 }
@@ -1120,17 +1443,22 @@ pub fn inspect_argv(
     }
 
     if is_interpreter_binary(exe) {
-        for (idx, arg) in cmd.args.iter().enumerate() {
+        let mut seen_non_flag = false;
+        for arg in &cmd.args {
             if arg == "--" {
                 break;
             }
-            if is_interpreter_inline_flag(exe, arg, idx == 0, false) {
+            let is_first_non_flag = !seen_non_flag && !arg.starts_with('-');
+            if is_interpreter_inline_flag(exe, arg, is_first_non_flag, false) {
                 return Err((
                     format!(
                         "interpreter '{stem}' inline-execution flag '{arg}' blocked by argv shield"
                     ),
                     "Invoke an audited script path instead of inline code execution or Python -m CWD imports.".into(),
                 ));
+            }
+            if !arg.starts_with('-') {
+                seen_non_flag = true;
             }
         }
     }
@@ -1157,7 +1485,7 @@ pub fn inspect_argv(
                     saw_double_dash = true;
                     continue;
                 }
-                if is_shell_inline_flag(next_arg) {
+                if is_shell_inline_flag(&tok_stem, next_arg) {
                     return Err((
                         format!(
                             "embedded shell '{tok}' with inline/startup/interactive flag '{next_arg}' blocked by full-argv shield"
@@ -1185,14 +1513,19 @@ pub fn inspect_argv(
         }
 
         if is_interpreter_binary(tok) {
-            for (rel_idx, next_arg) in cmd.args[k + 1..].iter().enumerate() {
-                if is_interpreter_inline_flag(tok, next_arg, rel_idx == 0, true) {
+            let mut seen_non_flag = false;
+            for next_arg in &cmd.args[k + 1..] {
+                let is_first_non_flag = !seen_non_flag && !next_arg.starts_with('-');
+                if is_interpreter_inline_flag(tok, next_arg, is_first_non_flag, true) {
                     return Err((
                         format!(
                             "embedded interpreter '{tok}' with inline-execution flag '{next_arg}' blocked by full-argv shield"
                         ),
                         "Invoke an audited script path directly without wrapping inline interpreter code.".into(),
                     ));
+                }
+                if !next_arg.starts_with('-') {
+                    seen_non_flag = true;
                 }
             }
         }
@@ -1204,9 +1537,9 @@ pub fn inspect_argv(
                     && !next_arg.starts_with("--")
                     && next_arg[1..]
                         .chars()
-                        .any(|ch| matches!(ch, 'f' | 'e' | 'l' | 'i'));
+                        .any(|ch| matches!(ch.to_ascii_lowercase(), 'f' | 'e' | 'l' | 'i'));
                 if next_arg.contains('{')
-                    || nl.contains("system(")
+                    || has_awk_system_call(&nl)
                     || nl.contains("getline")
                     || nl.starts_with("-f")
                     || nl.starts_with("-e")
@@ -1216,6 +1549,8 @@ pub fn inspect_argv(
                     || nl.starts_with("--file")
                     || nl.starts_with("--load")
                     || nl.starts_with("--include")
+                    || nl == "--exec"
+                    || nl.starts_with("--exec=")
                     || short_cluster_bad
                 {
                     return Err((
@@ -1258,13 +1593,13 @@ pub fn inspect_argv(
             }
         }
 
-        if bin_matches(tok, "busybox") && k + 1 < cmd.args.len() {
+        if (bin_matches(tok, "busybox") || bin_matches(tok, "toybox")) && k + 1 < cmd.args.len() {
             for next_arg in &cmd.args[k + 1..] {
                 let nl = next_arg.to_ascii_lowercase();
                 if is_shell_binary(next_arg)
                     || is_awk_binary(next_arg)
                     || is_interpreter_binary(next_arg)
-                    || is_shell_inline_flag(next_arg)
+                    || is_shell_inline_flag("", next_arg)
                     || next_arg.starts_with("./")
                     || next_arg.starts_with(".\\")
                     || next_arg.starts_with('/')
@@ -1272,9 +1607,9 @@ pub fn inspect_argv(
                 {
                     return Err((
                         format!(
-                            "embedded 'busybox' invocation '{tok}' with applet/argument '{next_arg}' blocked by full-argv shield"
+                            "embedded 'busybox'/'toybox' invocation '{tok}' with applet/argument '{next_arg}' blocked by full-argv shield"
                         ),
-                        "Invoke an approved binary directly without wrapping busybox applets.".into(),
+                        "Invoke an approved binary directly without wrapping busybox/toybox applets.".into(),
                     ));
                 }
             }
@@ -1396,6 +1731,7 @@ mod tests {
             executable: "python3.11".into(),
             args: vec!["-uc".into(), "import os".into()],
             wrapper_chain: vec![],
+            wrapper_paths: vec![],
         };
         assert!(inspect_argv(&py_bundled, false).is_err());
 
@@ -1403,6 +1739,7 @@ mod tests {
             executable: "python3".into(),
             args: vec!["-m".into(), "http.server".into()],
             wrapper_chain: vec![],
+            wrapper_paths: vec![],
         };
         assert!(inspect_argv(&py_mod, false).is_err());
 
@@ -1410,6 +1747,7 @@ mod tests {
             executable: "/usr/bin/gawk".into(),
             args: vec!["{print}".into()],
             wrapper_chain: vec![],
+            wrapper_paths: vec![],
         };
         assert!(inspect_argv(&awk, true).is_err());
 
@@ -1431,6 +1769,7 @@ mod tests {
             executable: "node".into(),
             args: vec!["-P".into(), "process.exit(0)".into()],
             wrapper_chain: vec![],
+            wrapper_paths: vec![],
         };
         assert!(inspect_argv(&node_p, false).is_err());
 
@@ -1439,6 +1778,7 @@ mod tests {
             executable: "sh".into(),
             args: vec!["./evil.sh".into()],
             wrapper_chain: vec![],
+            wrapper_paths: vec![],
         };
         assert!(inspect_argv(&sh_script, false).is_err());
         assert!(inspect_argv(&sh_script, true).is_ok());
@@ -1453,6 +1793,7 @@ mod tests {
                 executable: shell.into(),
                 args: vec![path.into()],
                 wrapper_chain: vec![],
+                wrapper_paths: vec![],
             };
             assert!(
                 inspect_argv(&cmd, false).is_err(),
@@ -1463,6 +1804,7 @@ mod tests {
             executable: "cmd.exe".into(),
             args: vec!["/D".into()],
             wrapper_chain: vec![],
+            wrapper_paths: vec![],
         };
         assert!(inspect_argv(&cmd_d, false).is_ok());
     }
@@ -1503,17 +1845,18 @@ mod tests {
         assert_eq!(env_dd.executable, "sh");
         assert!(inspect_argv(&env_dd, false).is_err());
 
-        // sudo/doas -- env assignments checked & unwrapped
+        // sudo -- env assignments checked & unwrapped; doas never skips VAR=val tokens (S2B-M6)
         assert!(unwrap_command(
             "sudo",
             &["--".into(), "BASH_ENV=/tmp/pwn.sh".into(), "git".into()]
         )
         .is_err());
-        assert!(unwrap_command(
+        let doas_dd = unwrap_command(
             "doas",
-            &["--".into(), "LD_PRELOAD=/tmp/evil.so".into(), "id".into()]
+            &["--".into(), "LD_PRELOAD=/tmp/evil.so".into(), "id".into()],
         )
-        .is_err());
+        .unwrap();
+        assert_eq!(doas_dd.executable, "LD_PRELOAD=/tmp/evil.so");
         let sudo_dd = unwrap_command(
             "sudo",
             &[
@@ -1563,12 +1906,14 @@ mod tests {
             executable: "gawk-5.1".into(),
             args: vec!["{print}".into()],
             wrapper_chain: vec![],
+            wrapper_paths: vec![],
         };
         assert!(inspect_argv(&gawk_v, true).is_err());
         let mawk_v = UnwrappedCommand {
             executable: "mawk-1.3".into(),
             args: vec!["{print}".into()],
             wrapper_chain: vec![],
+            wrapper_paths: vec![],
         };
         assert!(inspect_argv(&mawk_v, true).is_err());
         let bb_v = unwrap_command("busybox-1.35", &["sh".into(), "/tmp/evil.sh".into()]).unwrap();
@@ -1599,6 +1944,7 @@ mod tests {
                 executable: exe.into(),
                 args: args.into_iter().map(String::from).collect(),
                 wrapper_chain: vec![],
+                wrapper_paths: vec![],
             };
             assert!(
                 inspect_argv(&cmd, false).is_err(),
@@ -1613,6 +1959,7 @@ mod tests {
                 executable: "grep".into(),
                 args: vec![benign.into(), "README.md".into()],
                 wrapper_chain: vec![],
+                wrapper_paths: vec![],
             };
             assert!(
                 inspect_argv(&cmd, false).is_ok(),

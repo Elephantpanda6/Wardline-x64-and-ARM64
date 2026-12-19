@@ -1,12 +1,15 @@
 #![forbid(unsafe_code)]
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{Seek, SeekFrom};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::pe::{inspect_pe_bytes, validate_architecture_policy, PeClass};
+use crate::pe::{
+    inspect_pe_bytes, inspect_pe_from_file_and_prefix, read_up_to, validate_architecture_policy,
+    PeClass, PeInfo,
+};
 use crate::{ArchExecutionMode, ArchValidation, CoreError, TargetArch, TargetOs};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -315,7 +318,21 @@ fn is_plausible_macho_cputype(cputype: u32) -> bool {
     )
 }
 
-fn inspect_macho_bytes(bytes: &[u8]) -> Option<BinaryInfo> {
+const CPU_TYPE_ARM64: u32 = 0x0100_000C;
+const CPU_SUBTYPE_MASK: u32 = 0x00FF_FFFF;
+
+fn is_valid_arm64_subtype(cpusubtype: u32) -> bool {
+    matches!(cpusubtype & CPU_SUBTYPE_MASK, 0..=2)
+}
+
+#[derive(Clone, Copy)]
+struct FatArchEntry {
+    cputype: u32,
+    offset: u64,
+    size: u64,
+}
+
+fn inspect_macho_header(bytes: &[u8]) -> Option<(BinaryInfo, u32)> {
     if bytes.len() < 28 {
         return None;
     }
@@ -331,23 +348,34 @@ fn inspect_macho_bytes(bytes: &[u8]) -> Option<BinaryInfo> {
         return None;
     }
     let cputype = read_u32(bytes, 4, le)?;
+    let cpusubtype = read_u32(bytes, 8, le)?;
+    if cputype == CPU_TYPE_ARM64 && !is_valid_arm64_subtype(cpusubtype) {
+        return None;
+    }
     let flags = read_u32(bytes, 24, le)?;
     let arch = map_macho_cputype(cputype);
-    Some(BinaryInfo {
-        format: BinaryFormat::MachO,
-        arches: vec![arch],
-        is_64bit,
-        has_pie_or_aslr: (flags & 0x0020_0000) != 0, // MH_PIE
-        has_nx_stack: (flags & 0x0002_0000) == 0,    // !MH_ALLOW_STACK_EXECUTION
-        has_cfg_or_relro: false,
-        has_bti: false,
-        has_pac: false,
-        has_cet_ibt: false,
-        has_cet_shstk: false,
-    })
+    Some((
+        BinaryInfo {
+            format: BinaryFormat::MachO,
+            arches: vec![arch],
+            is_64bit,
+            has_pie_or_aslr: (flags & 0x0020_0000) != 0, // MH_PIE
+            has_nx_stack: (flags & 0x0002_0000) == 0,    // !MH_ALLOW_STACK_EXECUTION
+            has_cfg_or_relro: false,
+            has_bti: false,
+            has_pac: false,
+            has_cet_ibt: false,
+            has_cet_shstk: false,
+        },
+        cputype,
+    ))
 }
 
-fn inspect_macho_fat_bytes(bytes: &[u8]) -> Option<BinaryInfo> {
+fn inspect_macho_bytes(bytes: &[u8]) -> Option<BinaryInfo> {
+    inspect_macho_header(bytes).map(|(info, _)| info)
+}
+
+fn parse_fat_entries(bytes: &[u8]) -> Option<Vec<FatArchEntry>> {
     if bytes.len() < 8 {
         return None;
     }
@@ -369,23 +397,71 @@ fn inspect_macho_fat_bytes(bytes: &[u8]) -> Option<BinaryInfo> {
     if bytes.len() < table_end {
         return None;
     }
-    let mut arches = Vec::with_capacity(nfat);
-    let mut any_64 = false;
+    let table_end_u64 = table_end as u64;
+    let mut entries = Vec::with_capacity(nfat);
     for i in 0..nfat {
         let off = 8 + i * entry_sz;
         let cputype = read_u32(bytes, off, le)?;
         if !is_plausible_macho_cputype(cputype) {
             return None;
         }
-        let align = if is_fat64 {
-            read_u32(bytes, off + 24, le)?
-        } else {
-            read_u32(bytes, off + 16, le)?
-        };
-        if align > 30 {
+        let cpusubtype = read_u32(bytes, off + 4, le)?;
+        if cputype == CPU_TYPE_ARM64 && !is_valid_arm64_subtype(cpusubtype) {
             return None;
         }
-        let arch = map_macho_cputype(cputype);
+        let (slice_offset, slice_size, align) = if is_fat64 {
+            (
+                read_u64(bytes, off + 8, le)?,
+                read_u64(bytes, off + 16, le)?,
+                read_u32(bytes, off + 24, le)?,
+            )
+        } else {
+            (
+                u64::from(read_u32(bytes, off + 8, le)?),
+                u64::from(read_u32(bytes, off + 12, le)?),
+                read_u32(bytes, off + 16, le)?,
+            )
+        };
+        if align > 30 || slice_offset < table_end_u64 || slice_size < 28 {
+            return None;
+        }
+        slice_offset.checked_add(slice_size)?;
+        entries.push(FatArchEntry {
+            cputype,
+            offset: slice_offset,
+            size: slice_size,
+        });
+    }
+    Some(entries)
+}
+
+fn inspect_macho_fat_bytes(bytes: &[u8]) -> Option<BinaryInfo> {
+    let entries = parse_fat_entries(bytes)?;
+    let mut arches = Vec::with_capacity(entries.len());
+    let mut any_64 = false;
+    let mut inspected_slices = 0usize;
+    let mut all_pie = true;
+    let mut all_nx = true;
+
+    for entry in entries {
+        let in_bounds = usize::try_from(entry.offset).ok().and_then(|off| {
+            let need = usize::try_from(entry.size.min(32)).ok()?;
+            let end = off.checked_add(need)?;
+            (end <= bytes.len()).then_some((off, end))
+        });
+        if let Some((slice_off, hdr_end)) = in_bounds {
+            let (inner, inner_cputype) = inspect_macho_header(&bytes[slice_off..hdr_end])?;
+            if inner_cputype != entry.cputype {
+                return None;
+            }
+            inspected_slices += 1;
+            all_pie &= inner.has_pie_or_aslr;
+            all_nx &= inner.has_nx_stack;
+            if inner.is_64bit {
+                any_64 = true;
+            }
+        }
+        let arch = map_macho_cputype(entry.cputype);
         if matches!(
             arch,
             BinaryArch::Arm64 | BinaryArch::X64 | BinaryArch::RiscV64
@@ -396,12 +472,13 @@ fn inspect_macho_fat_bytes(bytes: &[u8]) -> Option<BinaryInfo> {
             arches.push(arch);
         }
     }
+
     Some(BinaryInfo {
         format: BinaryFormat::MachOUniversal,
         arches,
         is_64bit: any_64,
-        has_pie_or_aslr: true,
-        has_nx_stack: true,
+        has_pie_or_aslr: inspected_slices > 0 && all_pie,
+        has_nx_stack: inspected_slices > 0 && all_nx,
         has_cfg_or_relro: false,
         has_bti: false,
         has_pac: false,
@@ -410,30 +487,111 @@ fn inspect_macho_fat_bytes(bytes: &[u8]) -> Option<BinaryInfo> {
     })
 }
 
+fn inspect_macho_fat_from_file(
+    file: &mut File,
+    prefix: &[u8],
+) -> Result<Option<BinaryInfo>, CoreError> {
+    let Some(entries) = parse_fat_entries(prefix) else {
+        return Ok(None);
+    };
+    let file_len = file.metadata()?.len();
+    let mut arches = Vec::with_capacity(entries.len());
+    let mut any_64 = false;
+    let mut inspected_slices = 0usize;
+    let mut all_pie = true;
+    let mut all_nx = true;
+
+    for entry in entries {
+        let Some(slice_end) = entry.offset.checked_add(entry.size) else {
+            return Ok(None);
+        };
+        if slice_end > file_len {
+            return Ok(None);
+        }
+        let need = usize::try_from(entry.size.min(32)).unwrap_or(32);
+        let mut hdr_buf = [0u8; 32];
+        let in_prefix = usize::try_from(entry.offset).ok().and_then(|off| {
+            let end = off.checked_add(need)?;
+            (end <= prefix.len()).then_some((off, end))
+        });
+        let slice_hdr: &[u8] = if let Some((off, end)) = in_prefix {
+            &prefix[off..end]
+        } else {
+            file.seek(SeekFrom::Start(entry.offset))?;
+            let n = read_up_to(file, &mut hdr_buf[..need])?;
+            if n < need {
+                return Ok(None);
+            }
+            &hdr_buf[..n]
+        };
+
+        let Some((inner, inner_cputype)) = inspect_macho_header(slice_hdr) else {
+            return Ok(None);
+        };
+        if inner_cputype != entry.cputype {
+            return Ok(None);
+        }
+        inspected_slices += 1;
+        all_pie &= inner.has_pie_or_aslr;
+        all_nx &= inner.has_nx_stack;
+        if inner.is_64bit {
+            any_64 = true;
+        }
+
+        let arch = map_macho_cputype(entry.cputype);
+        if matches!(
+            arch,
+            BinaryArch::Arm64 | BinaryArch::X64 | BinaryArch::RiscV64
+        ) {
+            any_64 = true;
+        }
+        if !arches.contains(&arch) {
+            arches.push(arch);
+        }
+    }
+
+    Ok(Some(BinaryInfo {
+        format: BinaryFormat::MachOUniversal,
+        arches,
+        is_64bit: any_64,
+        has_pie_or_aslr: inspected_slices > 0 && all_pie,
+        has_nx_stack: inspected_slices > 0 && all_nx,
+        has_cfg_or_relro: false,
+        has_bti: false,
+        has_pac: false,
+        has_cet_ibt: false,
+        has_cet_shstk: false,
+    }))
+}
+
+fn binary_info_from_pe(pe: PeInfo) -> BinaryInfo {
+    let arch = match pe.class {
+        PeClass::Amd64 => BinaryArch::X64,
+        PeClass::Arm64 => BinaryArch::Arm64,
+        PeClass::Arm64Ec => BinaryArch::Arm64Ec,
+        PeClass::I386 => BinaryArch::X86,
+        PeClass::UnknownMachine(m) => BinaryArch::Unknown(u32::from(m)),
+        PeClass::NotPe => BinaryArch::Unknown(0),
+    };
+    BinaryInfo {
+        format: BinaryFormat::Pe,
+        arches: vec![arch],
+        is_64bit: pe.is_pe32_plus,
+        has_pie_or_aslr: pe.has_aslr,
+        has_nx_stack: pe.has_dep_nx,
+        has_cfg_or_relro: pe.has_cfg,
+        has_bti: false,
+        has_pac: false,
+        has_cet_ibt: false,
+        has_cet_shstk: false,
+    }
+}
+
 pub fn inspect_binary_bytes(bytes: &[u8]) -> BinaryInfo {
     if bytes.len() >= 2 && bytes[0] == b'M' && bytes[1] == b'Z' {
         let pe = inspect_pe_bytes(bytes);
         if pe.class != PeClass::NotPe {
-            let arch = match pe.class {
-                PeClass::Amd64 => BinaryArch::X64,
-                PeClass::Arm64 => BinaryArch::Arm64,
-                PeClass::Arm64Ec => BinaryArch::Arm64Ec,
-                PeClass::I386 => BinaryArch::X86,
-                PeClass::UnknownMachine(m) => BinaryArch::Unknown(u32::from(m)),
-                PeClass::NotPe => BinaryArch::Unknown(0),
-            };
-            return BinaryInfo {
-                format: BinaryFormat::Pe,
-                arches: vec![arch],
-                is_64bit: pe.is_pe32_plus,
-                has_pie_or_aslr: pe.has_aslr,
-                has_nx_stack: pe.has_dep_nx,
-                has_cfg_or_relro: pe.has_cfg,
-                has_bti: false,
-                has_pac: false,
-                has_cet_ibt: false,
-                has_cet_shstk: false,
-            };
+            return binary_info_from_pe(pe);
         }
     }
 
@@ -455,15 +613,29 @@ pub fn inspect_binary_bytes(bytes: &[u8]) -> BinaryInfo {
 pub fn inspect_binary_file(path: &Path) -> Result<BinaryInfo, CoreError> {
     let mut file = File::open(path)?;
     let mut buf = [0u8; 16384];
-    let mut filled = 0usize;
-    while filled < buf.len() {
-        let n = file.read(&mut buf[filled..])?;
-        if n == 0 {
-            break;
+    let filled = read_up_to(&mut file, &mut buf)?;
+    let prefix = &buf[..filled];
+
+    if prefix.len() >= 64 && prefix[0] == b'M' && prefix[1] == b'Z' {
+        let pe = inspect_pe_from_file_and_prefix(&mut file, prefix)?;
+        if pe.class != PeClass::NotPe {
+            return Ok(binary_info_from_pe(pe));
         }
-        filled += n;
     }
-    Ok(inspect_binary_bytes(&buf[..filled]))
+
+    if prefix.len() >= 52 && &prefix[0..4] == b"\x7fELF" {
+        return Ok(inspect_elf_bytes(prefix));
+    }
+
+    if let Some(macho) = inspect_macho_bytes(prefix) {
+        return Ok(macho);
+    }
+
+    if let Some(fat) = inspect_macho_fat_from_file(&mut file, prefix)? {
+        return Ok(fat);
+    }
+
+    Ok(BinaryInfo::script_or_raw())
 }
 
 pub fn validate_binary_policy(
@@ -711,18 +883,36 @@ mod tests {
         buf
     }
 
-    fn synthetic_macho_universal(cputypes: &[u32]) -> Vec<u8> {
-        let mut buf = vec![0u8; 8 + cputypes.len() * 20];
+    fn synthetic_macho_universal_with_slices(slices: &[(u32, u32, u32, u32)]) -> Vec<u8> {
+        let stride = 4096usize;
+        let total = 4096 + slices.len() * stride;
+        let mut buf = vec![0u8; total];
         buf[0..4].copy_from_slice(&[0xCA, 0xFE, 0xBA, 0xBE]);
-        buf[4..8].copy_from_slice(&(cputypes.len() as u32).to_be_bytes());
-        for (i, &cpu) in cputypes.iter().enumerate() {
+        buf[4..8].copy_from_slice(&(slices.len() as u32).to_be_bytes());
+        for (i, &(fat_cpu, fat_sub, inner_cpu, inner_flags)) in slices.iter().enumerate() {
             let off = 8 + i * 20;
-            buf[off..off + 4].copy_from_slice(&cpu.to_be_bytes());
-            buf[off + 8..off + 12].copy_from_slice(&4096u32.to_be_bytes());
+            let slice_off = 4096 + i * stride;
+            buf[off..off + 4].copy_from_slice(&fat_cpu.to_be_bytes());
+            buf[off + 4..off + 8].copy_from_slice(&fat_sub.to_be_bytes());
+            buf[off + 8..off + 12].copy_from_slice(&(slice_off as u32).to_be_bytes());
             buf[off + 12..off + 16].copy_from_slice(&1024u32.to_be_bytes());
-            buf[off + 16..off + 20].copy_from_slice(&14u32.to_be_bytes());
+            buf[off + 16..off + 20].copy_from_slice(&12u32.to_be_bytes());
+
+            // Real 32-byte Mach-O 64-bit header at declared slice offset.
+            buf[slice_off..slice_off + 4].copy_from_slice(&[0xCF, 0xFA, 0xED, 0xFE]);
+            buf[slice_off + 4..slice_off + 8].copy_from_slice(&inner_cpu.to_le_bytes());
+            buf[slice_off + 8..slice_off + 12].copy_from_slice(&fat_sub.to_le_bytes());
+            buf[slice_off + 24..slice_off + 28].copy_from_slice(&inner_flags.to_le_bytes());
         }
         buf
+    }
+
+    fn synthetic_macho_universal(cputypes: &[u32]) -> Vec<u8> {
+        let slices: Vec<(u32, u32, u32, u32)> = cputypes
+            .iter()
+            .map(|&cpu| (cpu, 0, cpu, 0x0020_0000))
+            .collect();
+        synthetic_macho_universal_with_slices(&slices)
     }
 
     #[test]
@@ -805,5 +995,119 @@ mod tests {
             )
             .allowed
         );
+    }
+
+    #[test]
+    fn universal_macho_verifies_slices_subtypes_and_conjunction_mitigations() {
+        // Valid ARM64E with capability bits (0x8000_0002 -> subtype 2) succeeds.
+        let valid_arm64e = synthetic_macho_universal_with_slices(&[
+            (0x0100_0007, 3, 0x0100_0007, 0x0020_0000),
+            (0x0100_000C, 0x8000_0002, 0x0100_000C, 0x0020_0000),
+        ]);
+        let info = inspect_binary_bytes(&valid_arm64e);
+        assert_eq!(info.format, BinaryFormat::MachOUniversal);
+        assert!(info.has_pie_or_aslr);
+        assert!(info.has_nx_stack);
+
+        // Conjunction: if one slice lacks MH_PIE or allows stack exec, universal reports false.
+        let partial_pie = synthetic_macho_universal_with_slices(&[
+            (0x0100_0007, 3, 0x0100_0007, 0x0020_0000),
+            (0x0100_000C, 0, 0x0100_000C, 0x0002_0000), // no MH_PIE + MH_ALLOW_STACK_EXECUTION
+        ]);
+        let partial_info = inspect_binary_bytes(&partial_pie);
+        assert_eq!(partial_info.format, BinaryFormat::MachOUniversal);
+        assert!(!partial_info.has_pie_or_aslr);
+        assert!(!partial_info.has_nx_stack);
+
+        // Spoofed ARM64 slice with bogus subtype (99) rejected.
+        let bad_subtype = synthetic_macho_universal_with_slices(&[
+            (0x0100_0007, 3, 0x0100_0007, 0x0020_0000),
+            (0x0100_000C, 99, 0x0100_000C, 0x0020_0000),
+        ]);
+        assert_eq!(
+            inspect_binary_bytes(&bad_subtype).format,
+            BinaryFormat::ScriptOrRaw
+        );
+
+        // Mismatched inner cputype (fat claims ARM64, inner header is X64) rejected.
+        let mismatched = synthetic_macho_universal_with_slices(&[
+            (0x0100_0007, 3, 0x0100_0007, 0x0020_0000),
+            (0x0100_000C, 0, 0x0100_0007, 0x0020_0000),
+        ]);
+        assert_eq!(
+            inspect_binary_bytes(&mismatched).format,
+            BinaryFormat::ScriptOrRaw
+        );
+
+        // Corrupt/zeroed inner slice magic rejected.
+        let mut corrupt_slice = synthetic_macho_universal(&[0x0100_0007, 0x0100_000C]);
+        corrupt_slice[8192..8196].copy_from_slice(&[0, 0, 0, 0]);
+        assert_eq!(
+            inspect_binary_bytes(&corrupt_slice).format,
+            BinaryFormat::ScriptOrRaw
+        );
+
+        // Header-only buffer (slices past buffer end) never defaults PIE/NX to true.
+        let header_only = &valid_arm64e[..48];
+        let hdr_info = inspect_binary_bytes(header_only);
+        assert_eq!(hdr_info.format, BinaryFormat::MachOUniversal);
+        assert!(!hdr_info.has_pie_or_aslr);
+        assert!(!hdr_info.has_nx_stack);
+    }
+
+    #[test]
+    fn inspect_binary_file_seeks_large_pe_lfanew_and_distant_fat_slices() {
+        // 1. PE with e_lfanew past 16 KiB initial buffer (0x6000 = 24 KiB).
+        let mut pe_buf = vec![0u8; 0x6100];
+        pe_buf[0] = b'M';
+        pe_buf[1] = b'Z';
+        pe_buf[0x3C..0x40].copy_from_slice(&0x6000u32.to_le_bytes());
+        pe_buf[0x6000..0x6004].copy_from_slice(b"PE\0\0");
+        pe_buf[0x6004..0x6006].copy_from_slice(&0xAA64u16.to_le_bytes()); // ARM64
+        pe_buf[0x6014..0x6016].copy_from_slice(&240u16.to_le_bytes()); // SizeOfOptionalHeader
+        let opt = 0x6000 + 24;
+        pe_buf[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
+        pe_buf[opt + 70..opt + 72].copy_from_slice(&0x4140u16.to_le_bytes()); // ASLR+NX+CFG
+
+        let pe_path =
+            std::env::temp_dir().join(format!("wardline-bin-large-pe-{}.exe", std::process::id()));
+        std::fs::write(&pe_path, &pe_buf).expect("write large pe");
+        let pe_info = inspect_binary_file(&pe_path).expect("inspect large pe");
+        let _ = std::fs::remove_file(&pe_path);
+        assert_eq!(pe_info.format, BinaryFormat::Pe);
+        assert_eq!(pe_info.arches, vec![BinaryArch::Arm64]);
+        assert!(pe_info.has_pie_or_aslr);
+        assert!(pe_info.has_nx_stack);
+        assert!(pe_info.has_cfg_or_relro);
+
+        // 2. Universal Mach-O with slices past 16 KiB buffer (0x5000 and 0x8000).
+        let mut fat_buf = vec![0u8; 0x8400];
+        fat_buf[0..4].copy_from_slice(&[0xCA, 0xFE, 0xBA, 0xBE]);
+        fat_buf[4..8].copy_from_slice(&2u32.to_be_bytes());
+        for (i, &(cpu, off)) in [(0x0100_0007u32, 0x5000usize), (0x0100_000Cu32, 0x8000usize)]
+            .iter()
+            .enumerate()
+        {
+            let e = 8 + i * 20;
+            fat_buf[e..e + 4].copy_from_slice(&cpu.to_be_bytes());
+            fat_buf[e + 8..e + 12].copy_from_slice(&(off as u32).to_be_bytes());
+            fat_buf[e + 12..e + 16].copy_from_slice(&1024u32.to_be_bytes());
+            fat_buf[e + 16..e + 20].copy_from_slice(&12u32.to_be_bytes());
+
+            fat_buf[off..off + 4].copy_from_slice(&[0xCF, 0xFA, 0xED, 0xFE]);
+            fat_buf[off + 4..off + 8].copy_from_slice(&cpu.to_le_bytes());
+            fat_buf[off + 24..off + 28].copy_from_slice(&0x0020_0000u32.to_le_bytes());
+        }
+        let fat_path = std::env::temp_dir().join(format!(
+            "wardline-bin-large-fat-{}.macho",
+            std::process::id()
+        ));
+        std::fs::write(&fat_path, &fat_buf).expect("write large fat");
+        let fat_info = inspect_binary_file(&fat_path).expect("inspect large fat");
+        let _ = std::fs::remove_file(&fat_path);
+        assert_eq!(fat_info.format, BinaryFormat::MachOUniversal);
+        assert_eq!(fat_info.arches, vec![BinaryArch::X64, BinaryArch::Arm64]);
+        assert!(fat_info.has_pie_or_aslr);
+        assert!(fat_info.has_nx_stack);
     }
 }

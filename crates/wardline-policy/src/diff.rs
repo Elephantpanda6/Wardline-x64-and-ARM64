@@ -3,8 +3,18 @@
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
+use wardline_core::path::{is_host_prefix_match, normalize_host_lexical_path};
 
 use crate::manifest::CompiledPolicy;
+
+fn looks_like_windows_path(p: &str) -> bool {
+    p.contains('\\')
+        || (p.len() >= 2 && p.as_bytes()[0].is_ascii_alphabetic() && p.as_bytes()[1] == b':')
+}
+
+pub(crate) fn path_is_case_insensitive(p: &str) -> bool {
+    cfg!(any(windows, target_os = "macos")) || looks_like_windows_path(p)
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyDiff {
@@ -129,7 +139,20 @@ pub fn check_operator_forbid_monotonic(
         }
     }
     for p in &baseline.paths {
-        if !candidate.paths.iter().any(|c| c.eq_ignore_ascii_case(p)) {
+        let covered = match normalize_host_lexical_path(p) {
+            Ok(b_norm) => candidate.paths.iter().any(|c| {
+                normalize_host_lexical_path(c)
+                    .is_ok_and(|c_norm| is_host_prefix_match(&b_norm, &c_norm))
+            }),
+            Err(_) => candidate.paths.iter().any(|c| {
+                if path_is_case_insensitive(p) {
+                    c.eq_ignore_ascii_case(p)
+                } else {
+                    c == p
+                }
+            }),
+        };
+        if !covered {
             weakened.push(format!("operator_forbid.paths:{p}"));
         }
     }
@@ -191,5 +214,69 @@ pub fn diff_policies(old: &CompiledPolicy, new: &CompiledPolicy) -> PolicyDiff {
         destinations_removed,
         grants_added,
         grants_removed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::OperatorForbidConfig;
+
+    #[test]
+    fn s2c_h3_operator_forbid_paths_host_accurate_case_and_prefix_coverage() {
+        // Windows-style paths are always case-insensitive across all hosts.
+        assert!(path_is_case_insensitive(r"C:\Work\.wardline"));
+        assert!(path_is_case_insensitive(r"sub\.wardline"));
+
+        let win_base = OperatorForbidConfig {
+            paths: vec![r"C:\Work\.wardline".to_string()],
+            ..OperatorForbidConfig::default()
+        };
+        let win_case = OperatorForbidConfig {
+            paths: vec![r"c:\work\.WARDLINE".to_string()],
+            ..OperatorForbidConfig::default()
+        };
+        assert!(check_operator_forbid_monotonic(&win_base, &win_case).is_empty());
+
+        // Broader candidate prefix covers narrower baseline forbid; narrower candidate weakens it.
+        let win_broader = OperatorForbidConfig {
+            paths: vec![r"C:\Work".to_string()],
+            ..OperatorForbidConfig::default()
+        };
+        assert!(check_operator_forbid_monotonic(&win_base, &win_broader).is_empty());
+        assert_eq!(
+            check_operator_forbid_monotonic(&win_broader, &win_base),
+            vec![r"operator_forbid.paths:C:\Work".to_string()]
+        );
+
+        // Lexical equivalence: `./.wardline` == `.wardline`.
+        let dot_base = OperatorForbidConfig {
+            paths: vec!["./.wardline".to_string()],
+            ..OperatorForbidConfig::default()
+        };
+        let plain_cand = OperatorForbidConfig {
+            paths: vec![".wardline".to_string()],
+            ..OperatorForbidConfig::default()
+        };
+        assert!(check_operator_forbid_monotonic(&dot_base, &plain_cand).is_empty());
+
+        // Host-accurate case sensitivity for non-Windows paths (`.wardline` -> `.WARDLINE`).
+        let upper_cand = OperatorForbidConfig {
+            paths: vec![".WARDLINE".to_string()],
+            ..OperatorForbidConfig::default()
+        };
+        let violations = check_operator_forbid_monotonic(&plain_cand, &upper_cand);
+        if cfg!(any(windows, target_os = "macos")) {
+            assert!(
+                violations.is_empty(),
+                "case-insensitive host should allow .wardline -> .WARDLINE"
+            );
+        } else {
+            assert_eq!(
+                violations,
+                vec!["operator_forbid.paths:.wardline".to_string()],
+                "case-sensitive Linux host must reject .wardline -> .WARDLINE as weakening"
+            );
+        }
     }
 }

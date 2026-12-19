@@ -112,8 +112,13 @@ fn eval_fs_write_explained(policy: &CompiledPolicy, raw_path: &str, op: &str) ->
     if matches!(d, Decision::Allow) {
         if let Ok(norm) = normalize_host_lexical_path(raw_path) {
             for rule in &policy.manifest.approvals.require_for {
-                if (rule.action.eq_ignore_ascii_case("fs_write")
-                    || rule.action.eq_ignore_ascii_case("fs.write"))
+                let act = rule.action.trim();
+                let action_matches = act.eq_ignore_ascii_case("fs_write")
+                    || act.eq_ignore_ascii_case("fs.write")
+                    || (op == "fs_delete"
+                        && (act.eq_ignore_ascii_case("fs_delete")
+                            || act.eq_ignore_ascii_case("fs.delete")));
+                if action_matches
                     && (rule.paths.is_empty()
                         || rule.paths.iter().any(|p| path_matches_glob(&norm, p)))
                 {
@@ -124,7 +129,7 @@ fn eval_fs_write_explained(policy: &CompiledPolicy, raw_path: &str, op: &str) ->
                     return PolicyExplanation {
                         decision: Decision::RequireApproval {
                             reason,
-                            scope_key: format!("{op}:{norm}"),
+                            scope_key: format!("{op}:{}", norm.to_ascii_lowercase()),
                         },
                         matched_rule: "approvals.require_for.fs_write".into(),
                         remediation: remediation_for_rule("approvals.require_for.fs_write"),
@@ -199,6 +204,15 @@ fn eval_fs_read(policy: &CompiledPolicy, raw_path: &str) -> Decision {
     }
 }
 
+fn fs_root_specificity(root: &str) -> usize {
+    let trimmed = root.trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() || trimmed == "." {
+        0
+    } else {
+        trimmed.len()
+    }
+}
+
 fn eval_fs_write(policy: &CompiledPolicy, raw_path: &str, op: &str) -> (Decision, &'static str) {
     let norm = match check_denied_fs_prefixes(policy, raw_path) {
         Ok(n) => n,
@@ -208,7 +222,7 @@ fn eval_fs_write(policy: &CompiledPolicy, raw_path: &str, op: &str) -> (Decision
         .write_roots
         .iter()
         .filter(|root| is_host_prefix_match(&norm, root))
-        .map(|root| root.trim_end_matches(['\\', '/']).len())
+        .map(|root| fs_root_specificity(root))
         .max();
     let Some(write_spec) = longest_write else {
         return (
@@ -224,7 +238,7 @@ fn eval_fs_write(policy: &CompiledPolicy, raw_path: &str, op: &str) -> (Decision
         .read_roots
         .iter()
         .filter(|root| is_host_prefix_match(&norm, root))
-        .map(|root| root.trim_end_matches(['\\', '/']).len())
+        .map(|root| fs_root_specificity(root))
         .max();
     if let Some(read_spec) = longest_read {
         if read_spec > write_spec {
@@ -288,11 +302,18 @@ fn eval_process_exec_explained(
     }
     all_bins.push(target_exe);
 
-    if let Some(deny) = check_operator_forbid_path(policy, target_exe) {
-        return PolicyExplanation {
-            unwrapped_executable: Some(target_exe.to_string()),
-            ..deny
-        };
+    for path_cand in unwrapped
+        .wrapper_paths
+        .iter()
+        .map(String::as_str)
+        .chain(std::iter::once(target_exe))
+    {
+        if let Some(deny) = check_operator_forbid_path(policy, path_cand) {
+            return PolicyExplanation {
+                unwrapped_executable: Some(target_exe.to_string()),
+                ..deny
+            };
+        }
     }
     if let Some(&blocked_bin) = all_bins.iter().find(|&&cand| {
         policy
@@ -352,16 +373,11 @@ fn eval_process_exec_explained(
         }
     }
 
-    if let Err(deny) = check_denied_fs_prefixes(policy, executable) {
-        return PolicyExplanation {
-            decision: deny,
-            matched_rule: "filesystem.denied_prefixes".into(),
-            remediation: remediation_for_rule("filesystem.denied_prefixes"),
-            unwrapped_executable: Some(target_exe.to_string()),
-        };
-    }
-    if target_exe != executable {
-        if let Err(deny) = check_denied_fs_prefixes(policy, target_exe) {
+    for path_cand in std::iter::once(executable)
+        .chain(unwrapped.wrapper_paths.iter().map(String::as_str))
+        .chain(std::iter::once(target_exe))
+    {
+        if let Err(deny) = check_denied_fs_prefixes(policy, path_cand) {
             return PolicyExplanation {
                 decision: deny,
                 matched_rule: "filesystem.denied_prefixes".into(),
@@ -370,7 +386,11 @@ fn eval_process_exec_explained(
             };
         }
     }
-    for &bin_cand in &all_bins {
+    for bin_cand in all_bins
+        .iter()
+        .copied()
+        .chain(unwrapped.wrapper_paths.iter().map(String::as_str))
+    {
         match classify_executable_for_os(bin_cand, ctx.host_os) {
             ExecutableRisk::LolBin(bin) if policy.manifest.execution.deny_lolbins => {
                 return PolicyExplanation {
@@ -450,7 +470,7 @@ fn eval_process_exec_explained(
 
     if matches!(binary_decision, Decision::Allow) {
         for rule in &policy.manifest.approvals.require_for {
-            if rule.action.eq_ignore_ascii_case("exec")
+            if rule.action.trim().eq_ignore_ascii_case("exec")
                 && (rule.binaries.is_empty()
                     || all_bins
                         .iter()
@@ -523,13 +543,11 @@ fn eval_network_explained(
             unwrapped_executable: None,
         };
     }
-    if policy
-        .manifest
-        .operator_forbid
-        .hosts
-        .iter()
-        .any(|h| host_matches_pattern(&host, h))
-    {
+    let host_trimmed = host.trim_end_matches('.');
+    if policy.manifest.operator_forbid.hosts.iter().any(|h| {
+        let h_trimmed = h.trim();
+        h_trimmed == "*" || host_matches_pattern(host_trimmed, h_trimmed.trim_end_matches('.'))
+    }) {
         return PolicyExplanation {
             decision: Decision::Deny {
                 reason: format!("host '{host}' blocked by immutable operator_forbid policy"),
@@ -563,11 +581,7 @@ fn eval_network_explained(
         }
     }
 
-    let path_matched: Vec<&DestinationRule> = policy
-        .destination_rules
-        .iter()
-        .filter(|r| r.matches(&scheme, &host, port, &path))
-        .collect();
+    let path_matched = policy.most_specific_destination_rules(&scheme, &host, port, &path);
     if path_matched.is_empty() {
         return PolicyExplanation {
             decision: Decision::Deny {
@@ -619,19 +633,19 @@ fn eval_network_explained(
     }
 
     for rule in &policy.manifest.approvals.require_for {
-        if rule.action.eq_ignore_ascii_case("http") {
+        if rule.action.trim().eq_ignore_ascii_case("http") {
             let m_ok = rule.methods.is_empty()
                 || rule
                     .methods
                     .iter()
-                    .any(|m| m.eq_ignore_ascii_case(&method_upper));
+                    .any(|m| m.trim().eq_ignore_ascii_case(&method_upper));
             let h_ok = rule.hosts.is_empty()
                 || rule.hosts.iter().any(|h| {
                     let h_resolved = policy
-                        .resolve_destination_alias(h)
-                        .map(|d| extract_host_from_spec(&d.host))
-                        .unwrap_or(h.as_str());
-                    host_matches_pattern(&host, h_resolved)
+                        .resolve_exact_alias_host(h)
+                        .unwrap_or_else(|| extract_host_from_spec(h));
+                    let h_pat = h_resolved.trim_end_matches('.');
+                    h_pat == "*" || host_matches_pattern(host_trimmed, h_pat)
                 });
             let p_ok =
                 rule.paths.is_empty() || rule.paths.iter().any(|p| path_matches_glob(&path, p));

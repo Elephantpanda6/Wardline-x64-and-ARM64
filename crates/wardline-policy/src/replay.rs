@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 use wardline_core::binary::{BinaryArch, BinaryFormat, BinaryInfo};
-use wardline_core::path::is_host_prefix_match;
+use wardline_core::path::{is_host_prefix_match, normalize_host_lexical_path};
 use wardline_core::pe::PeClass;
 use wardline_core::{ActionRequest, ArchExecutionMode, Decision, NetMethod, TargetArch, TargetOs};
 
@@ -350,6 +350,44 @@ impl DiffBuilder {
         }
     }
 
+    fn compare_deny_paths(&mut self, section: &str, field: &str, old: &[String], new: &[String]) {
+        let mut old_map: BTreeMap<String, &str> = BTreeMap::new();
+        for item in old {
+            let key = operator_forbid_path_key(item);
+            old_map.entry(key).or_insert(item.as_str());
+        }
+        let mut new_map: BTreeMap<String, &str> = BTreeMap::new();
+        for item in new {
+            let key = operator_forbid_path_key(item);
+            new_map.entry(key).or_insert(item.as_str());
+        }
+
+        for (k, &added) in &new_map {
+            if !old_map.contains_key(k) {
+                self.add(PolicyChange {
+                    section: section.to_string(),
+                    field: field.to_string(),
+                    kind: ChangeKind::Tightened,
+                    old_value: "<absent>".to_string(),
+                    new_value: added.to_string(),
+                    summary: format!("added denial entry '{added}' to {section}.{field}"),
+                });
+            }
+        }
+        for (k, &removed) in &old_map {
+            if !new_map.contains_key(k) {
+                self.add(PolicyChange {
+                    section: section.to_string(),
+                    field: field.to_string(),
+                    kind: ChangeKind::Loosened,
+                    old_value: removed.to_string(),
+                    new_value: "<absent>".to_string(),
+                    summary: format!("removed denial entry '{removed}' from {section}.{field}"),
+                });
+            }
+        }
+    }
+
     fn finish(self, old_policy: String, new_policy: String) -> PolicyDiff {
         let mut tightened_count = 0usize;
         let mut loosened_count = 0usize;
@@ -417,115 +455,193 @@ fn compare_destination_aliases(
     );
 }
 
+fn operator_forbid_path_key(raw: &str) -> String {
+    let norm = normalize_host_lexical_path(raw).unwrap_or_else(|_| raw.to_string());
+    if crate::diff::path_is_case_insensitive(raw) {
+        norm.to_ascii_lowercase()
+    } else {
+        norm
+    }
+}
+
+fn format_destination_alias_entry(alias: &DestinationAlias) -> String {
+    serde_json::to_string(alias).unwrap_or_else(|_| format!("{alias:?}"))
+}
+
 fn compare_destination_aliases_in_section(
     builder: &mut DiffBuilder,
     base_section: &str,
     old_aliases: &[DestinationAlias],
     new_aliases: &[DestinationAlias],
 ) {
-    let old_map: BTreeMap<String, &DestinationAlias> = old_aliases
-        .iter()
-        .map(|a| (a.alias.to_ascii_lowercase(), a))
-        .collect();
-    let new_map: BTreeMap<String, &DestinationAlias> = new_aliases
-        .iter()
-        .map(|a| (a.alias.to_ascii_lowercase(), a))
-        .collect();
+    let mut old_map: BTreeMap<String, Vec<&DestinationAlias>> = BTreeMap::new();
+    for a in old_aliases {
+        old_map
+            .entry(a.alias.to_ascii_lowercase())
+            .or_default()
+            .push(a);
+    }
+    let mut new_map: BTreeMap<String, Vec<&DestinationAlias>> = BTreeMap::new();
+    for a in new_aliases {
+        new_map
+            .entry(a.alias.to_ascii_lowercase())
+            .or_default()
+            .push(a);
+    }
 
-    for (key, &new_a) in &new_map {
+    for (key, new_entries) in &new_map {
         if !old_map.contains_key(key) {
-            builder.add(PolicyChange {
-                section: base_section.to_string(),
-                field: new_a.alias.clone(),
-                kind: ChangeKind::Loosened,
-                old_value: "<absent>".to_string(),
-                new_value: new_a.host.clone(),
-                summary: format!("added destination alias '{}' ({})", new_a.alias, new_a.host),
-            });
+            for &new_a in new_entries {
+                builder.add(PolicyChange {
+                    section: base_section.to_string(),
+                    field: new_a.alias.clone(),
+                    kind: ChangeKind::Loosened,
+                    old_value: "<absent>".to_string(),
+                    new_value: new_a.host.clone(),
+                    summary: format!("added destination alias '{}' ({})", new_a.alias, new_a.host),
+                });
+            }
         }
     }
-    for (key, &old_a) in &old_map {
+    for (key, old_entries) in &old_map {
         if !new_map.contains_key(key) {
-            builder.add(PolicyChange {
-                section: base_section.to_string(),
-                field: old_a.alias.clone(),
-                kind: ChangeKind::Tightened,
-                old_value: old_a.host.clone(),
-                new_value: "<absent>".to_string(),
-                summary: format!(
-                    "removed destination alias '{}' ({})",
-                    old_a.alias, old_a.host
-                ),
-            });
+            for &old_a in old_entries {
+                builder.add(PolicyChange {
+                    section: base_section.to_string(),
+                    field: old_a.alias.clone(),
+                    kind: ChangeKind::Tightened,
+                    old_value: old_a.host.clone(),
+                    new_value: "<absent>".to_string(),
+                    summary: format!(
+                        "removed destination alias '{}' ({})",
+                        old_a.alias, old_a.host
+                    ),
+                });
+            }
         }
     }
 
-    for (key, &old_a) in &old_map {
-        let Some(&new_a) = new_map.get(key) else {
+    for (key, old_entries) in &old_map {
+        let Some(new_entries) = new_map.get(key) else {
             continue;
         };
-        if old_a == new_a {
-            continue;
+        if old_entries.len() == 1 && new_entries.len() == 1 {
+            let old_a = old_entries[0];
+            let new_a = new_entries[0];
+            if old_a == new_a {
+                continue;
+            }
+            let sec = format!("{base_section}.{}", new_a.alias);
+            if old_a.host != new_a.host {
+                builder.add(PolicyChange {
+                    section: sec.clone(),
+                    field: "host".to_string(),
+                    kind: ChangeKind::Loosened,
+                    old_value: old_a.host.clone(),
+                    new_value: new_a.host.clone(),
+                    summary: format!(
+                        "changed destination alias '{}' host (conservative fail-closed review required)",
+                        new_a.alias
+                    ),
+                });
+            }
+            builder.compare_allowlist_where_empty_means_any(
+                &sec,
+                "methods",
+                &old_a.methods,
+                &new_a.methods,
+            );
+            builder.compare_allowlist_where_empty_means_any(
+                &sec,
+                "paths",
+                &old_a.paths,
+                &new_a.paths,
+            );
+            if old_a.bind_grant != new_a.bind_grant {
+                let kind = match (&old_a.bind_grant, &new_a.bind_grant) {
+                    (None, Some(_)) => ChangeKind::Tightened,
+                    _ => ChangeKind::Loosened,
+                };
+                builder.add(PolicyChange {
+                    section: sec.clone(),
+                    field: "bind_grant".to_string(),
+                    kind,
+                    old_value: format!("{:?}", old_a.bind_grant),
+                    new_value: format!("{:?}", new_a.bind_grant),
+                    summary: format!("updated bind_grant on destination alias '{}'", new_a.alias),
+                });
+            }
+            builder.compare_optional_limit_u64(
+                &sec,
+                "max_bytes_total",
+                old_a.max_bytes_total,
+                new_a.max_bytes_total,
+            );
+            builder.compare_optional_limit_u64(
+                &sec,
+                "max_requests",
+                old_a.max_requests,
+                new_a.max_requests,
+            );
+            builder.compare_bool_looser_when_true(
+                &sec,
+                "trusted_source",
+                old_a.trusted_source,
+                new_a.trusted_source,
+            );
+            builder.compare_bool_looser_when_true(
+                &sec,
+                "allow_confidential_egress",
+                old_a.allow_confidential_egress,
+                new_a.allow_confidential_egress,
+            );
+        } else {
+            let mut old_counts: BTreeMap<String, (usize, &DestinationAlias)> = BTreeMap::new();
+            for &old_a in old_entries {
+                let sig = format_destination_alias_entry(old_a);
+                let entry = old_counts.entry(sig).or_insert((0, old_a));
+                entry.0 += 1;
+            }
+            let mut new_counts: BTreeMap<String, (usize, &DestinationAlias)> = BTreeMap::new();
+            for &new_a in new_entries {
+                let sig = format_destination_alias_entry(new_a);
+                let entry = new_counts.entry(sig).or_insert((0, new_a));
+                entry.0 += 1;
+            }
+
+            for (sig, &(new_cnt, new_a)) in &new_counts {
+                let old_cnt = old_counts.get(sig).map_or(0, |(c, _)| *c);
+                for _ in old_cnt..new_cnt {
+                    builder.add(PolicyChange {
+                        section: base_section.to_string(),
+                        field: new_a.alias.clone(),
+                        kind: ChangeKind::Loosened,
+                        old_value: "<absent>".to_string(),
+                        new_value: sig.clone(),
+                        summary: format!(
+                            "added duplicate destination alias entry '{}' ({})",
+                            new_a.alias, new_a.host
+                        ),
+                    });
+                }
+            }
+            for (sig, &(old_cnt, old_a)) in &old_counts {
+                let new_cnt = new_counts.get(sig).map_or(0, |(c, _)| *c);
+                for _ in new_cnt..old_cnt {
+                    builder.add(PolicyChange {
+                        section: base_section.to_string(),
+                        field: old_a.alias.clone(),
+                        kind: ChangeKind::Tightened,
+                        old_value: sig.clone(),
+                        new_value: "<absent>".to_string(),
+                        summary: format!(
+                            "removed duplicate destination alias entry '{}' ({})",
+                            old_a.alias, old_a.host
+                        ),
+                    });
+                }
+            }
         }
-        let sec = format!("{base_section}.{}", new_a.alias);
-        if old_a.host != new_a.host {
-            builder.add(PolicyChange {
-                section: sec.clone(),
-                field: "host".to_string(),
-                kind: ChangeKind::Loosened,
-                old_value: old_a.host.clone(),
-                new_value: new_a.host.clone(),
-                summary: format!(
-                    "changed destination alias '{}' host (conservative fail-closed review required)",
-                    new_a.alias
-                ),
-            });
-        }
-        builder.compare_allowlist_where_empty_means_any(
-            &sec,
-            "methods",
-            &old_a.methods,
-            &new_a.methods,
-        );
-        builder.compare_allowlist_where_empty_means_any(&sec, "paths", &old_a.paths, &new_a.paths);
-        if old_a.bind_grant != new_a.bind_grant {
-            let kind = match (&old_a.bind_grant, &new_a.bind_grant) {
-                (None, Some(_)) => ChangeKind::Tightened,
-                _ => ChangeKind::Loosened,
-            };
-            builder.add(PolicyChange {
-                section: sec.clone(),
-                field: "bind_grant".to_string(),
-                kind,
-                old_value: format!("{:?}", old_a.bind_grant),
-                new_value: format!("{:?}", new_a.bind_grant),
-                summary: format!("updated bind_grant on destination alias '{}'", new_a.alias),
-            });
-        }
-        builder.compare_optional_limit_u64(
-            &sec,
-            "max_bytes_total",
-            old_a.max_bytes_total,
-            new_a.max_bytes_total,
-        );
-        builder.compare_optional_limit_u64(
-            &sec,
-            "max_requests",
-            old_a.max_requests,
-            new_a.max_requests,
-        );
-        builder.compare_bool_looser_when_true(
-            &sec,
-            "trusted_source",
-            old_a.trusted_source,
-            new_a.trusted_source,
-        );
-        builder.compare_bool_looser_when_true(
-            &sec,
-            "allow_confidential_egress",
-            old_a.allow_confidential_egress,
-            new_a.allow_confidential_egress,
-        );
     }
 }
 
@@ -1247,12 +1363,11 @@ pub fn diff_policies_with_cedar(
         &nm.operator_forbid.hosts,
         true,
     );
-    b.compare_deny_set(
+    b.compare_deny_paths(
         "operator_forbid",
         "paths",
         &om.operator_forbid.paths,
         &nm.operator_forbid.paths,
-        true,
     );
 
     // 7. Approvals
@@ -1330,7 +1445,57 @@ pub fn diff_policies_with_cedar(
     compare_session_phase(&mut b, SessionPhase::Setup, old, new);
     compare_session_phase(&mut b, SessionPhase::Run, old, new);
 
-    // 10. Optional Cedar ABAC policies
+    // 10. Audit
+    b.compare_limit_u64(
+        "audit",
+        "seal_interval_events",
+        om.audit.seal_interval_events,
+        nm.audit.seal_interval_events,
+    );
+    if om.audit.log_path != nm.audit.log_path {
+        b.add(PolicyChange {
+            section: "audit".to_string(),
+            field: "log_path".to_string(),
+            kind: ChangeKind::Loosened,
+            old_value: om.audit.log_path.clone(),
+            new_value: nm.audit.log_path.clone(),
+            summary: "changed audit.log_path (redirecting audit logs weakens auditability)"
+                .to_string(),
+        });
+    }
+    if om.audit.lock_mode != nm.audit.lock_mode {
+        let old_strict = om
+            .audit
+            .lock_mode
+            .trim()
+            .eq_ignore_ascii_case("exclusive_blocking");
+        let new_strict = nm
+            .audit
+            .lock_mode
+            .trim()
+            .eq_ignore_ascii_case("exclusive_blocking");
+        let (kind, summary) = match (old_strict, new_strict) {
+            (true, false) => (
+                ChangeKind::Loosened,
+                "weakened audit.lock_mode away from exclusive_blocking".to_string(),
+            ),
+            (false, true) => (
+                ChangeKind::Tightened,
+                "strengthened audit.lock_mode to exclusive_blocking".to_string(),
+            ),
+            _ => (ChangeKind::Modified, "changed audit.lock_mode".to_string()),
+        };
+        b.add(PolicyChange {
+            section: "audit".to_string(),
+            field: "lock_mode".to_string(),
+            kind,
+            old_value: om.audit.lock_mode.clone(),
+            new_value: nm.audit.lock_mode.clone(),
+            summary,
+        });
+    }
+
+    // 11. Optional Cedar ABAC policies
     append_cedar_diff(&mut b, old_cedar, new_cedar);
 
     b.finish(om.name.clone(), nm.name.clone())
@@ -1485,9 +1650,19 @@ enum NormDecision {
 
 fn parse_original_decision(raw: &str) -> NormDecision {
     let lc = raw.trim().to_ascii_lowercase();
-    if lc == "allow" || lc == "allowed" || lc == "ok" || lc == "permit" || lc == "permitted" {
+    if matches!(
+        lc.as_str(),
+        "allow" | "allowed" | "ok" | "permit" | "permitted"
+    ) {
         NormDecision::Allow
-    } else if lc.contains("approval") {
+    } else if matches!(
+        lc.as_str(),
+        "require_approval"
+            | "approval_required"
+            | "requires_approval"
+            | "pending_approval"
+            | "approval"
+    ) {
         NormDecision::RequireApproval
     } else {
         NormDecision::Deny

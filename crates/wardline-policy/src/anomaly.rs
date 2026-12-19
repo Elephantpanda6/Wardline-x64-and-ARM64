@@ -2,16 +2,17 @@
 
 //! Sliding-window behavioral anomaly circuit breaker for agent execution sessions.
 //!
-//! Tracks recent policy denials and secret-scrubbing hits inside a bounded ring buffer
-//! (`MAX_EVENTS = 1024`) to prevent memory exhaustion while detecting four anomaly classes:
+//! Tracks recent policy denials and secret-scrubbing hits inside separate bounded ring buffers
+//! (`MAX_EVENTS = 1024` each) to prevent memory exhaustion and cross-class eviction while
+//! detecting four anomaly classes:
 //! - Total deny bursts (`DenyBurst`)
 //! - Runaway identical retry loops (`IdenticalDenyLoop`)
 //! - SSRF / exfiltration host spraying (`HostSpray`)
 //! - Repeated secret exfiltration attempts (`SecretLeakBurst`)
 //!
-//! Clock skew safety: sliding-window age checks use `saturating_sub`, cooldown deadlines
-//! use `saturating_add` anchored to a monotonic high-water timestamp, and active cooldowns
-//! are never shortened or bypassed on backward clock jumps.
+//! Clock skew safety: pushed events and sliding-window age checks are anchored to a monotonic
+//! high-water timestamp (`eff_ts = now_unix_s.max(high_water_unix_s)`), cooldown deadlines use
+//! `saturating_add`, and active cooldowns are never shortened or bypassed on backward clock jumps.
 
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
@@ -133,20 +134,16 @@ pub struct BehavioralStatus {
 }
 
 #[derive(Debug, Clone)]
-enum EventKind {
-    Deny {
-        action_key: String,
-        denied_host: Option<String>,
-    },
-    SecretScrub {
-        hits: usize,
-    },
+struct DenyEvent {
+    timestamp_unix_s: u64,
+    action_key: String,
+    denied_host: Option<String>,
 }
 
 #[derive(Debug, Clone)]
-struct BehavioralEvent {
+struct ScrubEvent {
     timestamp_unix_s: u64,
-    kind: EventKind,
+    hits: usize,
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {
@@ -203,7 +200,8 @@ fn normalize_denied_host(host: &str) -> Option<String> {
 #[derive(Debug, Clone)]
 pub struct BehavioralGuard {
     config: BehavioralConfig,
-    events: VecDeque<BehavioralEvent>,
+    deny_events: VecDeque<DenyEvent>,
+    scrub_events: VecDeque<ScrubEvent>,
     tripped_reason: Option<AnomalyTripReason>,
     cooldown_until_unix_s: Option<u64>,
     high_water_unix_s: u64,
@@ -220,7 +218,8 @@ impl BehavioralGuard {
     pub fn new(config: BehavioralConfig) -> Self {
         Self {
             config,
-            events: VecDeque::new(),
+            deny_events: VecDeque::new(),
+            scrub_events: VecDeque::new(),
             tripped_reason: None,
             cooldown_until_unix_s: None,
             high_water_unix_s: 0,
@@ -235,7 +234,7 @@ impl BehavioralGuard {
     /// Evaluates current state at `now_unix_s`, automatically expiring any elapsed cooldown
     /// once `now_unix_s >= cooldown_until_unix_s` and pruning events outside `window_secs`.
     pub fn check_state(&mut self, now_unix_s: u64) -> BehavioralStatus {
-        self.update_clock_and_prune(now_unix_s);
+        let _ = self.update_clock_and_prune(now_unix_s);
         self.status_snapshot()
     }
 
@@ -247,23 +246,21 @@ impl BehavioralGuard {
         action_key: &str,
         denied_host: Option<&str>,
     ) -> BehavioralStatus {
-        self.update_clock_and_prune(now_unix_s);
+        let eff_ts = self.update_clock_and_prune(now_unix_s);
         let key = normalize_action_key(action_key);
         let norm_host = denied_host.and_then(normalize_denied_host);
 
-        self.push_event(BehavioralEvent {
-            timestamp_unix_s: now_unix_s,
-            kind: EventKind::Deny {
-                action_key: key.clone(),
-                denied_host: norm_host,
-            },
+        self.push_deny_event(DenyEvent {
+            timestamp_unix_s: eff_ts,
+            action_key: key.clone(),
+            denied_host: norm_host,
         });
 
         if self.tripped_reason.is_some() {
             return self.status_snapshot();
         }
         if let Some(reason) = self.evaluate_deny_triggers(&key) {
-            self.trip(now_unix_s, reason);
+            self.trip(eff_ts, reason);
         }
         self.status_snapshot()
     }
@@ -271,27 +268,27 @@ impl BehavioralGuard {
     /// Records secret-scrubbing hit(s) and trips the circuit breaker if cumulative hits
     /// within the sliding window reach `max_secret_scrub_hits_in_window`.
     pub fn record_secret_scrub_hit(&mut self, now_unix_s: u64, hits: usize) -> BehavioralStatus {
-        self.update_clock_and_prune(now_unix_s);
+        let eff_ts = self.update_clock_and_prune(now_unix_s);
         if hits == 0 {
             return self.status_snapshot();
         }
 
-        self.push_event(BehavioralEvent {
-            timestamp_unix_s: now_unix_s,
-            kind: EventKind::SecretScrub { hits },
+        self.push_scrub_event(ScrubEvent {
+            timestamp_unix_s: eff_ts,
+            hits,
         });
 
         if self.tripped_reason.is_some() || self.config.max_secret_scrub_hits_in_window == 0 {
             return self.status_snapshot();
         }
 
-        let total_hits = self.events.iter().fold(0usize, |acc, ev| match &ev.kind {
-            EventKind::SecretScrub { hits: h } => acc.saturating_add(*h),
-            EventKind::Deny { .. } => acc,
-        });
+        let total_hits = self
+            .scrub_events
+            .iter()
+            .fold(0usize, |acc, ev| acc.saturating_add(ev.hits));
         if total_hits >= self.config.max_secret_scrub_hits_in_window {
             self.trip(
-                now_unix_s,
+                eff_ts,
                 AnomalyTripReason::SecretLeakBurst {
                     hits: total_hits,
                     limit: self.config.max_secret_scrub_hits_in_window,
@@ -303,16 +300,18 @@ impl BehavioralGuard {
 
     /// Explicitly resets the circuit breaker state, clearing all buffered events and cooldowns.
     pub fn reset(&mut self) {
-        self.events.clear();
+        self.deny_events.clear();
+        self.scrub_events.clear();
         self.tripped_reason = None;
         self.cooldown_until_unix_s = None;
         self.high_water_unix_s = 0;
     }
 
-    fn update_clock_and_prune(&mut self, now_unix_s: u64) {
+    fn update_clock_and_prune(&mut self, now_unix_s: u64) -> u64 {
         if now_unix_s > self.high_water_unix_s {
             self.high_water_unix_s = now_unix_s;
         }
+        let eff_ts = now_unix_s.max(self.high_water_unix_s);
         if self
             .cooldown_until_unix_s
             .is_some_and(|until| now_unix_s >= until)
@@ -322,66 +321,77 @@ impl BehavioralGuard {
         }
         let window = self.config.window_secs;
         if window == 0 {
-            self.events.retain(|e| e.timestamp_unix_s >= now_unix_s);
+            self.deny_events.retain(|e| e.timestamp_unix_s >= eff_ts);
+            self.scrub_events.retain(|e| e.timestamp_unix_s >= eff_ts);
         } else {
-            self.events
-                .retain(|e| now_unix_s.saturating_sub(e.timestamp_unix_s) < window);
+            self.deny_events
+                .retain(|e| eff_ts.saturating_sub(e.timestamp_unix_s) < window);
+            self.scrub_events
+                .retain(|e| eff_ts.saturating_sub(e.timestamp_unix_s) < window);
         }
+        eff_ts
     }
 
-    fn push_event(&mut self, event: BehavioralEvent) {
-        while self.events.len() >= MAX_EVENTS {
-            self.events.pop_front();
+    fn push_deny_event(&mut self, event: DenyEvent) {
+        while self.deny_events.len() >= MAX_EVENTS {
+            self.deny_events.pop_front();
         }
-        self.events.push_back(event);
+        self.deny_events.push_back(event);
+    }
+
+    fn push_scrub_event(&mut self, event: ScrubEvent) {
+        while self.scrub_events.len() >= MAX_EVENTS {
+            self.scrub_events.pop_front();
+        }
+        self.scrub_events.push_back(event);
     }
 
     fn evaluate_deny_triggers(&self, action_key: &str) -> Option<AnomalyTripReason> {
-        let mut total_denies = 0usize;
+        let total_denies = self.deny_events.len();
         let mut identical_denies = 0usize;
         let mut distinct_hosts: HashSet<&str> = HashSet::new();
 
-        for ev in &self.events {
-            if let EventKind::Deny {
-                action_key: ev_key,
-                denied_host: ev_host,
-            } = &ev.kind
-            {
-                total_denies = total_denies.saturating_add(1);
-                if ev_key == action_key {
-                    identical_denies = identical_denies.saturating_add(1);
-                }
-                if let Some(host) = ev_host.as_deref() {
-                    distinct_hosts.insert(host);
-                }
+        for ev in &self.deny_events {
+            if ev.action_key == action_key {
+                identical_denies = identical_denies.saturating_add(1);
+            }
+            if let Some(host) = ev.denied_host.as_deref() {
+                distinct_hosts.insert(host);
             }
         }
 
-        if self.config.max_identical_denies_in_window > 0
-            && identical_denies >= self.config.max_identical_denies_in_window
-        {
-            return Some(AnomalyTripReason::IdenticalDenyLoop {
-                action_key: action_key.to_string(),
-                count: identical_denies,
-                limit: self.config.max_identical_denies_in_window,
-            });
+        if self.config.max_identical_denies_in_window > 0 {
+            let limit = self.config.max_identical_denies_in_window.min(MAX_EVENTS);
+            if identical_denies >= limit {
+                return Some(AnomalyTripReason::IdenticalDenyLoop {
+                    action_key: action_key.to_string(),
+                    count: identical_denies,
+                    limit,
+                });
+            }
         }
 
-        if self.config.max_distinct_denied_hosts_in_window > 0
-            && distinct_hosts.len() >= self.config.max_distinct_denied_hosts_in_window
-        {
-            return Some(AnomalyTripReason::HostSpray {
-                distinct_hosts: distinct_hosts.len(),
-                limit: self.config.max_distinct_denied_hosts_in_window,
-            });
+        if self.config.max_distinct_denied_hosts_in_window > 0 {
+            let limit = self
+                .config
+                .max_distinct_denied_hosts_in_window
+                .min(MAX_EVENTS);
+            if distinct_hosts.len() >= limit {
+                return Some(AnomalyTripReason::HostSpray {
+                    distinct_hosts: distinct_hosts.len(),
+                    limit,
+                });
+            }
         }
 
-        if self.config.max_denies_in_window > 0 && total_denies >= self.config.max_denies_in_window
-        {
-            return Some(AnomalyTripReason::DenyBurst {
-                count: total_denies,
-                limit: self.config.max_denies_in_window,
-            });
+        if self.config.max_denies_in_window > 0 {
+            let limit = self.config.max_denies_in_window.min(MAX_EVENTS);
+            if total_denies >= limit {
+                return Some(AnomalyTripReason::DenyBurst {
+                    count: total_denies,
+                    limit,
+                });
+            }
         }
 
         None
@@ -394,18 +404,11 @@ impl BehavioralGuard {
     }
 
     fn status_snapshot(&self) -> BehavioralStatus {
-        let mut recent_denies = 0usize;
-        let mut recent_scrub_hits = 0usize;
-        for ev in &self.events {
-            match &ev.kind {
-                EventKind::Deny { .. } => {
-                    recent_denies = recent_denies.saturating_add(1);
-                }
-                EventKind::SecretScrub { hits } => {
-                    recent_scrub_hits = recent_scrub_hits.saturating_add(*hits);
-                }
-            }
-        }
+        let recent_denies = self.deny_events.len();
+        let recent_scrub_hits = self
+            .scrub_events
+            .iter()
+            .fold(0usize, |acc, ev| acc.saturating_add(ev.hits));
         let tripped = self.tripped_reason.is_some();
         BehavioralStatus {
             tripped,

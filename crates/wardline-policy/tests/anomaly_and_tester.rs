@@ -903,3 +903,161 @@ expected = "allow"
     let ran_empty = run_policy_test_suite(&policy, &empty_suite);
     assert!(!ran_empty.all_passed());
 }
+
+#[test]
+fn s2c_m4_backward_clock_skew_never_wipes_fresh_events() {
+    let mut guard = BehavioralGuard::new(BehavioralConfig {
+        window_secs: 60,
+        max_denies_in_window: 10,
+        max_identical_denies_in_window: 4,
+        max_distinct_denied_hosts_in_window: 5,
+        max_secret_scrub_hits_in_window: 3,
+        cooldown_secs: 120,
+        trip_action: AnomalyAction::Lockdown,
+    });
+
+    // Establish high-water mark at t=1000 with two denials.
+    assert!(!guard.record_deny(1000, "exec:curl", None).tripped);
+    assert!(!guard.record_deny(1000, "exec:curl", None).tripped);
+
+    // Transient backward clock skew to t=900: fresh events must be stamped with eff_ts=1000.
+    let skew_deny = guard.record_deny(900, "exec:curl", None);
+    assert!(!skew_deny.tripped);
+    assert_eq!(skew_deny.recent_denies, 3);
+    let skew_scrub = guard.record_secret_scrub_hit(900, 2);
+    assert!(!skew_scrub.tripped);
+    assert_eq!(skew_scrub.recent_scrub_hits, 2);
+
+    // Clock recovers to t=1001 (1 second later): events recorded during skew MUST remain!
+    let recovered = guard.check_state(1001);
+    assert!(!recovered.tripped);
+    assert_eq!(recovered.recent_denies, 3);
+    assert_eq!(recovered.recent_scrub_hits, 2);
+
+    // 4th identical deny at t=1002 trips IdenticalDenyLoop immediately.
+    let tripped = guard.record_deny(1002, "exec:curl", None);
+    assert!(tripped.tripped);
+    assert_eq!(
+        tripped.reason,
+        Some(AnomalyTripReason::IdenticalDenyLoop {
+            action_key: "exec:curl".to_string(),
+            count: 4,
+            limit: 4,
+        })
+    );
+}
+
+#[test]
+fn s2c_m4_split_ring_buffers_prevent_deny_flood_from_evicting_scrub_hits() {
+    let mut guard = BehavioralGuard::new(BehavioralConfig {
+        window_secs: 60,
+        max_denies_in_window: 0,
+        max_identical_denies_in_window: 0,
+        max_distinct_denied_hosts_in_window: 0,
+        max_secret_scrub_hits_in_window: 3,
+        cooldown_secs: 120,
+        trip_action: AnomalyAction::Lockdown,
+    });
+
+    // Record 2 scrub hits (below threshold of 3).
+    let st_pre = guard.record_secret_scrub_hit(2000, 2);
+    assert!(!st_pre.tripped);
+    assert_eq!(st_pre.recent_scrub_hits, 2);
+
+    // Flood more than MAX_EVENTS denials to saturate the deny ring buffer.
+    let mut st_flood = st_pre;
+    for i in 0..(MAX_EVENTS + 500) {
+        st_flood = guard.record_deny(2001, &format!("flood:{i}"), None);
+    }
+    assert!(!st_flood.tripped);
+    assert_eq!(st_flood.recent_denies, MAX_EVENTS);
+    assert_eq!(
+        st_flood.recent_scrub_hits, 2,
+        "deny flood must never evict prior SecretScrub hits"
+    );
+
+    // 1 additional scrub hit completes the SecretLeakBurst trigger.
+    let tripped = guard.record_secret_scrub_hit(2002, 1);
+    assert!(tripped.tripped);
+    assert_eq!(
+        tripped.reason,
+        Some(AnomalyTripReason::SecretLeakBurst { hits: 3, limit: 3 })
+    );
+    assert_eq!(tripped.recent_scrub_hits, 3);
+}
+
+#[test]
+fn s2c_m4_deny_thresholds_above_max_events_clamp_and_remain_reachable() {
+    // 1. max_denies_in_window > MAX_EVENTS clamps to MAX_EVENTS and trips on the MAX_EVENTS-th deny.
+    let mut burst_guard = BehavioralGuard::new(BehavioralConfig {
+        window_secs: 60,
+        max_denies_in_window: MAX_EVENTS + 500,
+        max_identical_denies_in_window: 0,
+        max_distinct_denied_hosts_in_window: 0,
+        max_secret_scrub_hits_in_window: 0,
+        cooldown_secs: 120,
+        trip_action: AnomalyAction::Lockdown,
+    });
+    for i in 0..(MAX_EVENTS - 1) {
+        let st = burst_guard.record_deny(3000, &format!("burst:{i}"), None);
+        assert!(!st.tripped);
+    }
+    let burst_tripped = burst_guard.record_deny(3000, "burst:final", None);
+    assert!(burst_tripped.tripped);
+    assert_eq!(
+        burst_tripped.reason,
+        Some(AnomalyTripReason::DenyBurst {
+            count: MAX_EVENTS,
+            limit: MAX_EVENTS,
+        })
+    );
+
+    // 2. max_identical_denies_in_window > MAX_EVENTS clamps to MAX_EVENTS.
+    let mut loop_guard = BehavioralGuard::new(BehavioralConfig {
+        window_secs: 60,
+        max_denies_in_window: 0,
+        max_identical_denies_in_window: MAX_EVENTS + 100,
+        max_distinct_denied_hosts_in_window: 0,
+        max_secret_scrub_hits_in_window: 0,
+        cooldown_secs: 120,
+        trip_action: AnomalyAction::Lockdown,
+    });
+    for _ in 0..(MAX_EVENTS - 1) {
+        assert!(!loop_guard.record_deny(4000, "exec:repeat", None).tripped);
+    }
+    let loop_tripped = loop_guard.record_deny(4000, "exec:repeat", None);
+    assert!(loop_tripped.tripped);
+    assert_eq!(
+        loop_tripped.reason,
+        Some(AnomalyTripReason::IdenticalDenyLoop {
+            action_key: "exec:repeat".to_string(),
+            count: MAX_EVENTS,
+            limit: MAX_EVENTS,
+        })
+    );
+
+    // 3. max_distinct_denied_hosts_in_window > MAX_EVENTS clamps to MAX_EVENTS.
+    let mut spray_guard = BehavioralGuard::new(BehavioralConfig {
+        window_secs: 60,
+        max_denies_in_window: 0,
+        max_identical_denies_in_window: 0,
+        max_distinct_denied_hosts_in_window: MAX_EVENTS + 100,
+        max_secret_scrub_hits_in_window: 0,
+        cooldown_secs: 120,
+        trip_action: AnomalyAction::Lockdown,
+    });
+    for i in 0..(MAX_EVENTS - 1) {
+        let st =
+            spray_guard.record_deny(5000, &format!("net:{i}"), Some(&format!("h{i}.evil.test")));
+        assert!(!st.tripped);
+    }
+    let spray_tripped = spray_guard.record_deny(5000, "net:final", Some("final.evil.test"));
+    assert!(spray_tripped.tripped);
+    assert_eq!(
+        spray_tripped.reason,
+        Some(AnomalyTripReason::HostSpray {
+            distinct_hosts: MAX_EVENTS,
+            limit: MAX_EVENTS,
+        })
+    );
+}

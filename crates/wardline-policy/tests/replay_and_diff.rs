@@ -939,3 +939,447 @@ l2_vsock_port = 6000
         .iter()
         .any(|c| c.section == "execution" && c.field == "l2_vsock_port"));
 }
+
+#[test]
+fn s2c_h3_semantic_diff_operator_forbid_paths_host_accurate_case_and_normalization() {
+    let base_dot = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "forbid-dot"
+
+[operator_forbid]
+paths = ["./.wardline"]
+
+[execution]
+isolation = "L1"
+"#,
+    )
+    .expect("compile base_dot");
+
+    let plain = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "forbid-plain"
+
+[operator_forbid]
+paths = [".wardline"]
+
+[execution]
+isolation = "L1"
+"#,
+    )
+    .expect("compile plain");
+
+    // Lexically equivalent `./.wardline` and `.wardline` produce zero semantic diff.
+    let eq_diff = diff_policies(&base_dot, &plain);
+    assert!(
+        eq_diff.changes.is_empty(),
+        "expected no diff for ./.wardline vs .wardline: {eq_diff:#?}"
+    );
+
+    // Windows-style paths compare case-insensitively across all platforms.
+    let win_a = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "win-a"
+
+[operator_forbid]
+paths = ["C:\\Work\\.wardline"]
+
+[execution]
+isolation = "L1"
+"#,
+    )
+    .expect("compile win_a");
+    let win_b = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "win-b"
+
+[operator_forbid]
+paths = ["c:\\work\\.WARDLINE"]
+
+[execution]
+isolation = "L1"
+"#,
+    )
+    .expect("compile win_b");
+    assert!(diff_policies(&win_a, &win_b).changes.is_empty());
+
+    // Changing `.wardline` -> `.WARDLINE` is caught as Loosened on case-sensitive Linux hosts.
+    let upper = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "forbid-upper"
+
+[operator_forbid]
+paths = [".WARDLINE"]
+
+[execution]
+isolation = "L1"
+"#,
+    )
+    .expect("compile upper");
+
+    let case_diff = diff_policies(&plain, &upper);
+    let monotonic = wardline_policy::diff::diff_policies(&plain, &upper);
+    if cfg!(any(windows, target_os = "macos")) {
+        assert!(!case_diff.has_loosened());
+        assert!(monotonic.is_monotonic_safe());
+    } else {
+        assert!(
+            case_diff.has_loosened(),
+            "Linux semantic diff must flag .wardline -> .WARDLINE as Loosened: {case_diff:#?}"
+        );
+        assert!(case_diff.changes.iter().any(|c| {
+            c.section == "operator_forbid"
+                && c.field == "paths"
+                && c.kind == ChangeKind::Loosened
+                && c.old_value == ".wardline"
+        }));
+        assert!(!monotonic.is_monotonic_safe());
+    }
+}
+
+#[test]
+fn s2c_h4_duplicate_destination_aliases_never_masked_in_semantic_diff() {
+    let single = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "single-alias"
+
+[execution]
+isolation = "L1"
+
+[network]
+egress_mode = "proxy_only"
+
+[[network.destinations]]
+alias = "github"
+host = "api.github.com"
+"#,
+    )
+    .expect("compile single");
+
+    // Attacker inserts evil.example BEFORE api.github.com with the same alias name.
+    // Duplicate aliases are rejected fail-closed at compile time.
+    assert!(CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "dup-alias"
+
+[execution]
+isolation = "L1"
+
+[network]
+egress_mode = "proxy_only"
+
+[[network.destinations]]
+alias = "github"
+host = "evil.example"
+
+[[network.destinations]]
+alias = "github"
+host = "api.github.com"
+"#,
+    )
+    .is_err());
+
+    // Defense-in-depth: even if duplicate aliases exist on an in-memory PolicyManifest,
+    // semantic diff never masks earlier entries.
+    let mut evil_entry = single.manifest.network.destinations[0].clone();
+    evil_entry.host = "evil.example".to_string();
+
+    let mut duplicated = single.clone();
+    duplicated
+        .manifest
+        .network
+        .destinations
+        .insert(0, evil_entry.clone());
+
+    let diff_add = diff_policies(&single, &duplicated);
+    assert!(
+        diff_add.has_loosened(),
+        "duplicate alias entry must be reported as Loosened: {diff_add:#?}"
+    );
+    assert!(diff_add.changes.iter().any(|c| {
+        c.section == "network.destinations"
+            && c.field == "github"
+            && c.kind == ChangeKind::Loosened
+            && c.new_value.contains("evil.example")
+    }));
+
+    // Removing the duplicate entry is reported as Tightened with zero loosened changes.
+    let diff_rm = diff_policies(&duplicated, &single);
+    assert!(
+        !diff_rm.has_loosened(),
+        "removing duplicate alias must not be Loosened: {diff_rm:#?}"
+    );
+    assert!(diff_rm.changes.iter().any(|c| {
+        c.section == "network.destinations"
+            && c.field == "github"
+            && c.kind == ChangeKind::Tightened
+            && c.old_value.contains("evil.example")
+    }));
+
+    // Reordering identical duplicate entries yields zero diff.
+    let mut reordered = single.clone();
+    reordered.manifest.network.destinations.push(evil_entry);
+    assert!(diff_policies(&duplicated, &reordered).changes.is_empty());
+
+    // Adding an exact duplicate of an existing entry is still reported as Loosened.
+    let mut exact_dup = single.clone();
+    let orig_entry = single.manifest.network.destinations[0].clone();
+    exact_dup.manifest.network.destinations.push(orig_entry);
+    let exact_dup_diff = diff_policies(&single, &exact_dup);
+    assert!(exact_dup_diff.has_loosened());
+    assert_eq!(exact_dup_diff.loosened_count, 1);
+}
+
+#[test]
+fn s2c_m3_semantic_diff_tracks_audit_seal_interval_log_path_and_lock_mode() {
+    let base = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "audit-base"
+
+[execution]
+isolation = "L1"
+
+[audit]
+log_path = ".wardline/audit.wlog"
+lock_mode = "exclusive_blocking"
+seal_interval_events = 64
+"#,
+    )
+    .expect("compile base");
+
+    let weakened = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "audit-weak"
+
+[execution]
+isolation = "L1"
+
+[audit]
+log_path = "/tmp/fake-audit.wlog"
+lock_mode = "non_blocking"
+seal_interval_events = 256
+"#,
+    )
+    .expect("compile weakened");
+
+    let weak_diff = diff_policies(&base, &weakened);
+    assert!(weak_diff.has_loosened());
+    assert_eq!(weak_diff.loosened_count, 3);
+    assert_eq!(weak_diff.tightened_count, 0);
+    for field in ["seal_interval_events", "log_path", "lock_mode"] {
+        assert!(
+            weak_diff.changes.iter().any(|c| c.section == "audit"
+                && c.field == field
+                && c.kind == ChangeKind::Loosened),
+            "expected audit.{field} weakening in {weak_diff:#?}"
+        );
+    }
+
+    // Tightening seal_interval_events and strengthening lock_mode back to exclusive_blocking.
+    let tightened = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "audit-tight"
+
+[execution]
+isolation = "L1"
+
+[audit]
+log_path = "/tmp/fake-audit.wlog"
+lock_mode = "exclusive_blocking"
+seal_interval_events = 16
+"#,
+    )
+    .expect("compile tightened");
+
+    let tight_diff = diff_policies(&weakened, &tightened);
+    assert!(
+        !tight_diff.has_loosened(),
+        "strengthening audit settings must not be Loosened: {tight_diff:#?}"
+    );
+    assert_eq!(tight_diff.tightened_count, 2);
+    assert!(tight_diff.changes.iter().any(|c| {
+        c.section == "audit" && c.field == "seal_interval_events" && c.kind == ChangeKind::Tightened
+    }));
+    assert!(tight_diff.changes.iter().any(|c| {
+        c.section == "audit" && c.field == "lock_mode" && c.kind == ChangeKind::Tightened
+    }));
+}
+
+#[test]
+fn s2c_l1_replay_parse_original_decision_treats_approval_denied_and_rejected_as_deny() {
+    let candidate = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "replay-approval-tokens"
+
+[execution]
+isolation = "L1"
+allow_binaries = ["git"]
+
+[filesystem]
+workspace_read = ["./src"]
+workspace_write = ["./out"]
+
+[approvals]
+require_on_write = true
+"#,
+    )
+    .expect("compile candidate");
+
+    let records = vec![
+        // 1. "approval_denied" on an action that candidate denies -> UnchangedDeny (NOT NewlyDenied!)
+        ReplayRecord {
+            seq: 1,
+            timestamp_unix_ms: 1_700_000_000_001,
+            action: ReplayAction::Exec {
+                executable: "cargo".into(),
+                args: vec!["build".into()],
+            },
+            original_decision: "approval_denied".into(),
+        },
+        // 2. "approval_rejected" on an action that candidate requires approval for -> NewlyApprovalRequired!
+        ReplayRecord {
+            seq: 2,
+            timestamp_unix_ms: 1_700_000_000_002,
+            action: ReplayAction::FsWrite {
+                path: "./out/a.txt".into(),
+            },
+            original_decision: "approval_rejected".into(),
+        },
+        // 3. "approval_denied" on an action that candidate allows -> NewlyAllowed!
+        ReplayRecord {
+            seq: 3,
+            timestamp_unix_ms: 1_700_000_000_003,
+            action: ReplayAction::FsRead {
+                path: "./src/lib.rs".into(),
+            },
+            original_decision: "approval_denied".into(),
+        },
+        // 4. Positive approval tokens matching candidate RequireApproval -> UnchangedDeny (no delta).
+        ReplayRecord {
+            seq: 4,
+            timestamp_unix_ms: 1_700_000_000_004,
+            action: ReplayAction::FsWrite {
+                path: "./out/b.txt".into(),
+            },
+            original_decision: "require_approval".into(),
+        },
+        ReplayRecord {
+            seq: 5,
+            timestamp_unix_ms: 1_700_000_000_005,
+            action: ReplayAction::FsWrite {
+                path: "./out/c.txt".into(),
+            },
+            original_decision: "approval_required".into(),
+        },
+        ReplayRecord {
+            seq: 6,
+            timestamp_unix_ms: 1_700_000_000_006,
+            action: ReplayAction::FsWrite {
+                path: "./out/d.txt".into(),
+            },
+            original_decision: "pending_approval".into(),
+        },
+        // 5. Positive approval token on action now denied -> NewlyDenied.
+        ReplayRecord {
+            seq: 7,
+            timestamp_unix_ms: 1_700_000_000_007,
+            action: ReplayAction::Exec {
+                executable: "cargo".into(),
+                args: vec!["test".into()],
+            },
+            original_decision: "requires_approval".into(),
+        },
+    ];
+
+    let report = replay_records(&candidate, &records);
+    assert_eq!(report.total_replayed, 7);
+    assert_eq!(report.unchanged_deny, 4);
+    assert_eq!(report.newly_approval_required, 1);
+    assert_eq!(report.newly_allowed, 1);
+    assert_eq!(report.newly_denied, 1);
+    assert_eq!(report.deltas.len(), 3);
+
+    assert!(report
+        .deltas
+        .iter()
+        .any(|d| d.seq == 2 && d.outcome == ReplayOutcomeKind::NewlyApprovalRequired));
+    assert!(report
+        .deltas
+        .iter()
+        .any(|d| d.seq == 3 && d.outcome == ReplayOutcomeKind::NewlyAllowed));
+    assert!(report
+        .deltas
+        .iter()
+        .any(|d| d.seq == 7 && d.outcome == ReplayOutcomeKind::NewlyDenied));
+}
+
+#[test]
+fn s2c_l2_and_cedar_public_bounds_smoke_check() {
+    use wardline_policy::cedar::{
+        AbacContext, CedarEvaluator, MAX_CEDAR_BYTES, MAX_CONDITIONS_PER_POLICY,
+        MAX_EXPR_NODES_PER_POLICY,
+    };
+
+    assert_eq!(MAX_CEDAR_BYTES, 4 * 1024 * 1024);
+    assert_eq!(MAX_CONDITIONS_PER_POLICY, 64);
+    assert_eq!(MAX_EXPR_NODES_PER_POLICY, 256);
+
+    let policy = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "approval-remediation-check"
+
+[execution]
+isolation = "L1"
+
+[filesystem]
+workspace_write = ["./out"]
+
+[approvals]
+require_on_write = true
+"#,
+    )
+    .expect("compile policy");
+
+    let exp = evaluate_action_explained(
+        &policy,
+        &ActionRequest::FsWrite {
+            path: "./out/report.txt".into(),
+        },
+        None,
+    );
+    assert!(matches!(exp.decision, Decision::RequireApproval { .. }));
+    let rem = exp.remediation.expect("approval remediation present");
+    assert!(rem.contains("wardline approve list"));
+    assert!(rem.contains("wardline approve grant --ticket <ticket-id>"));
+    assert!(!rem.contains("wardline approval "));
+
+    // Verify Cedar public API rejects oversized chains and unwraps wrappers end-to-end.
+    let eval = CedarEvaluator::from_cedar_str(
+        r#"
+permit(principal, action == Wardline::Action::"proc_exec", resource);
+forbid(principal, action == Wardline::Action::"proc_exec", resource in Wardline::Executable::"curl");
+"#,
+    )
+    .expect("parse cedar");
+    assert!(matches!(
+        eval.evaluate(
+            &ActionRequest::ProcessExec {
+                executable: "env".into(),
+                args: vec!["/usr/bin/curl".into(), "https://example.com".into()],
+            },
+            &AbacContext::default(),
+        ),
+        Decision::Deny { .. }
+    ));
+}

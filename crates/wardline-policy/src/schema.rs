@@ -15,7 +15,16 @@ pub fn generate_policy_schema_json() -> Value {
             "type": "object",
             "additionalProperties": false,
             "properties": {
-                "mode": { "type": "string", "enum": ["strict_native", "allow_arm64ec", "allow_prism_x64"] }
+                "mode": {
+                    "type": "string",
+                    "enum": [
+                        "strict_native",
+                        "allow_arm64ec",
+                        "allow_prism_x64",
+                        "allow_emulated_x64",
+                        "allow_rosetta_x64"
+                    ]
+                }
             }
         }),
     );
@@ -71,7 +80,7 @@ pub fn generate_policy_schema_json() -> Value {
             "methods": { "type": "array", "items": { "type": "string" } },
             "paths": { "type": "array", "items": { "type": "string" } },
             "bind_grant": { "type": "string" },
-            "max_bytes_total": { "type": "integer", "minimum": 1 },
+            "max_bytes_total": { "type": "integer", "minimum": 0 },
             "max_requests": { "type": "integer", "minimum": 1 },
             "trusted_source": { "type": "boolean" },
             "allow_confidential_egress": { "type": "boolean" }
@@ -112,7 +121,10 @@ pub fn generate_policy_schema_json() -> Value {
         "required": ["action"],
         "additionalProperties": false,
         "properties": {
-            "action": { "type": "string" },
+            "action": {
+                "type": "string",
+                "enum": ["exec", "http", "fs_write", "fs.write", "fs_delete", "fs.delete"]
+            },
             "methods": { "type": "array", "items": { "type": "string" } },
             "hosts": { "type": "array", "items": { "type": "string" } },
             "paths": { "type": "array", "items": { "type": "string" } },

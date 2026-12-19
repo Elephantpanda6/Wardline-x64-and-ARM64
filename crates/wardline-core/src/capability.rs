@@ -101,8 +101,15 @@ impl std::fmt::Display for CapabilityScope {
                 path_prefix,
                 methods,
             } => {
+                let formatted_host = if host_pattern.contains(':')
+                    && !(host_pattern.starts_with('[') && host_pattern.ends_with(']'))
+                {
+                    format!("[{host_pattern}]")
+                } else {
+                    host_pattern.clone()
+                };
                 if methods.is_empty() {
-                    write!(f, "net:{host_pattern}:{path_prefix}")
+                    write!(f, "net:{formatted_host}:{path_prefix}")
                 } else {
                     let joined = methods
                         .iter()
@@ -110,7 +117,7 @@ impl std::fmt::Display for CapabilityScope {
                         .map(NetMethod::as_str)
                         .collect::<Vec<_>>()
                         .join(",");
-                    write!(f, "net:{joined}:{host_pattern}:{path_prefix}")
+                    write!(f, "net:{joined}:{formatted_host}:{path_prefix}")
                 }
             }
             Self::VaultGrant { grant_id } => write!(f, "vault:{grant_id}"),
@@ -174,42 +181,44 @@ impl std::str::FromStr for CapabilityScope {
             if rest.is_empty() {
                 return Err(CoreError::InvalidCapability("empty net scope".into()));
             }
+            if rest.starts_with('[') {
+                let (host_pattern, path_prefix) = parse_net_host_and_path(rest)?;
+                return Ok(Self::Net {
+                    host_pattern,
+                    path_prefix,
+                    methods: Vec::new(),
+                });
+            }
             if let Some((first, after)) = rest.split_once(':') {
-                if !first.contains('.')
-                    && !after.starts_with('/')
-                    && first
-                        .split(',')
-                        .all(|p| !p.trim().is_empty() && p.parse::<NetMethod>().is_ok())
-                {
+                let has_method_prefix = first.contains(',')
+                    || after.starts_with('[')
+                    || (!after.starts_with('/') && after.contains(':'))
+                    || (!first.contains('.') && !after.starts_with('/'));
+                if has_method_prefix {
                     let methods = first
                         .split(',')
-                        .map(str::parse::<NetMethod>)
+                        .map(|part| {
+                            let p = part.trim();
+                            if p.is_empty() {
+                                return Err(CoreError::InvalidCapability(
+                                    "empty HTTP method in net scope".into(),
+                                ));
+                            }
+                            p.parse::<NetMethod>()
+                        })
                         .collect::<Result<Vec<_>, _>>()?;
-                    let (host_pattern, path_prefix) = match after.split_once(':') {
-                        Some((h, p)) => (h.to_string(), p.to_string()),
-                        None => (after.to_string(), "/".to_string()),
-                    };
-                    if host_pattern.is_empty() {
-                        return Err(CoreError::InvalidCapability("empty net host".into()));
-                    }
+                    let (host_pattern, path_prefix) = parse_net_host_and_path(after)?;
                     return Ok(Self::Net {
                         host_pattern,
                         path_prefix,
                         methods,
                     });
                 }
-                if first.is_empty() {
-                    return Err(CoreError::InvalidCapability("empty net host".into()));
-                }
-                return Ok(Self::Net {
-                    host_pattern: first.to_string(),
-                    path_prefix: after.to_string(),
-                    methods: Vec::new(),
-                });
             }
+            let (host_pattern, path_prefix) = parse_net_host_and_path(rest)?;
             return Ok(Self::Net {
-                host_pattern: rest.to_string(),
-                path_prefix: "/".to_string(),
+                host_pattern,
+                path_prefix,
                 methods: Vec::new(),
             });
         }
@@ -250,9 +259,89 @@ pub enum Decision {
     RequireApproval { reason: String, scope_key: String },
 }
 
+fn parse_net_host_and_path(input: &str) -> Result<(String, String), CoreError> {
+    if input.is_empty() {
+        return Err(CoreError::InvalidCapability("empty net host".into()));
+    }
+    if let Some(rest_v6) = input.strip_prefix('[') {
+        let Some((addr_part, after_bracket)) = rest_v6.split_once(']') else {
+            return Err(CoreError::InvalidCapability(format!(
+                "malformed IPv6 bracket literal in net scope '{input}'"
+            )));
+        };
+        let ipv6 = addr_part.parse::<std::net::Ipv6Addr>().map_err(|_| {
+            CoreError::InvalidCapability(format!(
+                "invalid IPv6 literal '[{addr_part}]' in net scope"
+            ))
+        })?;
+        let path_prefix = if after_bracket.is_empty() {
+            "/".to_string()
+        } else if let Some(p) = after_bracket.strip_prefix(':') {
+            if p.is_empty() || !p.starts_with('/') {
+                return Err(CoreError::InvalidCapability(format!(
+                    "net scope path_prefix '{p}' must be non-empty and start with '/'"
+                )));
+            }
+            p.to_string()
+        } else {
+            return Err(CoreError::InvalidCapability(format!(
+                "invalid trailing characters after IPv6 literal in net scope '{input}'"
+            )));
+        };
+        return Ok((ipv6.to_string(), path_prefix));
+    }
+
+    let (host, path_prefix) = match input.split_once(':') {
+        Some((h, p)) => {
+            if p.is_empty() || !p.starts_with('/') {
+                return Err(CoreError::InvalidCapability(format!(
+                    "net scope path_prefix '{p}' must be non-empty and start with '/'"
+                )));
+            }
+            (h, p.to_string())
+        }
+        None => (input, "/".to_string()),
+    };
+    if host.is_empty() {
+        return Err(CoreError::InvalidCapability("empty net host".into()));
+    }
+    if host.contains(',') || host.contains('/') || host.contains(':') {
+        return Err(CoreError::InvalidCapability(format!(
+            "invalid net host '{host}'"
+        )));
+    }
+    Ok((host.to_string(), path_prefix))
+}
+
+fn parse_strict_port(p_str: &str, authority: &str) -> Result<u16, CoreError> {
+    if p_str.is_empty() || !p_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(CoreError::InvalidCapability(format!(
+            "invalid port in URL authority '{authority}'"
+        )));
+    }
+    p_str.parse::<u16>().map_err(|_| {
+        CoreError::InvalidCapability(format!("invalid port in URL authority '{authority}'"))
+    })
+}
+
+fn is_valid_host_chars(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('.')
+        && !s.ends_with('.')
+        && !s.contains("..")
+        && s.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b':' | b'-')
+        })
+}
+
 pub fn parse_canonical_destination(
     url_str: &str,
 ) -> Result<(String, String, u16, String), CoreError> {
+    if url_str.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err(CoreError::InvalidCapability(
+            "URL cannot contain ASCII control characters".to_string(),
+        ));
+    }
     let trimmed = url_str.trim();
     if trimmed.bytes().any(|b| b <= 0x20 || b == 0x7F) {
         return Err(CoreError::InvalidCapability(
@@ -320,55 +409,77 @@ pub fn parse_canonical_destination(
         }
     }
     let default_port: u16 = if scheme == "https" { 443 } else { 80 };
-    let (host, port) = if let Some(rest_v6) = authority.strip_prefix('[') {
+    let (host, port, is_ipv6) = if let Some(rest_v6) = authority.strip_prefix('[') {
         let Some((addr_part, after_bracket)) = rest_v6.split_once(']') else {
             return Err(CoreError::InvalidCapability(format!(
                 "malformed IPv6 bracket literal in URL authority '{authority}'"
             )));
         };
-        if addr_part.parse::<std::net::Ipv6Addr>().is_err() {
-            return Err(CoreError::InvalidCapability(format!(
-                "invalid IPv6 literal '[{addr_part}]'"
-            )));
-        }
+        let ipv6 = addr_part.parse::<std::net::Ipv6Addr>().map_err(|_| {
+            CoreError::InvalidCapability(format!("invalid IPv6 literal '[{addr_part}]'"))
+        })?;
         let port = if after_bracket.is_empty() {
             default_port
         } else if let Some(p_str) = after_bracket.strip_prefix(':') {
-            p_str.parse::<u16>().map_err(|_| {
-                CoreError::InvalidCapability(format!("invalid port in URL authority '{authority}'"))
-            })?
+            parse_strict_port(p_str, authority)?
         } else {
             return Err(CoreError::InvalidCapability(format!(
                 "invalid trailing characters after IPv6 literal in '{authority}'"
             )));
         };
-        (addr_part.to_ascii_lowercase(), port)
+        (ipv6.to_string(), port, true)
     } else if let Some((h, p_str)) = authority.rsplit_once(':') {
-        let port = p_str.parse::<u16>().map_err(|_| {
-            CoreError::InvalidCapability(format!("invalid port in URL authority '{authority}'"))
-        })?;
-        (h.to_ascii_lowercase(), port)
+        if h.contains(':') {
+            return Err(CoreError::InvalidCapability(format!(
+                "unexpected ':' in non-IPv6 URL authority '{authority}'"
+            )));
+        }
+        let port = parse_strict_port(p_str, authority)?;
+        (h.to_ascii_lowercase(), port, false)
     } else {
-        (authority.to_ascii_lowercase(), default_port)
+        (authority.to_ascii_lowercase(), default_port, false)
     };
-    if host.is_empty() || host.starts_with('.') || port == 0 {
+    if port == 0 {
         return Err(CoreError::InvalidCapability(
-            "URL host cannot be empty or start with '.', and port cannot be 0".to_string(),
+            "URL port cannot be 0".to_string(),
         ));
+    }
+    if !is_ipv6 {
+        let check_host = host.strip_prefix("*.").unwrap_or(&host);
+        if check_host.is_empty()
+            || check_host.starts_with('.')
+            || check_host.ends_with('.')
+            || check_host.contains("..")
+            || !check_host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        {
+            return Err(CoreError::InvalidCapability(format!(
+                "invalid URL host '{host}'"
+            )));
+        }
     }
 
     Ok((scheme, host, port, path_only))
 }
 
 pub fn host_matches_pattern(host: &str, pattern: &str) -> bool {
-    let h = host.trim().to_ascii_lowercase();
-    let p = pattern.trim().to_ascii_lowercase();
-    if h.is_empty() || h.starts_with('.') {
+    let h_raw = host.trim().to_ascii_lowercase();
+    let p_raw = pattern.trim().to_ascii_lowercase();
+    let h = h_raw.strip_suffix('.').unwrap_or(&h_raw);
+    let p = p_raw.strip_suffix('.').unwrap_or(&p_raw);
+    if !is_valid_host_chars(h) {
         return false;
     }
     if let Some(suffix) = p.strip_prefix("*.") {
-        !suffix.is_empty() && !suffix.starts_with('.') && h.ends_with(&format!(".{suffix}"))
+        if !is_valid_host_chars(suffix) || suffix.contains(':') {
+            return false;
+        }
+        h.ends_with(&format!(".{suffix}"))
     } else {
+        if !is_valid_host_chars(p) {
+            return false;
+        }
         h == p
     }
 }
@@ -412,5 +523,118 @@ mod tests {
             CapabilityScope::FsRead { root: ".".into() }
         );
         assert!("unknown:scope".parse::<CapabilityScope>().is_err());
+    }
+
+    #[test]
+    fn destination_parser_hardens_control_chars_ipv6_ports_and_hosts() {
+        // Control chars rejected BEFORE trim.
+        assert!(parse_canonical_destination("https://example.com/ok\r\n").is_err());
+        assert!(parse_canonical_destination("\thttps://example.com/ok").is_err());
+        assert!(parse_canonical_destination("https://example.com/ok\x7f").is_err());
+
+        // RFC 5952 IPv6 canonicalization.
+        let (_, host, port, path) = parse_canonical_destination("https://[0::1]:8443/api").unwrap();
+        assert_eq!(host, "::1");
+        assert_eq!(port, 8443);
+        assert_eq!(path, "/api");
+
+        let (_, host2, _, _) =
+            parse_canonical_destination("https://[2001:0db8:0000:0000::1]/v1").unwrap();
+        assert_eq!(host2, "2001:db8::1");
+
+        // Strict port & non-IPv6 host syntax.
+        for bad in [
+            "https://example.com:+443/api",
+            "https://[::1]:+443/api",
+            "https://example.com:/api",
+            "https://foo:bar:443/api",
+            "https://evil.com./api",
+            "https://a..b.com/api",
+            "https://evil%2f.com/api",
+            "https://evil\u{3002}com/api",
+            "https://evil].com/api",
+            "https://*/api",
+            "https://*./api",
+            "https://*..com/api",
+        ] {
+            assert!(
+                parse_canonical_destination(bad).is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn host_matches_pattern_handles_trailing_fqdn_dot_and_rejects_bad_chars() {
+        assert!(host_matches_pattern("evil.com.", "evil.com"));
+        assert!(host_matches_pattern("evil.com", "evil.com."));
+        assert!(host_matches_pattern("sub.evil.com.", "*.evil.com"));
+        assert!(!host_matches_pattern("evil.com.", "*.evil.com"));
+        assert!(!host_matches_pattern("evil.com..", "evil.com"));
+        assert!(!host_matches_pattern("a..b.com", "a..b.com"));
+        assert!(!host_matches_pattern("evil%2f.com", "evil%2f.com"));
+        assert!(!host_matches_pattern("*.example.com", "*.example.com"));
+        assert!(host_matches_pattern("2001:db8::1", "2001:DB8::1"));
+    }
+
+    #[test]
+    fn net_capability_scope_ipv6_roundtrip_and_strict_method_path_validation() {
+        let ipv6_scope = CapabilityScope::Net {
+            host_pattern: "2001:db8::1".into(),
+            path_prefix: "/api".into(),
+            methods: vec![],
+        };
+        assert_eq!(ipv6_scope.to_string(), "net:[2001:db8::1]:/api");
+        assert_eq!(
+            "net:[2001:db8::1]:/api".parse::<CapabilityScope>().unwrap(),
+            ipv6_scope
+        );
+
+        let ipv6_get = CapabilityScope::Net {
+            host_pattern: "2001:db8::1".into(),
+            path_prefix: "/api".into(),
+            methods: vec![NetMethod::Get],
+        };
+        assert_eq!(ipv6_get.to_string(), "net:GET:[2001:db8::1]:/api");
+        assert_eq!(
+            "net:GET:[2001:db8::1]:/api"
+                .parse::<CapabilityScope>()
+                .unwrap(),
+            ipv6_get
+        );
+
+        assert_eq!(
+            "net:GET,POST:[0::1]:/v1"
+                .parse::<CapabilityScope>()
+                .unwrap(),
+            CapabilityScope::Net {
+                host_pattern: "::1".into(),
+                path_prefix: "/v1".into(),
+                methods: vec![NetMethod::Get, NetMethod::Post],
+            }
+        );
+
+        for bad in [
+            "net:BOGUS:api.github.com:/api",
+            "net:GET,BOGUS:api.github.com:/api",
+            "net:GET,BOGUS:api.github.com",
+            "net:BOGUS:[2001:db8::1]:/api",
+            "net:api.github.com:",
+            "net:api.github.com:relative",
+            "net:GET:api.github.com:",
+            "net:GET:api.github.com:relative",
+            "net:[2001:db8::1]:",
+            "net:[2001:db8::1]:relative",
+            "net:bad,host:/api",
+            "net:bad/host:/api",
+            "net:bad/host",
+            "net:[not-ipv6]:/api",
+            "net:2001:db8::1:/api",
+        ] {
+            assert!(
+                bad.parse::<CapabilityScope>().is_err(),
+                "expected net scope '{bad}' to fail parsing"
+            );
+        }
     }
 }
