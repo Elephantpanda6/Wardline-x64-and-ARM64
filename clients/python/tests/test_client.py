@@ -564,7 +564,10 @@ class ClientTests(unittest.TestCase):
                 validate_pipe_name(bad, platform_is_windows=False)
 
         # pipe_request on Windows rejects UNC/local file before ever calling open()
-        with patch("builtins.open") as mock_open:
+        with (
+            patch("wardline_client.os.name", "nt"),
+            patch("builtins.open") as mock_open,
+        ):
             bad_client = WardlineClient(pipe_name=r"\\attacker\pipe\x")
             with self.assertRaises(ValueError):
                 bad_client.pipe_request({"op": "health"})

@@ -177,17 +177,28 @@ pub(crate) fn anchor_scope_path(raw: &str, base_dir: &Path) -> Result<String, St
         base_dir.join(p)
     };
     let lex = normalize_host_lexical_path(&joined.to_string_lossy()).map_err(|e| e.to_string())?;
-    let pb = Path::new(&lex);
-    if pb.exists() || pb.symlink_metadata().is_ok() {
-        let canon = canonicalize_if_exists(pb.to_path_buf())?;
-        return normalize_host_lexical_path(&canon.to_string_lossy()).map_err(|e| e.to_string());
-    }
-    if let (Some(parent), Some(name)) = (pb.parent(), pb.file_name()) {
-        if parent.exists() || parent.symlink_metadata().is_ok() {
-            let canon_parent = canonicalize_if_exists(parent.to_path_buf())?;
-            return normalize_host_lexical_path(&canon_parent.join(name).to_string_lossy())
+    let mut cur = PathBuf::from(&lex);
+    let mut tail = Vec::new();
+    loop {
+        if cur.exists() || cur.symlink_metadata().is_ok() {
+            let mut resolved = canonicalize_if_exists(cur)?;
+            for seg in tail.into_iter().rev() {
+                resolved.push(seg);
+            }
+            return normalize_host_lexical_path(&resolved.to_string_lossy())
                 .map_err(|e| e.to_string());
         }
+        let Some(name) = cur.file_name().map(std::ffi::OsStr::to_os_string) else {
+            break;
+        };
+        let Some(parent) = cur.parent().map(Path::to_path_buf) else {
+            break;
+        };
+        if parent == cur {
+            break;
+        }
+        tail.push(name);
+        cur = parent;
     }
     Ok(lex)
 }
