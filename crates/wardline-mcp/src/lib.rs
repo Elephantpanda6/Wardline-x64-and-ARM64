@@ -1,10 +1,13 @@
 #![forbid(unsafe_code)]
 
+pub mod http;
 pub mod learn;
 pub mod registry;
 #[cfg(feature = "tls")]
 pub mod tls;
 pub mod wrap;
+
+pub use http::{start_mcp_http_server, McpHttpConfig, McpHttpHandle, MCP_HTTP_PROTOCOL_VERSION};
 
 use std::io::{BufRead, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -552,7 +555,10 @@ impl<T: GuardTransport> McpServer<T> {
             | GuardRequest::EscrowCommit { cert_chain, .. }
             | GuardRequest::EscrowRollback { cert_chain }
             | GuardRequest::SessionAdvancePhase { cert_chain, .. }
-            | GuardRequest::PolicyReload { cert_chain } => {
+            | GuardRequest::PolicyReload { cert_chain }
+            | GuardRequest::ConsoleSnapshot { cert_chain }
+            | GuardRequest::ApprovalDecide { cert_chain, .. }
+            | GuardRequest::CertRevokeList { cert_chain } => {
                 *cert_chain = Some(cert.clone());
                 true
             }

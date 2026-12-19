@@ -12,16 +12,22 @@ use wardline_sandbox::golden_image::{
     sha256_file_hex, sign_golden_image_dir, verify_golden_image_dir,
 };
 use wardline_sandbox::l15_gvisor::{
-    build_oci_config_json, ensure_no_symlinks_under, find_runsc_binary, probe_runsc_version,
-    GvisorBackend,
+    build_oci_config_json, ensure_no_symlinks_under, find_runsc_binary,
+    is_gvisor_platform_unavailable_error, is_gvisor_runtime_startup_error,
+    prepare_rootfs_mountpoints, probe_runsc_version, resolve_gvisor_platforms_from, GvisorBackend,
 };
 use wardline_sandbox::l2_bhyve::{BhyveBackend, BhyveBootPlan};
 use wardline_sandbox::l2_firecracker::{
     compute_vm_cid, format_http_uds_request, parse_http_uds_response, verify_snapshot_hash,
     FirecrackerBackend, FirecrackerBootPlan, WarmPool, WarmVmSlot, DEFAULT_VSOCK_AGENT_PORT,
 };
-use wardline_sandbox::l2_hcs::{build_hcs_uvm_config, HcsBackend};
-use wardline_sandbox::l2_vz::{build_vz_vm_spec, VzBackend};
+use wardline_sandbox::l2_hcs::{
+    build_hcs_uvm_config, find_hcs_runner_with, run_hcs_helper_capped, HcsBackend,
+    HCS_RUNNER_FILENAME,
+};
+use wardline_sandbox::l2_vz::{
+    build_vz_vm_spec, find_vz_runner_with, run_vz_helper_capped, VzBackend, VZ_RUNNER_FILENAME,
+};
 use wardline_sandbox::{
     HostCapabilitiesRaw, SpawnConfig, TIER_BIT_L0, TIER_BIT_L1, TIER_BIT_L1_5, TIER_BIT_L2,
     WARDLINE_ABI_VERSION,
@@ -854,4 +860,435 @@ fn golden_image_sign_and_verify_detects_kernel_rootfs_snapshot_tamper_and_wrong_
         verify_golden_image_dir(tmp.path(), &pk),
         Err(SandboxInitError::ImageVerificationFailed(_))
     ));
+}
+
+#[test]
+fn gvisor_oci_spec_includes_tmpfs_and_prepares_rootfs_mountpoints() {
+    let tmp = TempDirGuard::new("gv_rootfs_mp");
+    let host_file = tmp.path().join("sample.conf");
+    fs::write(&host_file, b"sample-config").unwrap();
+    let rootfs = tmp.path().join("bundle").join("rootfs");
+
+    let cfg = SpawnConfig {
+        executable: "/bin/echo".into(),
+        working_dir: "/workspace/sub".into(),
+        ro_paths: vec!["/workspace/ro_dir".into()],
+        rw_paths: vec!["/workspace/rw_dir".into()],
+        ..Default::default()
+    };
+    let spec = build_oci_config_json(&cfg, &rootfs);
+    let mounts = spec["mounts"].as_array().unwrap();
+    let tmp_mount = mounts
+        .iter()
+        .find(|m| m["destination"] == "/tmp")
+        .expect("default /tmp tmpfs mount present");
+    assert_eq!(tmp_mount["type"], "tmpfs");
+    let tmp_opts: Vec<&str> = tmp_mount["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(tmp_opts.contains(&"nosuid"));
+    assert!(tmp_opts.contains(&"nodev"));
+    assert!(tmp_opts.contains(&"noexec"));
+    assert!(tmp_opts.contains(&"size=64m"));
+
+    prepare_rootfs_mountpoints(&rootfs, &spec, &cfg.working_dir).unwrap();
+    for expected_dir in [
+        "proc",
+        "dev",
+        "tmp",
+        "usr",
+        "bin",
+        "sbin",
+        "lib",
+        "lib64",
+        "etc",
+        "workspace/sub",
+        "workspace/ro_dir",
+        "workspace/rw_dir",
+    ] {
+        assert!(
+            rootfs.join(expected_dir).is_dir(),
+            "expected mountpoint directory '{expected_dir}' inside rootfs"
+        );
+    }
+
+    // File bind mount destination must be created as an empty regular file, not a directory.
+    let file_spec = serde_json::json!({
+        "mounts": [
+            {
+                "destination": "/etc/custom.conf",
+                "type": "bind",
+                "source": host_file.display().to_string(),
+                "options": ["bind", "ro", "nosuid", "nodev"]
+            }
+        ]
+    });
+    prepare_rootfs_mountpoints(&rootfs, &file_spec, "/").unwrap();
+    assert!(rootfs.join("etc").join("custom.conf").is_file());
+
+    // Traversal destination rejected fail-closed.
+    let bad_spec = serde_json::json!({
+        "mounts": [
+            {
+                "destination": "/workspace/../../escape",
+                "type": "bind",
+                "source": "/tmp",
+                "options": ["rbind", "ro", "nosuid", "nodev"]
+            }
+        ]
+    });
+    assert!(matches!(
+        prepare_rootfs_mountpoints(&rootfs, &bad_spec, "/"),
+        Err(SandboxInitError::InvalidConfig(_))
+    ));
+}
+
+#[test]
+fn gvisor_platform_selection_and_error_classification() {
+    assert_eq!(
+        resolve_gvisor_platforms_from(None).unwrap(),
+        vec!["systrap".to_string(), "ptrace".to_string()]
+    );
+    assert_eq!(
+        resolve_gvisor_platforms_from(Some("  ")).unwrap(),
+        vec!["systrap".to_string(), "ptrace".to_string()]
+    );
+    assert_eq!(
+        resolve_gvisor_platforms_from(Some("ptrace")).unwrap(),
+        vec!["ptrace".to_string()]
+    );
+    assert_eq!(
+        resolve_gvisor_platforms_from(Some("SYSTRAP")).unwrap(),
+        vec!["systrap".to_string()]
+    );
+    assert_eq!(
+        resolve_gvisor_platforms_from(Some("kvm")).unwrap(),
+        vec!["kvm".to_string()]
+    );
+    assert!(matches!(
+        resolve_gvisor_platforms_from(Some("--bad-flag")),
+        Err(SandboxInitError::InvalidConfig(_))
+    ));
+
+    assert!(is_gvisor_platform_unavailable_error(
+        "creating container: error creating platform \"systrap\": operation not permitted"
+    ));
+    assert!(is_gvisor_platform_unavailable_error(
+        "failed to create platform systrap: function not implemented"
+    ));
+    assert!(!is_gvisor_platform_unavailable_error(""));
+    assert!(!is_gvisor_platform_unavailable_error(
+        "cat: /nonexistent: No such file or directory"
+    ));
+
+    assert!(is_gvisor_runtime_startup_error(
+        "running container: rootless requires user namespaces"
+    ));
+    assert!(!is_gvisor_runtime_startup_error(
+        "normal guest stderr output"
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gvisor_live_exec_enforces_isolation_when_runsc_present() {
+    let require_live = std::env::var("WARDLINE_REQUIRE_LIVE_GVISOR").as_deref() == Ok("1");
+    if find_runsc_binary().is_none() {
+        if require_live {
+            panic!("WARDLINE_REQUIRE_LIVE_GVISOR=1 but runsc binary was not found on host");
+        }
+        eprintln!("[gvisor-live] runsc not installed; skipping live Tier 1.5 test");
+        return;
+    }
+
+    let echo_bin = if Path::new("/bin/echo").exists() {
+        "/bin/echo"
+    } else {
+        "/usr/bin/echo"
+    };
+    let backend = GvisorBackend::default();
+    let echo_cfg = SpawnConfig {
+        executable: echo_bin.into(),
+        argv: Some(vec![echo_bin.into(), "WARDLINE_GVISOR_LIVE_OK".into()]),
+        working_dir: "/tmp".into(),
+        env_pairs: vec![("PATH".into(), "/usr/bin:/bin".into())],
+        isolation: IsolationLevel::L1_5,
+        timeout_ms: 15_000,
+        ..Default::default()
+    };
+
+    let echo_out = match backend.execute(&echo_cfg) {
+        Ok(out) => out,
+        Err(SandboxInitError::IsolationUnavailable { reason, .. }) => {
+            if require_live {
+                panic!("WARDLINE_REQUIRE_LIVE_GVISOR=1 but live gVisor execution failed: {reason}");
+            }
+            eprintln!(
+                "[gvisor-live] skipping live gVisor assertions due to host kernel restriction: {reason}"
+            );
+            return;
+        }
+        Err(other) => panic!("unexpected gVisor init error: {other}"),
+    };
+
+    let echo_stdout = String::from_utf8_lossy(&echo_out.stdout);
+    let echo_stderr = String::from_utf8_lossy(&echo_out.stderr);
+    assert_eq!(
+        echo_out.exit_code, 0,
+        "live gVisor echo failed (detail={}, stdout={echo_stdout:?}, stderr={echo_stderr:?})",
+        echo_out.detail
+    );
+    assert!(!echo_out.timed_out);
+    assert!(!echo_out.effective_degraded);
+    assert!(
+        echo_stdout.contains("WARDLINE_GVISOR_LIVE_OK"),
+        "expected marker in gVisor stdout, got {echo_stdout:?}"
+    );
+
+    // Verify network isolation (--network=none: only lo interface), RO rootfs, and writable /tmp.
+    let net_probe_script = concat!(
+        "set -ef\n",
+        "non_lo=0\n",
+        "while IFS=: read -r iface _rest; do\n",
+        "  set -- $iface\n",
+        "  iface=\"${1:-}\"\n",
+        "  case \"$iface\" in\n",
+        "    \"\"|Inter-*|face|lo) ;;\n",
+        "    *) non_lo=1; echo \"UNEXPECTED_IFACE:$iface\" ;;\n",
+        "  esac\n",
+        "done < /proc/net/dev\n",
+        "[ \"$non_lo\" -eq 0 ] || exit 42\n",
+        "if (: > /wl_ro_escape) 2>/dev/null; then\n",
+        "  echo \"ROOTFS_WRITABLE_ESCAPE\"\n",
+        "  exit 43\n",
+        "fi\n",
+        "echo \"tmp_ok\" > /tmp/wl_probe\n",
+        "echo \"WARDLINE_GVISOR_ISOLATED_OK\"\n"
+    );
+    let probe_cfg = SpawnConfig {
+        executable: "/bin/sh".into(),
+        argv: Some(vec!["/bin/sh".into(), "-c".into(), net_probe_script.into()]),
+        working_dir: "/tmp".into(),
+        env_pairs: vec![("PATH".into(), "/usr/bin:/bin".into())],
+        isolation: IsolationLevel::L1_5,
+        timeout_ms: 15_000,
+        ..Default::default()
+    };
+    let probe_out = backend
+        .execute(&probe_cfg)
+        .expect("live gVisor network/rootfs probe should execute");
+    let probe_stdout = String::from_utf8_lossy(&probe_out.stdout);
+    let probe_stderr = String::from_utf8_lossy(&probe_out.stderr);
+    assert_eq!(
+        probe_out.exit_code, 0,
+        "live gVisor isolation probe failed (detail={}, stdout={probe_stdout:?}, stderr={probe_stderr:?})",
+        probe_out.detail
+    );
+    assert!(!probe_out.effective_degraded);
+    assert!(
+        probe_stdout.contains("WARDLINE_GVISOR_ISOLATED_OK"),
+        "expected isolation marker in stdout, got {probe_stdout:?}"
+    );
+}
+
+#[test]
+fn hcs_and_vz_runner_auto_discovery_respects_precedence_and_fails_closed() {
+    let tmp = TempDirGuard::new("l2_runner_disc");
+    let bin_dir = tmp.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+
+    let fake_exe = bin_dir.join("wardline");
+    fs::write(&fake_exe, b"fake-exe").unwrap();
+
+    let explicit_hcs = tmp.path().join("explicit-hcs.exe");
+    let env_hcs = tmp.path().join("env-hcs.exe");
+    let sibling_hcs = bin_dir.join(HCS_RUNNER_FILENAME);
+    fs::write(&explicit_hcs, b"explicit").unwrap();
+    fs::write(&env_hcs, b"env").unwrap();
+    fs::write(&sibling_hcs, b"sibling").unwrap();
+
+    // 1. Explicit runner wins over env and sibling.
+    assert_eq!(
+        find_hcs_runner_with(Some(&explicit_hcs), Some(&env_hcs), Some(&fake_exe)),
+        Some(explicit_hcs.clone())
+    );
+    // 2. Explicit missing path fails closed (never falls back to ambient env/sibling).
+    let missing = tmp.path().join("missing-runner.exe");
+    assert_eq!(
+        find_hcs_runner_with(Some(&missing), Some(&env_hcs), Some(&fake_exe)),
+        None
+    );
+    // 3. Env var wins over sibling when explicit is None.
+    assert_eq!(
+        find_hcs_runner_with(None, Some(&env_hcs), Some(&fake_exe)),
+        Some(env_hcs.clone())
+    );
+    // 4. Sibling next to current_exe is auto-discovered when explicit and env are absent.
+    assert_eq!(
+        find_hcs_runner_with(None, None, Some(&fake_exe)),
+        Some(sibling_hcs)
+    );
+    // 5. All absent -> None.
+    assert_eq!(find_hcs_runner_with(None, None, None), None);
+
+    // Same 3-tier precedence for macOS VZ runner.
+    let explicit_vz = tmp.path().join("explicit-vz");
+    let env_vz = tmp.path().join("env-vz");
+    let sibling_vz = bin_dir.join(VZ_RUNNER_FILENAME);
+    fs::write(&explicit_vz, b"explicit").unwrap();
+    fs::write(&env_vz, b"env").unwrap();
+    fs::write(&sibling_vz, b"sibling").unwrap();
+
+    assert_eq!(
+        find_vz_runner_with(Some(&explicit_vz), Some(&env_vz), Some(&fake_exe)),
+        Some(explicit_vz)
+    );
+    assert_eq!(
+        find_vz_runner_with(Some(&missing), Some(&env_vz), Some(&fake_exe)),
+        None
+    );
+    assert_eq!(
+        find_vz_runner_with(None, Some(&env_vz), Some(&fake_exe)),
+        Some(env_vz)
+    );
+    assert_eq!(
+        find_vz_runner_with(None, None, Some(&fake_exe)),
+        Some(sibling_vz)
+    );
+    assert_eq!(find_vz_runner_with(None, None, None), None);
+
+    // VzBackend::execute fails closed when configured runner_path does not exist.
+    let img_dir = tmp.path().join("vz_img");
+    fs::create_dir_all(&img_dir).unwrap();
+    let pk = create_signed_test_image(&img_dir, [0x91u8; 32], false);
+    let vz = VzBackend {
+        image_dir: Some(img_dir),
+        image_pubkey: Some(pk),
+        runner_path: Some(missing),
+    };
+    let cfg = SpawnConfig {
+        executable: "/bin/true".into(),
+        isolation: IsolationLevel::L2,
+        ..Default::default()
+    };
+    assert!(matches!(
+        vz.execute(&cfg),
+        Err(SandboxInitError::IsolationUnavailable {
+            required: IsolationLevel::L2,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn hcs_and_vz_helper_execution_propagates_truncation_and_fails_closed_on_missing_binary() {
+    let tmp = TempDirGuard::new("l2_helper_cap");
+    let missing_bin = tmp.path().join("does-not-exist-runner");
+    let base_cfg = SpawnConfig {
+        executable: "/bin/echo".into(),
+        isolation: IsolationLevel::L2,
+        max_output_bytes: 32,
+        timeout_ms: 5_000,
+        ..Default::default()
+    };
+
+    let hcs_cfg_json = build_hcs_uvm_config(&base_cfg, tmp.path());
+    let vz_spec_json = build_vz_vm_spec(&base_cfg, tmp.path());
+    assert!(matches!(
+        run_hcs_helper_capped(&missing_bin, &hcs_cfg_json, &base_cfg),
+        Err(SandboxInitError::IsolationUnavailable {
+            required: IsolationLevel::L2,
+            ..
+        })
+    ));
+    assert!(matches!(
+        run_vz_helper_capped(&missing_bin, &vz_spec_json, &base_cfg),
+        Err(SandboxInitError::IsolationUnavailable {
+            required: IsolationLevel::L2,
+            ..
+        })
+    ));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let helper = tmp.path().join("mock-l2-helper.sh");
+        let script = concat!(
+            "#!/bin/sh\n",
+            "if [ \"$1\" != \"--hcs-config-json\" ] && [ \"$1\" != \"--vz-spec-json\" ]; then exit 21; fi\n",
+            "if [ \"$3\" != \"--exec\" ]; then exit 22; fi\n",
+            "printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'\n",
+            "printf 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB' 1>&2\n"
+        );
+        fs::write(&helper, script).unwrap();
+        let mut perms = fs::metadata(&helper).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&helper, perms).unwrap();
+
+        let hcs_out = run_hcs_helper_capped(&helper, &hcs_cfg_json, &base_cfg)
+            .expect("capped HCS helper run");
+        assert_eq!(hcs_out.exit_code, 0);
+        assert_eq!(hcs_out.stdout.len(), 32);
+        assert_eq!(hcs_out.stderr.len(), 32);
+        assert!(hcs_out.stdout_truncated);
+        assert!(hcs_out.stderr_truncated);
+        assert!(!hcs_out.effective_degraded);
+
+        // Full VzBackend::execute path with signed golden image + capped output propagation.
+        let img_dir = tmp.path().join("signed_vz");
+        fs::create_dir_all(&img_dir).unwrap();
+        let pk = create_signed_test_image(&img_dir, [0x92u8; 32], false);
+        let vz_backend = VzBackend {
+            image_dir: Some(img_dir),
+            image_pubkey: Some(pk),
+            runner_path: Some(helper.clone()),
+        };
+        let vz_out = vz_backend
+            .execute(&base_cfg)
+            .expect("VzBackend execute with capped helper");
+        assert_eq!(vz_out.exit_code, 0);
+        assert_eq!(vz_out.stdout.len(), 32);
+        assert_eq!(vz_out.stderr.len(), 32);
+        assert!(vz_out.stdout_truncated);
+        assert!(vz_out.stderr_truncated);
+        assert!(!vz_out.effective_degraded);
+
+        // Under-cap run reports stdout_truncated=false and stderr_truncated=false.
+        let large_cfg = SpawnConfig {
+            max_output_bytes: 4096,
+            ..base_cfg.clone()
+        };
+        let uncapped = run_vz_helper_capped(&helper, &vz_spec_json, &large_cfg)
+            .expect("uncapped VZ helper run");
+        assert_eq!(uncapped.exit_code, 0);
+        assert_eq!(uncapped.stdout.len(), 72);
+        assert_eq!(uncapped.stderr.len(), 72);
+        assert!(!uncapped.stdout_truncated);
+        assert!(!uncapped.stderr_truncated);
+    }
+
+    #[cfg(windows)]
+    {
+        // Use the current test executable itself as a guaranteed native PE binary that prints
+        // >16 bytes of diagnostic output on unrecognized flags without shell/batch quirks.
+        let cur_exe = std::env::current_exe().expect("current test executable path");
+        let tiny_cap_cfg = SpawnConfig {
+            max_output_bytes: 16,
+            ..base_cfg
+        };
+        let out = run_hcs_helper_capped(&cur_exe, &hcs_cfg_json, &tiny_cap_cfg)
+            .expect("capped helper invocation on Windows");
+        assert_ne!(out.exit_code, 0);
+        assert!(out.stdout.len() <= 16);
+        assert!(out.stderr.len() <= 16);
+        assert!(
+            out.stdout_truncated || out.stderr_truncated,
+            "expected truncation flag when capping >16-byte diagnostic output to 16 bytes"
+        );
+        assert!(!out.effective_degraded);
+    }
 }

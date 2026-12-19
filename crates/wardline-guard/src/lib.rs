@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
 pub mod daemon;
+mod daemon_egress;
+mod daemon_escrow;
+mod daemon_exec;
 pub mod file_broker;
 pub mod pe_och;
 pub mod pipe_server;
@@ -20,7 +23,9 @@ use wardline_vault::VaultStore;
 pub use daemon::{GuardEngine, GuardRuntimeConfig, VerifiedCertInfo};
 pub use pipe_server::{send_pipe_request, serve_hardened_pipe, PipeClient};
 pub use protocol::{
-    compute_request_pop_digest, GuardRequest, GuardResponse, PolicyReloadPayload, DEFAULT_PIPE_NAME,
+    compute_request_pop_digest, ApprovalDecidePayload, CertRevokeListPayload,
+    ConsoleSnapshotPayload, GuardRequest, GuardResponse, PendingApprovalSummary,
+    PolicyReloadPayload, DEFAULT_PIPE_NAME,
 };
 pub use reload::{PolicyReloader, ReloadOutcome};
 

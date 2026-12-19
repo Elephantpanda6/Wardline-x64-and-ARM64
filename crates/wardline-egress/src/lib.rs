@@ -2,16 +2,24 @@
 
 pub mod budgets;
 pub mod client;
+pub mod proxy;
 pub mod ssrf;
+pub mod stream;
 
-pub use budgets::BudgetStore;
+pub use budgets::{BudgetStore, GLOBAL_BUDGET_KEY};
+/// Alias for [`BudgetStore`] for callers referencing the durable egress budget tracker.
+pub type BudgetTracker = BudgetStore;
 pub use client::{
     decode_chunked_body, execute_egress_request, execute_egress_request_bounded,
     execute_egress_request_full, execute_egress_request_with_budgets,
-    execute_egress_with_cert_budgets, validate_response_encoding_headers, EgressRequest,
-    EgressResponse,
+    execute_egress_with_cert_budgets, validate_response_encoding_headers, EgressClient,
+    EgressRequest, EgressResponse,
+};
+pub use proxy::{
+    start_egress_proxy, EgressProxyHandle, ProxyConfig, ProxyStats, ProxyStatsSnapshot,
 };
 pub use ssrf::{resolve_and_pin_addresses, validate_host_name, validate_ip_addr};
+pub use stream::{SseEvent, SseFetchResult, SseParser, StreamScrubber};
 
 use thiserror::Error;
 

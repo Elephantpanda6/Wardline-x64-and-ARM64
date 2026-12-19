@@ -2235,3 +2235,170 @@ reason = "protected config requires approval"
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&outside);
 }
+
+#[test]
+fn adv_12_escrow_remaps_absolute_approval_require_for_paths() {
+    let dir = fresh_temp_dir("adv12");
+    let out_dir = dir.join("out");
+    let secrets_dir = out_dir.join("secrets");
+    std::fs::create_dir_all(&secrets_dir).unwrap();
+    let approvals_path = dir.join("approvals.redb");
+
+    let abs_protected = out_dir.join("abs_protected.yml");
+    let abs_glob = secrets_dir.join("*.key");
+    let abs_protected_toml = abs_protected.to_string_lossy().replace('\\', "\\\\");
+    let abs_glob_toml = abs_glob.to_string_lossy().replace('\\', "\\\\");
+
+    let policy = CompiledPolicy::from_toml_str(&format!(
+        r#"
+version = 1
+name = "adv12-escrow-abs-approval"
+[execution]
+isolation = "L0"
+[filesystem]
+workspace_read = ["."]
+workspace_write = ["./out"]
+workspace_mode = "escrow"
+[approvals]
+require_on_write = false
+[[approvals.require_for]]
+action = "fs_write"
+paths = ["{abs_protected_toml}", "{abs_glob_toml}", "out/rel_protected.yml"]
+reason = "protected config requires approval even inside escrow"
+[provenance]
+enabled = false
+"#
+    ))
+    .unwrap();
+
+    let mut engine = GuardEngine::new(GuardRuntimeConfig {
+        policy,
+        base_dir: dir.clone(),
+        vault: None,
+        approvals: Some(ApprovalStore::open(&approvals_path).unwrap()),
+        crl: None,
+        revocation_list: None,
+        budgets: None,
+        session_state: None,
+        wal: None,
+        cert_root_pubkey: None,
+        require_cert: false,
+    });
+
+    let shadow_dir = match engine.handle_request(GuardRequest::EscrowBegin {
+        label: Some("adv12-abs-approval".into()),
+        cert_chain: None,
+    }) {
+        GuardResponse::Ok { payload } => PathBuf::from(payload["shadow_dir"].as_str().unwrap()),
+        other => panic!("expected EscrowBegin Ok, got {other:?}"),
+    };
+
+    // 1. Absolute [approvals.require_for] path MUST still require approval inside active escrow
+    //    when targeted via a relative path.
+    let tid_rel = match engine.handle_request(GuardRequest::BrokerFileWrite {
+        path: "out/abs_protected.yml".into(),
+        content_b64: B64.encode(b"approved-via-rel"),
+        append: false,
+        cert_chain: None,
+        approval_ticket_id: None,
+    }) {
+        GuardResponse::ApprovalRequired { ticket_id, .. } => ticket_id,
+        other => panic!(
+            "expected ApprovalRequired for remapped absolute approval path (relative write), got {other:?}"
+        ),
+    };
+    assert!(!shadow_dir.join("out").join("abs_protected.yml").exists());
+    assert!(!abs_protected.exists());
+
+    // 2. Approving the ticket allows the write into shadow_dir while leaving base_dir untouched.
+    ApprovalStore::open(&approvals_path)
+        .unwrap()
+        .approve(tid_rel, "operator", now_secs(), None)
+        .unwrap();
+    assert!(matches!(
+        engine.handle_request(GuardRequest::BrokerFileWrite {
+            path: "out/abs_protected.yml".into(),
+            content_b64: B64.encode(b"approved-via-rel"),
+            append: false,
+            cert_chain: None,
+            approval_ticket_id: Some(tid_rel),
+        }),
+        GuardResponse::Ok { .. }
+    ));
+    assert_eq!(
+        std::fs::read(shadow_dir.join("out").join("abs_protected.yml")).unwrap(),
+        b"approved-via-rel"
+    );
+    assert!(!abs_protected.exists());
+
+    // 3. Targeting the same absolute [approvals.require_for] path by its absolute host path
+    //    inside active escrow ALSO requires approval.
+    let abs_write = engine.handle_request(GuardRequest::BrokerFileWrite {
+        path: abs_protected.to_string_lossy().into_owned(),
+        content_b64: B64.encode(b"overwrite-via-abs"),
+        append: false,
+        cert_chain: None,
+        approval_ticket_id: None,
+    });
+    assert!(
+        matches!(abs_write, GuardResponse::ApprovalRequired { .. }),
+        "expected ApprovalRequired for absolute write to remapped approval path, got {abs_write:?}"
+    );
+
+    // 4. Absolute glob path under base_dir ALSO remaps cleanly into shadow_dir.
+    let glob_write = engine.handle_request(GuardRequest::BrokerFileWrite {
+        path: "out/secrets/prod.key".into(),
+        content_b64: B64.encode(b"secret-key-material"),
+        append: false,
+        cert_chain: None,
+        approval_ticket_id: None,
+    });
+    assert!(
+        matches!(glob_write, GuardResponse::ApprovalRequired { .. }),
+        "expected ApprovalRequired for remapped absolute glob approval path, got {glob_write:?}"
+    );
+    assert!(!shadow_dir
+        .join("out")
+        .join("secrets")
+        .join("prod.key")
+        .exists());
+
+    // 5. Relative path rules remain intact inside active escrow.
+    let rel_rule_write = engine.handle_request(GuardRequest::BrokerFileWrite {
+        path: "out/rel_protected.yml".into(),
+        content_b64: B64.encode(b"rel-protected"),
+        append: false,
+        cert_chain: None,
+        approval_ticket_id: None,
+    });
+    assert!(
+        matches!(rel_rule_write, GuardResponse::ApprovalRequired { .. }),
+        "expected ApprovalRequired for relative approval path inside escrow, got {rel_rule_write:?}"
+    );
+
+    // 6. Unprotected sibling file writes directly into shadow_dir without approval.
+    assert!(matches!(
+        engine.handle_request(GuardRequest::BrokerFileWrite {
+            path: "out/normal.txt".into(),
+            content_b64: B64.encode(b"unprotected-ok"),
+            append: false,
+            cert_chain: None,
+            approval_ticket_id: None,
+        }),
+        GuardResponse::Ok { .. }
+    ));
+    assert_eq!(
+        std::fs::read(shadow_dir.join("out").join("normal.txt")).unwrap(),
+        b"unprotected-ok"
+    );
+
+    assert!(matches!(
+        engine.handle_request(GuardRequest::EscrowRollback { cert_chain: None }),
+        GuardResponse::Ok { .. }
+    ));
+    assert!(!abs_protected.exists());
+    assert!(!out_dir.join("normal.txt").exists());
+
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}

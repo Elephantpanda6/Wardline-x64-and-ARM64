@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -13,6 +13,105 @@ use crate::driver::{IsolationBackend, SandboxInitError};
 use crate::{EngineStatus, HostCapabilitiesRaw, SpawnConfig, SpawnOutput};
 
 const RUNSC_FIXED_PATHS: &[&str] = &["/usr/bin/runsc", "/usr/local/bin/runsc"];
+
+/// Standard read-only host runtime paths bind-mounted into rootless gVisor bundles so host
+/// executables (`/bin/echo`, `/usr/bin/env`, `/bin/sh`, etc.) and shared libraries resolve
+/// cleanly without requiring Docker or a full container rootfs image.
+pub const HOST_RUNTIME_RO_MOUNTS: &[&str] = &[
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+    "/etc/ld.so.cache",
+];
+
+/// Resolves the ordered list of gVisor platforms to try.
+///
+/// Honors `WARDLINE_GVISOR_PLATFORM` when set (validating `systrap`, `ptrace`, or `kvm` with no
+/// silent fallback). Otherwise defaults to `systrap` with a single fallback retry on `ptrace` for
+/// nested or restricted CI kernels.
+pub fn resolve_gvisor_platforms() -> Result<Vec<String>, SandboxInitError> {
+    let raw = std::env::var("WARDLINE_GVISOR_PLATFORM").ok();
+    resolve_gvisor_platforms_from(raw.as_deref())
+}
+
+pub fn resolve_gvisor_platforms_from(
+    override_val: Option<&str>,
+) -> Result<Vec<String>, SandboxInitError> {
+    if let Some(raw) = override_val.map(str::trim).filter(|s| !s.is_empty()) {
+        let normalized = raw.to_ascii_lowercase();
+        match normalized.as_str() {
+            "systrap" | "ptrace" | "kvm" => return Ok(vec![normalized]),
+            _ => {
+                return Err(SandboxInitError::InvalidConfig(format!(
+                    "unsupported WARDLINE_GVISOR_PLATFORM '{raw}' (expected systrap, ptrace, or kvm)"
+                )));
+            }
+        }
+    }
+    Ok(vec!["systrap".to_string(), "ptrace".to_string()])
+}
+
+/// Detects gVisor `runsc` stderr output indicating that the selected syscall interception platform
+/// (such as `systrap`) is unavailable on the host kernel and retrying `ptrace` is appropriate.
+pub fn is_gvisor_platform_unavailable_error(stderr: &str) -> bool {
+    let trimmed = stderr.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    let has_err_indicator = low.contains("error")
+        || low.contains("failed")
+        || low.contains("unsupported")
+        || low.contains("not supported")
+        || low.contains("unavailable")
+        || low.contains("cannot")
+        || low.contains("unable")
+        || low.contains("not permitted")
+        || low.contains("permission denied")
+        || low.contains("not implemented")
+        || low.contains("stub");
+    if low.contains("systrap") && has_err_indicator {
+        return true;
+    }
+    if low.contains("creating platform")
+        || low.contains("create platform")
+        || low.contains("unsupported platform")
+    {
+        return true;
+    }
+    let is_container_init = low.contains("creating container")
+        || low.contains("starting container")
+        || low.contains("booting container")
+        || low.contains("running container");
+    is_container_init
+        && (low.contains("seccomp")
+            || low.contains("stub")
+            || low.contains("function not implemented")
+            || low.contains("not supported")
+            || low.contains("operation not permitted"))
+}
+
+/// Detects `runsc` runtime initialization failures (before the guest process starts) so
+/// `GvisorBackend::execute` fails closed with `IsolationUnavailable` rather than masking a broken
+/// sandbox as a normal guest exit code.
+pub fn is_gvisor_runtime_startup_error(stderr: &str) -> bool {
+    if is_gvisor_platform_unavailable_error(stderr) {
+        return true;
+    }
+    let low = stderr.to_ascii_lowercase();
+    low.contains("creating container")
+        || low.contains("starting container")
+        || low.contains("booting container")
+        || low.contains("running container:")
+        || low.contains("cannot create container")
+        || low.contains("cannot start container")
+        || low.contains("error running container")
+        || low.contains("failed to start container")
+        || low.contains("rootless requires")
+        || low.contains("user namespace")
+}
 
 fn is_executable_file(p: &Path) -> bool {
     let Ok(meta) = fs::metadata(p) else {
@@ -82,7 +181,8 @@ pub fn ensure_no_symlinks_under(path: &Path) -> Result<(), SandboxInitError> {
 }
 
 /// Builds a hardened OCI 1.0.2 runtime spec for gVisor `runsc` with:
-/// - Read-only rootfs + read-only host system bind mounts (`/usr`, `/bin`, `/lib`, `/lib64`)
+/// - Read-only rootfs + read-only host system bind mounts (`/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/etc/ld.so.cache`)
+/// - Isolated read-write `tmpfs` at `/tmp` (`nosuid,nodev,noexec,mode=1777,size=64m`)
 /// - Explicit `ro_paths` (`rbind,ro,nosuid,nodev`) and `rw_paths` (`rbind,rw,nosuid,nodev`)
 /// - Empty Linux capabilities & empty device list
 /// - Strict resource limits (`memory`, `pids`, `cpu`) and isolated `network` namespace
@@ -130,33 +230,55 @@ pub fn build_oci_config_json(cfg: &SpawnConfig, rootfs_dir: &Path) -> Value {
         }),
     ];
 
-    for sys_dir in ["/usr", "/bin", "/lib", "/lib64", "/etc/ld.so.cache"] {
-        if Path::new(sys_dir).exists() {
+    let explicit_tmp = cfg
+        .ro_paths
+        .iter()
+        .chain(cfg.rw_paths.iter())
+        .any(|p| p.trim() == "/tmp");
+    if !explicit_tmp {
+        mounts.push(json!({
+            "destination": "/tmp",
+            "type": "tmpfs",
+            "source": "tmpfs",
+            "options": ["nosuid", "nodev", "noexec", "mode=1777", "size=64m"]
+        }));
+    }
+
+    for sys_dir in HOST_RUNTIME_RO_MOUNTS {
+        if Path::new(sys_dir).exists() && !cfg.ro_paths.iter().any(|p| p.trim() == *sys_dir) {
+            let is_file = fs::metadata(sys_dir).is_ok_and(|m| m.is_file());
+            let bind_opt = if is_file { "bind" } else { "rbind" };
             mounts.push(json!({
                 "destination": sys_dir,
                 "type": "bind",
                 "source": sys_dir,
-                "options": ["rbind", "ro", "nosuid", "nodev"]
+                "options": [bind_opt, "ro", "nosuid", "nodev"]
             }));
         }
     }
     for ro in &cfg.ro_paths {
-        if !ro.trim().is_empty() {
+        let trimmed = ro.trim();
+        if !trimmed.is_empty() {
+            let is_file = fs::metadata(trimmed).is_ok_and(|m| m.is_file());
+            let bind_opt = if is_file { "bind" } else { "rbind" };
             mounts.push(json!({
                 "destination": ro,
                 "type": "bind",
                 "source": ro,
-                "options": ["rbind", "ro", "nosuid", "nodev"]
+                "options": [bind_opt, "ro", "nosuid", "nodev"]
             }));
         }
     }
     for rw in &cfg.rw_paths {
-        if !rw.trim().is_empty() {
+        let trimmed = rw.trim();
+        if !trimmed.is_empty() {
+            let is_file = fs::metadata(trimmed).is_ok_and(|m| m.is_file());
+            let bind_opt = if is_file { "bind" } else { "rbind" };
             mounts.push(json!({
                 "destination": rw,
                 "type": "bind",
                 "source": rw,
-                "options": ["rbind", "rw", "nosuid", "nodev"]
+                "options": [bind_opt, "rw", "nosuid", "nodev"]
             }));
         }
     }
@@ -224,8 +346,109 @@ pub fn build_oci_config_json(cfg: &SpawnConfig, rootfs_dir: &Path) -> Value {
     })
 }
 
+fn create_rootfs_mountpoint(
+    rootfs: &Path,
+    dest: &str,
+    is_file: bool,
+) -> Result<(), SandboxInitError> {
+    let trimmed = dest.trim();
+    if trimmed.is_empty() || trimmed == "/" {
+        return Ok(());
+    }
+    let mut rel = PathBuf::new();
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(seg) => rel.push(seg),
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(SandboxInitError::InvalidConfig(format!(
+                    "unsafe mount destination '{dest}' rejected for gVisor rootfs"
+                )));
+            }
+        }
+    }
+    if rel.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let target = rootfs.join(&rel);
+    if is_file {
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                SandboxInitError::InvalidConfig(format!(
+                    "failed creating parent directory for mountpoint '{}': {e}",
+                    target.display()
+                ))
+            })?;
+        }
+        if !target.exists() {
+            fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .open(&target)
+                .map_err(|e| {
+                    SandboxInitError::InvalidConfig(format!(
+                        "failed creating file mountpoint '{}': {e}",
+                        target.display()
+                    ))
+                })?;
+        }
+    } else {
+        fs::create_dir_all(&target).map_err(|e| {
+            SandboxInitError::InvalidConfig(format!(
+                "failed creating directory mountpoint '{}': {e}",
+                target.display()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+/// Ensures empty mountpoint directories (or empty regular files for file bind mounts such as
+/// `/etc/ld.so.cache`) exist inside `bundle/rootfs/` for every mount destination in `oci_spec`
+/// as well as `working_dir` and baseline system runtime paths.
+pub fn prepare_rootfs_mountpoints(
+    rootfs: &Path,
+    oci_spec: &Value,
+    working_dir: &str,
+) -> Result<(), SandboxInitError> {
+    fs::create_dir_all(rootfs).map_err(|e| SandboxInitError::InvalidConfig(e.to_string()))?;
+    for sub in [
+        "proc", "dev", "tmp", "usr", "bin", "sbin", "lib", "lib64", "etc",
+    ] {
+        fs::create_dir_all(rootfs.join(sub))
+            .map_err(|e| SandboxInitError::InvalidConfig(e.to_string()))?;
+    }
+    if let Some(mounts) = oci_spec.get("mounts").and_then(Value::as_array) {
+        for mount in mounts {
+            let Some(dest) = mount.get("destination").and_then(Value::as_str) else {
+                continue;
+            };
+            let is_bind = mount
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t == "bind");
+            let is_file = if is_bind {
+                mount
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .and_then(|src| fs::metadata(src).ok())
+                    .is_some_and(|m| m.is_file())
+            } else {
+                false
+            };
+            create_rootfs_mountpoint(rootfs, dest, is_file)?;
+        }
+    }
+    if !working_dir.trim().is_empty() && working_dir.trim() != "/" {
+        create_rootfs_mountpoint(rootfs, working_dir, false)?;
+    }
+    Ok(())
+}
+
 struct BundleCleanupGuard {
     runsc: PathBuf,
+    state_dir: PathBuf,
     cid: String,
     bundle: PathBuf,
 }
@@ -233,7 +456,17 @@ struct BundleCleanupGuard {
 impl Drop for BundleCleanupGuard {
     fn drop(&mut self) {
         let _ = Command::new(&self.runsc)
-            .args(["--rootless", "delete", "--force", &self.cid])
+            .args([
+                "--rootless",
+                "--root",
+                &self.state_dir.display().to_string(),
+                "delete",
+                "--force",
+                &self.cid,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .status();
         let _ = fs::remove_dir_all(&self.bundle);
     }
@@ -306,126 +539,166 @@ impl IsolationBackend for GvisorBackend {
             required: cfg.isolation,
             reason: "runsc --version probe failed".into(),
         })?;
+        let platforms = resolve_gvisor_platforms()?;
 
-        let cid = format!("wl-{}", Uuid::new_v4());
         let tmp_base =
             fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
-        let bundle = tmp_base.join(&cid);
-        ensure_no_symlinks_under(&bundle)?;
-        let rootfs = bundle.join("rootfs");
-        fs::create_dir_all(&rootfs).map_err(|e| SandboxInitError::InvalidConfig(e.to_string()))?;
-        for sub in ["proc", "dev", "tmp", "usr", "bin", "lib", "lib64", "etc"] {
-            let _ = fs::create_dir_all(rootfs.join(sub));
-        }
-        let _ = wardline_platform::acl::protect_path_owner_only(&bundle);
-
-        let _cleanup = BundleCleanupGuard {
-            runsc: runsc.clone(),
-            cid: cid.clone(),
-            bundle: bundle.clone(),
-        };
-
-        let oci = build_oci_config_json(cfg, &rootfs);
-        let oci_bytes = serde_json::to_vec_pretty(&oci)
-            .map_err(|e| SandboxInitError::InvalidConfig(e.to_string()))?;
-        fs::write(bundle.join("config.json"), oci_bytes)
-            .map_err(|e| SandboxInitError::InvalidConfig(e.to_string()))?;
-
-        let mut child = Command::new(&runsc)
-            .args([
-                "--rootless",
-                "--network=none",
-                "run",
-                "--bundle",
-                &bundle.display().to_string(),
-                &cid,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| SandboxInitError::IsolationUnavailable {
-                required: cfg.isolation,
-                reason: format!("failed spawning runsc: {e}"),
-            })?;
-
         let cap = cfg.max_output_bytes.max(4096);
-        let out_rx = child.stdout.take().map(|out| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            thread::spawn(move || {
-                let _ = tx.send(read_capped_and_drain(out, cap));
-            });
-            rx
-        });
-        let err_rx = child.stderr.take().map(|err| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            thread::spawn(move || {
-                let _ = tx.send(read_capped_and_drain(err, cap));
-            });
-            rx
-        });
-
         let timeout = Duration::from_millis(u64::from(cfg.timeout_ms.max(100)));
-        let start = Instant::now();
-        let mut timed_out = false;
-        let exit_code = loop {
-            match child.try_wait() {
-                Ok(Some(st)) => break st.code().unwrap_or(1) as u32,
-                Ok(None) => {
-                    if start.elapsed() >= timeout {
-                        timed_out = true;
-                        let _ = child.kill();
-                        let _ = Command::new(&runsc)
-                            .args(["--rootless", "kill", &cid, "SIGKILL"])
-                            .status();
-                        let _ = child.wait();
-                        break 137;
+
+        for (attempt_idx, platform) in platforms.iter().enumerate() {
+            let cid = format!("wl-{}", Uuid::new_v4());
+            let bundle = tmp_base.join(&cid);
+            ensure_no_symlinks_under(&bundle)?;
+            let rootfs = bundle.join("rootfs");
+            let state_dir = bundle.join("state");
+            fs::create_dir_all(&state_dir)
+                .map_err(|e| SandboxInitError::InvalidConfig(e.to_string()))?;
+
+            let _cleanup = BundleCleanupGuard {
+                runsc: runsc.clone(),
+                state_dir: state_dir.clone(),
+                cid: cid.clone(),
+                bundle: bundle.clone(),
+            };
+
+            let oci = build_oci_config_json(cfg, &rootfs);
+            prepare_rootfs_mountpoints(&rootfs, &oci, &cfg.working_dir)?;
+            let _ = wardline_platform::acl::protect_path_owner_only(&bundle);
+
+            let oci_bytes = serde_json::to_vec_pretty(&oci)
+                .map_err(|e| SandboxInitError::InvalidConfig(e.to_string()))?;
+            fs::write(bundle.join("config.json"), oci_bytes)
+                .map_err(|e| SandboxInitError::InvalidConfig(e.to_string()))?;
+
+            let platform_flag = format!("--platform={platform}");
+            let state_arg = state_dir.display().to_string();
+            let bundle_arg = bundle.display().to_string();
+            let mut child = Command::new(&runsc)
+                .args([
+                    "--rootless",
+                    "--ignore-cgroups",
+                    "--network=none",
+                    &platform_flag,
+                    "--root",
+                    &state_arg,
+                    "run",
+                    "--bundle",
+                    &bundle_arg,
+                    &cid,
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| SandboxInitError::IsolationUnavailable {
+                    required: cfg.isolation,
+                    reason: format!("failed spawning runsc ({platform}): {e}"),
+                })?;
+
+            let out_rx = child.stdout.take().map(|out| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                thread::spawn(move || {
+                    let _ = tx.send(read_capped_and_drain(out, cap));
+                });
+                rx
+            });
+            let err_rx = child.stderr.take().map(|err| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                thread::spawn(move || {
+                    let _ = tx.send(read_capped_and_drain(err, cap));
+                });
+                rx
+            });
+
+            let start = Instant::now();
+            let mut timed_out = false;
+            let exit_code = loop {
+                match child.try_wait() {
+                    Ok(Some(st)) => break st.code().unwrap_or(1) as u32,
+                    Ok(None) => {
+                        if start.elapsed() >= timeout {
+                            timed_out = true;
+                            let _ = child.kill();
+                            let _ = Command::new(&runsc)
+                                .args(["--rootless", "--root", &state_arg, "kill", &cid, "SIGKILL"])
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .status();
+                            let _ = child.wait();
+                            break 137;
+                        }
+                        thread::sleep(Duration::from_millis(5));
                     }
-                    thread::sleep(Duration::from_millis(5));
+                    Err(_) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break 1;
+                    }
                 }
-                Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break 1;
+            };
+
+            let drain_deadline = Instant::now() + Duration::from_secs(5);
+            let (stdout, stdout_truncated) = out_rx
+                .and_then(|rx| {
+                    rx.recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
+                        .ok()
+                })
+                .unwrap_or_default();
+            let (stderr, stderr_truncated) = err_rx
+                .and_then(|rx| {
+                    rx.recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
+                        .ok()
+                })
+                .unwrap_or_default();
+
+            if !timed_out && exit_code != 0 && stdout.is_empty() {
+                let stderr_text = String::from_utf8_lossy(&stderr);
+                let has_fallback = attempt_idx + 1 < platforms.len();
+                if has_fallback && is_gvisor_platform_unavailable_error(&stderr_text) {
+                    continue;
+                }
+                if is_gvisor_runtime_startup_error(&stderr_text) {
+                    return Err(SandboxInitError::IsolationUnavailable {
+                        required: cfg.isolation,
+                        reason: format!(
+                            "gVisor runsc ({ver}, platform={platform}) failed to start sandbox: {}",
+                            stderr_text.trim()
+                        ),
+                    });
                 }
             }
-        };
 
-        let drain_deadline = Instant::now() + Duration::from_secs(5);
-        let (stdout, stdout_truncated) = out_rx
-            .and_then(|rx| {
-                rx.recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
-                    .ok()
-            })
-            .unwrap_or_default();
-        let (stderr, stderr_truncated) = err_rx
-            .and_then(|rx| {
-                rx.recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
-                    .ok()
-            })
-            .unwrap_or_default();
+            return Ok(SpawnOutput {
+                status: if timed_out {
+                    EngineStatus::TimeoutKilled
+                } else {
+                    EngineStatus::Ok
+                },
+                win32_error: 0,
+                exit_code,
+                timed_out,
+                oom_killed: false,
+                emulation_detected: false,
+                acg_applied: false,
+                pid: 0,
+                peak_memory_bytes: 0,
+                cpu_time_us: 0,
+                stdout,
+                stderr,
+                detail: format!("gVisor runsc ({ver}, platform={platform}) OCI execution finished"),
+                stdout_truncated,
+                stderr_truncated,
+                effective_degraded: false,
+            });
+        }
 
-        Ok(SpawnOutput {
-            status: if timed_out {
-                EngineStatus::TimeoutKilled
-            } else {
-                EngineStatus::Ok
-            },
-            win32_error: 0,
-            exit_code,
-            timed_out,
-            oom_killed: false,
-            emulation_detected: false,
-            acg_applied: false,
-            pid: 0,
-            peak_memory_bytes: 0,
-            cpu_time_us: 0,
-            stdout,
-            stderr,
-            detail: format!("gVisor runsc ({ver}) OCI execution finished"),
-            stdout_truncated,
-            stderr_truncated,
-            effective_degraded: false,
+        Err(SandboxInitError::IsolationUnavailable {
+            required: cfg.isolation,
+            reason: format!(
+                "gVisor runsc ({ver}) exhausted all platforms without starting sandbox"
+            ),
         })
     }
 
@@ -433,6 +706,9 @@ impl IsolationBackend for GvisorBackend {
         if let (Some(cid), Some(runsc)) = (self.active_container.take(), find_runsc_binary()) {
             let _ = Command::new(runsc)
                 .args(["--rootless", "delete", "--force", &cid])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
                 .status();
         }
     }

@@ -158,6 +158,27 @@ pub fn build(b: *std.Build) void {
     const common_tests_step = b.step("common-tests", "Run shared cross-OS binary classifier and ABI tests");
     common_tests_step.dependOn(&b.addRunArtifact(test_common_host).step);
 
+    const hcs_target = b.resolveTargetQuery(.{
+        .cpu_arch = if (builtin.os.tag == .windows) builtin.cpu.arch else .x86_64,
+        .os_tag = .windows,
+        .abi = .gnu,
+    });
+    const hcs_runner_mod = b.createModule(.{
+        .root_source_file = b.path("platforms/win-hcs/wardline_hcs_runner.zig"),
+        .target = hcs_target,
+        .optimize = optimize,
+    });
+    const hcs_runner_exe = b.addExecutable(.{
+        .name = "wardline-hcs-runner",
+        .root_module = hcs_runner_mod,
+    });
+    const hcs_runner_install = b.addInstallArtifact(hcs_runner_exe, .{});
+    const hcs_runner_step = b.step(
+        "hcs-runner",
+        "Build native Windows Hyper-V HCS L2 MicroVM runner (wardline-hcs-runner.exe)",
+    );
+    hcs_runner_step.dependOn(&hcs_runner_install.step);
+
     const test_win_x64 = b.addTest(.{ .name = "win-x64-tests", .root_module = win_x64_mod });
     const test_win_arm64 = b.addTest(.{ .name = "win-arm64-tests", .root_module = win_arm64_mod });
     const test_linux_x64 = b.addTest(.{ .name = "linux-x64-tests", .root_module = linux_x64_mod });

@@ -7,12 +7,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use uuid::Uuid;
-use wardline_approval::{compute_bound_action_digest, ApprovalStore};
+use wardline_approval::ApprovalStore;
 use wardline_cert::{
     chain_budget_constraints, verify_cert_chain_with_revocations, verify_request_proof, CertProof,
     CrlStore, RevocationList, WardCertChain,
 };
-use wardline_core::binary::{inspect_binary_file, BinaryFormat};
 use wardline_core::capability::{
     host_matches_pattern, parse_canonical_destination, CapabilityScope,
 };
@@ -20,95 +19,42 @@ use wardline_core::path::{
     is_host_prefix_match, normalize_host_lexical_path, validate_safe_host_path,
 };
 use wardline_core::{
-    extract_opaque_handles, ActionRequest, ArchExecutionMode, ConfidentialityLevel, Decision,
-    IntegrityLevel, IsolationLevel, NetMethod, ProvenanceLabel, TargetArch, TargetOs,
+    ActionRequest, ConfidentialityLevel, Decision, IntegrityLevel, IsolationLevel, ProvenanceLabel,
+    TargetArch,
 };
-use wardline_egress::{execute_egress_with_cert_budgets, BudgetStore, EgressError, EgressRequest};
+use wardline_egress::BudgetStore;
 use wardline_log::{compute_argv_digest_hex, AuditEvent, WalWriter};
-use wardline_platform::cow::ShadowWorkspace;
-use wardline_platform::fs_safe::verify_no_reparse_from_root;
-use wardline_platform::PlatformError;
 use wardline_policy::manifest::WorkspaceMode;
-use wardline_policy::{
-    evaluate_action_explained, CompiledPolicy, ExecContext, SessionPhase, SessionState,
-};
-use wardline_sandbox::{
-    engine_identity, probe_capabilities, select_backend_for_tier_configured, EngineStatus,
-    L2RuntimeConfig, SandboxInitError, SpawnConfig,
-};
-use wardline_vault::{SecretBytes, StreamingScrubber, VaultStore};
-use zeroize::{Zeroize, Zeroizing};
+use wardline_policy::{CompiledPolicy, SessionPhase, SessionState};
+use wardline_sandbox::{engine_identity, probe_capabilities};
+use wardline_vault::{StreamingScrubber, VaultStore};
+use zeroize::Zeroizing;
 
 #[cfg(windows)]
 use crate::file_broker::canonicalize_existing_path_no_follow;
-use crate::file_broker::{
-    broker_read, broker_write_with_provenance, check_denied_prefixes,
-    is_path_within_policy_or_base, BrokerError,
-};
+use crate::file_broker::{broker_read, broker_write_with_provenance, BrokerError};
 use crate::pe_och::{ActiveEscrow, OpaqueHandleRegistry};
 use crate::protocol::{
-    compute_request_pop_digest, CapabilityLearnPayload, EscrowBeginPayload, EscrowCommitPayload,
-    EscrowRollbackPayload, EscrowStatusPayload, FileReadPayload, FileWritePayload, GuardRequest,
-    GuardResponse, HealthPayload, OpaqueInspectPayload, OpaqueMintPayload, PolicyReloadPayload,
-    ProvenanceStatusPayload, RunToolPayload, SessionAdvancePhasePayload,
+    compute_request_pop_digest, CapabilityLearnPayload, FileReadPayload, FileWritePayload,
+    GuardRequest, GuardResponse, HealthPayload, ProvenanceStatusPayload,
 };
-use crate::reload::{PolicyReloader, ReloadOutcome};
+use crate::reload::PolicyReloader;
 
-fn unix_now_secs() -> u64 {
+pub(crate) fn unix_now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
 
-fn unix_now_ms() -> u64 {
+pub(crate) fn unix_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
 }
 
-fn quote_win32_arg(arg: &str) -> String {
-    if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '\x0b', '"']) {
-        return arg.to_string();
-    }
-    let mut out = String::with_capacity(arg.len() + 2);
-    out.push('"');
-    let mut backslashes = 0usize;
-    for ch in arg.chars() {
-        if ch == '\\' {
-            backslashes += 1;
-        } else if ch == '"' {
-            for _ in 0..(backslashes * 2 + 1) {
-                out.push('\\');
-            }
-            out.push('"');
-            backslashes = 0;
-        } else {
-            for _ in 0..backslashes {
-                out.push('\\');
-            }
-            out.push(ch);
-            backslashes = 0;
-        }
-    }
-    for _ in 0..(backslashes * 2) {
-        out.push('\\');
-    }
-    out.push('"');
-    out
-}
-
-fn quote_win32_cmdline(exe: &str, args: &[String]) -> String {
-    let mut parts = Vec::with_capacity(1 + args.len());
-    parts.push(quote_win32_arg(exe));
-    for arg in args {
-        parts.push(quote_win32_arg(arg));
-    }
-    parts.join(" ")
-}
-
-fn canonicalize_if_exists(path: PathBuf) -> Result<PathBuf, String> {
+pub(crate) fn canonicalize_if_exists(path: PathBuf) -> Result<PathBuf, String> {
     if path.exists() || path.symlink_metadata().is_ok() {
         #[cfg(windows)]
         {
@@ -123,7 +69,7 @@ fn canonicalize_if_exists(path: PathBuf) -> Result<PathBuf, String> {
     }
 }
 
-fn resolve_working_dir(
+pub(crate) fn resolve_working_dir(
     base_dir: &Path,
     working_dir: Option<&str>,
     default_working_dir: &str,
@@ -160,7 +106,7 @@ fn fixed_system_path_dirs() -> Vec<PathBuf> {
     }
 }
 
-fn resolve_executable_with_origin(
+pub(crate) fn resolve_executable_with_origin(
     raw: &str,
     working_dir: &Path,
 ) -> Result<(PathBuf, bool), String> {
@@ -204,54 +150,6 @@ fn resolve_executable_with_origin(
     ))
 }
 
-struct SessionWorkspaceCopy {
-    dir: PathBuf,
-}
-
-impl SessionWorkspaceCopy {
-    fn create_from(src: &Path) -> std::io::Result<Self> {
-        let dst = std::env::temp_dir().join(format!(
-            "wardline_sess_{}_{}",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&dst)?;
-        if src.is_dir() {
-            copy_dir_no_symlinks(src, &dst)?;
-        }
-        Ok(Self { dir: dst })
-    }
-}
-
-impl Drop for SessionWorkspaceCopy {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-fn copy_dir_no_symlinks(src: &Path, dst: &Path) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if name == ".wardline" || name == ".git" || name == "target" {
-            continue;
-        }
-        let s_path = entry.path();
-        let meta = std::fs::symlink_metadata(&s_path)?;
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        let d_path = dst.join(name);
-        if meta.is_dir() {
-            std::fs::create_dir_all(&d_path)?;
-            copy_dir_no_symlinks(&s_path, &d_path)?;
-        } else if meta.is_file() {
-            std::fs::copy(&s_path, &d_path)?;
-        }
-    }
-    Ok(())
-}
-
 fn anchor_scope_path(raw: &str, base_dir: &Path) -> Result<String, String> {
     validate_safe_host_path(raw).map_err(|e| e.to_string())?;
     let norm = normalize_host_lexical_path(raw).map_err(|e| e.to_string())?;
@@ -279,57 +177,6 @@ fn anchor_scope_path(raw: &str, base_dir: &Path) -> Result<String, String> {
     Ok(lex)
 }
 
-fn is_trusted_system_exec_path(candidate: &str) -> bool {
-    #[cfg(windows)]
-    let roots: Vec<String> = {
-        let mut r = vec![std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string())];
-        for var in ["ProgramFiles", "ProgramFiles(x86)"] {
-            if let Ok(val) = std::env::var(var) {
-                if !val.trim().is_empty() {
-                    r.push(val);
-                }
-            }
-        }
-        r
-    };
-    #[cfg(unix)]
-    let roots: Vec<String> = {
-        let mut r = vec![
-            "/usr/bin".to_string(),
-            "/bin".to_string(),
-            "/usr/sbin".to_string(),
-            "/sbin".to_string(),
-            "/usr/lib".to_string(),
-            "/usr/libexec".to_string(),
-            "/usr/local/bin".to_string(),
-            "/usr/local/libexec".to_string(),
-        ];
-        if cfg!(target_os = "macos") {
-            r.push("/opt/homebrew/bin".to_string());
-            r.push("/opt/homebrew/Cellar".to_string());
-        }
-        r
-    };
-
-    for raw in roots {
-        let pb = PathBuf::from(&raw);
-        let norm = normalize_host_lexical_path(&raw).ok();
-        let canon = canonicalize_if_exists(pb)
-            .ok()
-            .and_then(|p| normalize_host_lexical_path(&p.to_string_lossy()).ok());
-        if norm
-            .as_deref()
-            .is_some_and(|r| is_host_prefix_match(candidate, r))
-            || canon
-                .as_deref()
-                .is_some_and(|r| is_host_prefix_match(candidate, r))
-        {
-            return true;
-        }
-    }
-    false
-}
-
 fn cert_scope_allows(
     scopes: &[CapabilityScope],
     req: &GuardRequest,
@@ -344,7 +191,10 @@ fn cert_scope_allows(
         | GuardRequest::EscrowStatus
         | GuardRequest::EscrowRollback { .. }
         | GuardRequest::SessionAdvancePhase { .. }
-        | GuardRequest::PolicyReload { .. } => Ok(()),
+        | GuardRequest::PolicyReload { .. }
+        | GuardRequest::ConsoleSnapshot { .. }
+        | GuardRequest::ApprovalDecide { .. }
+        | GuardRequest::CertRevokeList { .. } => Ok(()),
         GuardRequest::Authenticated { .. } => {
             Err("nested Authenticated request wrapper is not allowed".into())
         }
@@ -539,17 +389,17 @@ pub struct GuardRuntimeConfig {
 }
 
 pub struct GuardEngine {
-    cfg: GuardRuntimeConfig,
-    session_id: String,
-    session_counter: u64,
-    provenance: ProvenanceLabel,
-    opaque_registry: OpaqueHandleRegistry,
-    active_escrow: Option<ActiveEscrow>,
-    reloader: Option<PolicyReloader>,
-    deny_all_lockdown: bool,
-    cedar: Option<wardline_policy::CedarEvaluator>,
-    require_holder_pop: bool,
-    seen_pop_nonces: HashMap<(Uuid, [u8; 16]), u64>,
+    pub(crate) cfg: GuardRuntimeConfig,
+    pub(crate) session_id: String,
+    pub(crate) session_counter: u64,
+    pub(crate) provenance: ProvenanceLabel,
+    pub(crate) opaque_registry: OpaqueHandleRegistry,
+    pub(crate) active_escrow: Option<ActiveEscrow>,
+    pub(crate) reloader: Option<PolicyReloader>,
+    pub(crate) deny_all_lockdown: bool,
+    pub(crate) cedar: Option<wardline_policy::CedarEvaluator>,
+    pub(crate) require_holder_pop: bool,
+    pub(crate) seen_pop_nonces: HashMap<(Uuid, [u8; 16]), u64>,
 }
 
 impl Drop for GuardEngine {
@@ -607,87 +457,7 @@ impl GuardEngine {
         self
     }
 
-    /// Checks the configured policy file for changes and applies a fail-closed reload.
-    /// Monotonic session phase (`SessionState`) is NEVER reset backwards across reload.
-    pub fn maybe_reload_policy(&mut self, force: bool) -> PolicyReloadPayload {
-        let (outcome, current_digest) = match self.reloader.as_mut() {
-            Some(reloader) => {
-                let outcome = reloader.check_and_reload(force);
-                let digest = reloader.current_digest_hex();
-                (outcome, digest)
-            }
-            None => {
-                return PolicyReloadPayload {
-                    outcome: "no_reloader".into(),
-                    old_digest_hex: None,
-                    new_digest_hex: None,
-                    policy_name: Some(self.cfg.policy.manifest.name.clone()),
-                    detail: Some("policy hot-reload is not attached to this guard instance".into()),
-                };
-            }
-        };
-        match outcome {
-            ReloadOutcome::Unchanged => PolicyReloadPayload {
-                outcome: "unchanged".into(),
-                old_digest_hex: Some(current_digest.clone()),
-                new_digest_hex: Some(current_digest),
-                policy_name: Some(self.cfg.policy.manifest.name.clone()),
-                detail: None,
-            },
-            ReloadOutcome::Reloaded {
-                old_digest_hex,
-                new_digest_hex,
-                policy,
-            } => {
-                let policy_name = policy.manifest.name.clone();
-                self.cfg.policy = *policy;
-                self.deny_all_lockdown = false;
-                self.log_event(AuditEvent::PolicyReloaded {
-                    old_digest_hex: old_digest_hex.clone(),
-                    new_digest_hex: new_digest_hex.clone(),
-                });
-                PolicyReloadPayload {
-                    outcome: "reloaded".into(),
-                    old_digest_hex: Some(old_digest_hex),
-                    new_digest_hex: Some(new_digest_hex),
-                    policy_name: Some(policy_name),
-                    detail: None,
-                }
-            }
-            ReloadOutcome::Rejected { reason } => {
-                self.log_event(AuditEvent::PolicyReloadRejected {
-                    reason: reason.clone(),
-                });
-                PolicyReloadPayload {
-                    outcome: "rejected".into(),
-                    old_digest_hex: Some(current_digest),
-                    new_digest_hex: None,
-                    policy_name: Some(self.cfg.policy.manifest.name.clone()),
-                    detail: Some(reason),
-                }
-            }
-            ReloadOutcome::Failed {
-                reason,
-                enter_deny_all,
-            } => {
-                if enter_deny_all {
-                    self.deny_all_lockdown = true;
-                }
-                self.log_event(AuditEvent::PolicyReloadFailed {
-                    reason: reason.clone(),
-                });
-                PolicyReloadPayload {
-                    outcome: "failed".into(),
-                    old_digest_hex: Some(current_digest),
-                    new_digest_hex: None,
-                    policy_name: Some(self.cfg.policy.manifest.name.clone()),
-                    detail: Some(reason),
-                }
-            }
-        }
-    }
-
-    fn check_cedar_abac(
+    pub(crate) fn check_cedar_abac(
         &self,
         policy: &CompiledPolicy,
         action: &ActionRequest,
@@ -738,11 +508,11 @@ impl GuardEngine {
         &self.provenance
     }
 
-    fn is_tainted(&self, policy: &CompiledPolicy) -> bool {
+    pub(crate) fn is_tainted(&self, policy: &CompiledPolicy) -> bool {
         policy.manifest.provenance.enabled && self.provenance.integrity == IntegrityLevel::Untrusted
     }
 
-    fn provenance_digest_if_enabled(&self, policy: &CompiledPolicy) -> Option<String> {
+    pub(crate) fn provenance_digest_if_enabled(&self, policy: &CompiledPolicy) -> Option<String> {
         policy
             .manifest
             .provenance
@@ -750,7 +520,7 @@ impl GuardEngine {
             .then(|| self.provenance.digest_hex())
     }
 
-    fn ratchet_provenance(
+    pub(crate) fn ratchet_provenance(
         &mut self,
         integrity: Option<IntegrityLevel>,
         confidentiality: Option<ConfidentialityLevel>,
@@ -783,133 +553,11 @@ impl GuardEngine {
         }
     }
 
-    fn remap_path_into_escrow(&self, raw_path: &str, shadow_dir: &Path) -> String {
-        let p = Path::new(raw_path);
-        if !p.is_absolute() {
-            return raw_path.to_string();
-        }
-        let Ok(raw_norm) = normalize_host_lexical_path(raw_path) else {
-            return raw_path.to_string();
-        };
-        let mut bases = Vec::new();
-        if let Ok(b) = normalize_host_lexical_path(&self.cfg.base_dir.to_string_lossy()) {
-            bases.push(b);
-        }
-        if let Ok(cb) = canonicalize_if_exists(self.cfg.base_dir.clone()) {
-            if let Ok(cb_norm) = normalize_host_lexical_path(&cb.to_string_lossy()) {
-                if !bases.contains(&cb_norm) {
-                    bases.push(cb_norm);
-                }
-            }
-        }
-        for base in bases {
-            if is_host_prefix_match(&raw_norm, &base) {
-                let base_trimmed = base.trim_end_matches(['\\', '/']);
-                let suffix = raw_norm
-                    .get(base_trimmed.len()..)
-                    .unwrap_or("")
-                    .trim_start_matches(['\\', '/']);
-                let remapped = if suffix.is_empty() {
-                    shadow_dir.to_path_buf()
-                } else {
-                    shadow_dir.join(suffix)
-                };
-                return normalize_host_lexical_path(&remapped.to_string_lossy())
-                    .unwrap_or_else(|_| remapped.to_string_lossy().into_owned());
-            }
-        }
-        raw_path.to_string()
-    }
-
-    fn remap_policy_into_escrow(
-        &self,
-        policy: &CompiledPolicy,
-        shadow_dir: &Path,
-    ) -> CompiledPolicy {
-        let mut out = policy.clone();
-        let shadow_norm = normalize_host_lexical_path(&shadow_dir.to_string_lossy())
-            .unwrap_or_else(|_| shadow_dir.to_string_lossy().into_owned());
-        for root in &mut out.read_roots {
-            *root = self.remap_path_into_escrow(root, shadow_dir);
-        }
-        out.write_roots = out
-            .write_roots
-            .into_iter()
-            .filter_map(|root| {
-                let remapped = self.remap_path_into_escrow(&root, shadow_dir);
-                let p = Path::new(&remapped);
-                if !p.is_absolute() || is_host_prefix_match(&remapped, &shadow_norm) {
-                    Some(remapped)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let mut extra_forbid = Vec::new();
-        for forbidden in &out.manifest.operator_forbid.paths {
-            let remapped = self.remap_path_into_escrow(forbidden, shadow_dir);
-            if remapped != *forbidden {
-                extra_forbid.push(remapped);
-            }
-        }
-        out.manifest.operator_forbid.paths.extend(extra_forbid);
-        let mut extra_denied = Vec::new();
-        for denied in &out.denied_prefixes_raw_lc {
-            let remapped = self.remap_path_into_escrow(denied, shadow_dir);
-            let remapped_lc = remapped.to_ascii_lowercase();
-            if remapped_lc != *denied {
-                extra_denied.push(remapped_lc);
-            }
-        }
-        out.denied_prefixes_raw_lc.extend(extra_denied);
-        out
-    }
-
-    fn open_escrow(&mut self, label: Option<String>) -> Result<EscrowBeginPayload, GuardResponse> {
-        if self.active_escrow.is_some() {
-            return Err(GuardResponse::Error {
-                code: "escrow_already_active".into(),
-                message: "an escrow transaction is already active; commit or rollback first".into(),
-            });
-        }
-        let shadow = match ShadowWorkspace::create(&self.cfg.base_dir) {
-            Ok(s) => s,
-            Err(PlatformError::ReparseBlocked(r)) => {
-                return Err(GuardResponse::denied(r, None));
-            }
-            Err(e) => {
-                return Err(GuardResponse::Error {
-                    code: "escrow_begin_error".into(),
-                    message: e.to_string(),
-                });
-            }
-        };
-        let tx_id = Uuid::new_v4().to_string();
-        let strategy = shadow.strategy();
-        let shadow_dir_str = shadow.shadow_dir().to_string_lossy().into_owned();
-        self.active_escrow = Some(ActiveEscrow {
-            tx_id: tx_id.clone(),
-            label: label.clone(),
-            shadow,
-        });
-        self.log_event(AuditEvent::EscrowStarted {
-            session_id: self.session_id.clone(),
-            tx_id: tx_id.clone(),
-            strategy: format!("{strategy:?}"),
-        });
-        Ok(EscrowBeginPayload {
-            tx_id,
-            strategy,
-            shadow_dir: shadow_dir_str,
-            label,
-        })
-    }
-
     pub fn set_isolation_override(&mut self, isolation: IsolationLevel) {
         self.cfg.policy.manifest.execution.isolation = isolation;
     }
 
-    fn log_event(&self, event: AuditEvent) {
+    pub(crate) fn log_event(&self, event: AuditEvent) {
         if let Some(ref wal) = self.cfg.wal {
             if let Err(e) = wal.append(unix_now_ms(), event) {
                 eprintln!("wardline-guard: WAL append failed: {e}");
@@ -919,7 +567,7 @@ impl GuardEngine {
 
     /// Writes and fsyncs an `ActionIntent` frame BEFORE any OS, filesystem, or network side effect.
     /// Fails closed if the WAL is frozen/tainted or encounters an I/O error.
-    fn record_intent(
+    pub(crate) fn record_intent(
         &self,
         action: &str,
         argv_digest_hex: &str,
@@ -953,7 +601,7 @@ impl GuardEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn record_outcome(
+    pub(crate) fn record_outcome(
         &self,
         action_id: String,
         action: &str,
@@ -975,7 +623,7 @@ impl GuardEngine {
         });
     }
 
-    fn scrub_output(&self, raw: &[u8]) -> String {
+    pub(crate) fn scrub_output(&self, raw: &[u8]) -> String {
         let Some(ref vault) = self.cfg.vault else {
             return String::from_utf8_lossy(raw).into_owned();
         };
@@ -1119,26 +767,6 @@ impl GuardEngine {
         }))
     }
 
-    fn build_child_env(&self, overrides: &[(String, String)]) -> Vec<(String, String)> {
-        let exec = &self.cfg.policy.manifest.execution;
-        let mut pairs = Vec::new();
-        for key in &exec.allowed_env {
-            if let Some((_, val)) = overrides.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)) {
-                pairs.push((key.clone(), val.clone()));
-            } else if let Ok(host_val) = std::env::var(key) {
-                pairs.push((key.clone(), host_val));
-            }
-        }
-        if exec.inherit_env {
-            for (k, v) in std::env::vars() {
-                if !pairs.iter().any(|(ek, _)| ek.eq_ignore_ascii_case(&k)) {
-                    pairs.push((k, v));
-                }
-            }
-        }
-        pairs
-    }
-
     pub fn handle_request(&mut self, req: GuardRequest) -> GuardResponse {
         // Unwrap single Authenticated envelope; reject nested Authenticated wrappers fail-closed.
         let (req, cert_proof) = match req {
@@ -1179,6 +807,8 @@ impl GuardEngine {
                     | GuardRequest::CapabilityLearn
                     | GuardRequest::ProvenanceStatus
                     | GuardRequest::PolicyReload { .. }
+                    | GuardRequest::ConsoleSnapshot { .. }
+                    | GuardRequest::CertRevokeList { .. }
             )
         {
             return GuardResponse::denied(
@@ -1200,7 +830,10 @@ impl GuardEngine {
             | GuardRequest::EscrowCommit { cert_chain, .. }
             | GuardRequest::EscrowRollback { cert_chain }
             | GuardRequest::SessionAdvancePhase { cert_chain, .. }
-            | GuardRequest::PolicyReload { cert_chain } => {
+            | GuardRequest::PolicyReload { cert_chain }
+            | GuardRequest::ConsoleSnapshot { cert_chain }
+            | GuardRequest::ApprovalDecide { cert_chain, .. }
+            | GuardRequest::CertRevokeList { cert_chain } => {
                 let claimed_cert_id = cert_chain
                     .as_ref()
                     .and_then(|c| c.nodes.last())
@@ -1328,31 +961,7 @@ impl GuardEngine {
                 ttl_secs,
                 verified_cert.as_ref(),
             ),
-            GuardRequest::OpaqueInspect { handle } => {
-                match self.opaque_registry.inspect(&handle, unix_now_secs()) {
-                    Ok(meta) => {
-                        let payload = OpaqueInspectPayload {
-                            handle: meta.handle,
-                            byte_len: meta.byte_len,
-                            label: meta.label,
-                            allowed_hosts: meta.allowed_hosts,
-                            allow_fs_write: meta.allow_fs_write,
-                            expires_at_secs: meta.expires_at_secs,
-                        };
-                        GuardResponse::Ok {
-                            payload: serde_json::to_value(payload).unwrap_or_default(),
-                        }
-                    }
-                    Err(reason) => {
-                        self.log_event(AuditEvent::ProvenanceViolation {
-                            session_id: self.session_id.clone(),
-                            action: format!("opaque_inspect:{handle}"),
-                            reason: reason.clone(),
-                        });
-                        GuardResponse::denied(reason, None)
-                    }
-                }
-            }
+            GuardRequest::OpaqueInspect { handle } => self.handle_opaque_inspect(handle),
             GuardRequest::EscrowBegin { label, .. } => {
                 self.handle_escrow_begin(label, verified_cert.as_ref())
             }
@@ -1361,22 +970,15 @@ impl GuardEngine {
                 approval_ticket_id, ..
             } => self.handle_escrow_commit(approval_ticket_id, verified_cert.as_ref()),
             GuardRequest::EscrowRollback { .. } => self.handle_escrow_rollback(),
-            GuardRequest::PolicyReload { .. } => {
-                let payload = self.maybe_reload_policy(true);
-                if payload.outcome == "rejected" || payload.outcome == "failed" {
-                    GuardResponse::denied(
-                        payload
-                            .detail
-                            .clone()
-                            .unwrap_or_else(|| format!("policy reload {}", payload.outcome)),
-                        Some("Check TOML syntax and ensure [operator_forbid] entries are not weakened.".into()),
-                    )
-                } else {
-                    GuardResponse::Ok {
-                        payload: serde_json::to_value(payload).unwrap_or_default(),
-                    }
-                }
-            }
+            GuardRequest::PolicyReload { .. } => self.handle_policy_reload(),
+            GuardRequest::ConsoleSnapshot { .. } => self.handle_console_snapshot(),
+            GuardRequest::ApprovalDecide {
+                ticket_id,
+                approve,
+                approver,
+                ..
+            } => self.handle_approval_decide(ticket_id, approve, approver, verified_cert.as_ref()),
+            GuardRequest::CertRevokeList { .. } => self.handle_cert_revoke_list(),
             GuardRequest::BrokerFileRead {
                 path,
                 max_bytes,
@@ -1441,675 +1043,6 @@ impl GuardEngine {
             ),
             GuardRequest::Authenticated { .. } => {
                 GuardResponse::denied("nested Authenticated request wrapper is not allowed", None)
-            }
-        }
-    }
-
-    fn handle_session_advance_phase(&mut self, target_phase: SessionPhase) -> GuardResponse {
-        let prev = self.current_session_phase();
-        if let Some(ref mut state) = self.cfg.session_state {
-            if let Err(err) = state.transition(target_phase) {
-                self.log_event(AuditEvent::ProvenanceViolation {
-                    session_id: self.session_id.clone(),
-                    action: "session_advance_phase".into(),
-                    reason: err.clone(),
-                });
-                return GuardResponse::denied(
-                    err,
-                    Some("Session phase transitions are strictly one-way (setup -> run).".into()),
-                );
-            }
-        } else if target_phase == SessionPhase::Setup {
-            let err = "cannot transition session backwards from Run to Setup phase".to_string();
-            self.log_event(AuditEvent::ProvenanceViolation {
-                session_id: self.session_id.clone(),
-                action: "session_advance_phase".into(),
-                reason: err.clone(),
-            });
-            return GuardResponse::denied(
-                err,
-                Some("Session phase transitions are strictly one-way (setup -> run).".into()),
-            );
-        }
-
-        if prev != target_phase {
-            let from_phase = match prev {
-                SessionPhase::Setup => "setup",
-                SessionPhase::Run => "run",
-            };
-            let to_phase = match target_phase {
-                SessionPhase::Setup => "setup",
-                SessionPhase::Run => "run",
-            };
-            self.log_event(AuditEvent::SessionPhaseChanged {
-                session_id: self.session_id.clone(),
-                from_phase: from_phase.into(),
-                to_phase: to_phase.into(),
-            });
-        }
-        let payload = SessionAdvancePhasePayload {
-            previous_phase: prev,
-            current_phase: target_phase,
-        };
-        GuardResponse::Ok {
-            payload: serde_json::to_value(payload).unwrap_or_default(),
-        }
-    }
-
-    fn handle_opaque_mint(
-        &mut self,
-        content_b64: String,
-        allowed_hosts: Vec<String>,
-        allow_fs_write: bool,
-        ttl_secs: Option<u64>,
-        verified_cert: Option<&VerifiedCertInfo>,
-    ) -> GuardResponse {
-        let bytes = match B64.decode(&content_b64) {
-            Ok(b) => b,
-            Err(e) => {
-                return GuardResponse::Error {
-                    code: "invalid_base64".into(),
-                    message: e.to_string(),
-                }
-            }
-        };
-        let digest = compute_argv_digest_hex("opaque_mint", &allowed_hosts);
-        let action_id =
-            match self.record_intent("opaque_mint", &digest, "host_broker", verified_cert) {
-                Ok(id) => id,
-                Err(resp) => return resp,
-            };
-        let mut label = ProvenanceLabel::new_trusted();
-        label.integrity = self.provenance.integrity;
-        label.confidentiality = ConfidentialityLevel::VaultSecret;
-        label.record_source("opaque_mint");
-
-        match self.opaque_registry.mint(
-            bytes,
-            label,
-            allowed_hosts,
-            allow_fs_write,
-            unix_now_secs(),
-            ttl_secs,
-        ) {
-            Ok(meta) => {
-                self.log_event(AuditEvent::OpaqueHandleMinted {
-                    session_id: self.session_id.clone(),
-                    handle_id: meta.handle.clone(),
-                    confidentiality: meta.label.confidentiality.as_str().to_string(),
-                    byte_len: meta.byte_len as u64,
-                });
-                self.record_outcome(
-                    action_id,
-                    "opaque_mint",
-                    "allow",
-                    "opaque handle minted",
-                    Some(0),
-                    Some("provenance.opaque_mint"),
-                    verified_cert,
-                );
-                let payload = OpaqueMintPayload {
-                    handle: meta.handle,
-                    byte_len: meta.byte_len,
-                    label: meta.label,
-                    allowed_hosts: meta.allowed_hosts,
-                    allow_fs_write: meta.allow_fs_write,
-                    expires_at_secs: meta.expires_at_secs,
-                };
-                GuardResponse::Ok {
-                    payload: serde_json::to_value(payload).unwrap_or_default(),
-                }
-            }
-            Err(msg) => {
-                self.record_outcome(
-                    action_id,
-                    "opaque_mint",
-                    "error",
-                    &msg,
-                    None,
-                    Some("provenance.opaque_mint_error"),
-                    verified_cert,
-                );
-                GuardResponse::Error {
-                    code: "opaque_mint_error".into(),
-                    message: msg,
-                }
-            }
-        }
-    }
-
-    fn handle_escrow_begin(
-        &mut self,
-        label: Option<String>,
-        verified_cert: Option<&VerifiedCertInfo>,
-    ) -> GuardResponse {
-        let label_arg = label.clone().unwrap_or_default();
-        let digest = compute_argv_digest_hex("escrow_begin", std::slice::from_ref(&label_arg));
-        let action_id =
-            match self.record_intent("escrow_begin", &digest, "cow_escrow", verified_cert) {
-                Ok(id) => id,
-                Err(resp) => return resp,
-            };
-        match self.open_escrow(label) {
-            Ok(payload) => {
-                self.record_outcome(
-                    action_id,
-                    "escrow_begin",
-                    "allow",
-                    "escrow shadow workspace opened",
-                    Some(0),
-                    Some("escrow.begin_allow"),
-                    verified_cert,
-                );
-                GuardResponse::Ok {
-                    payload: serde_json::to_value(payload).unwrap_or_default(),
-                }
-            }
-            Err(resp) => {
-                match &resp {
-                    GuardResponse::Denied { reason, .. } => self.record_outcome(
-                        action_id,
-                        "escrow_begin",
-                        "deny",
-                        reason,
-                        None,
-                        Some("filesystem.reparse_blocked"),
-                        verified_cert,
-                    ),
-                    GuardResponse::Error { message, .. } => self.record_outcome(
-                        action_id,
-                        "escrow_begin",
-                        "error",
-                        message,
-                        None,
-                        Some("escrow.begin_error"),
-                        verified_cert,
-                    ),
-                    _ => {}
-                }
-                resp
-            }
-        }
-    }
-
-    fn handle_escrow_status(&self) -> GuardResponse {
-        let Some(ref escrow) = self.active_escrow else {
-            let payload = EscrowStatusPayload {
-                active: false,
-                tx_id: None,
-                strategy: None,
-                label: None,
-                diff: None,
-            };
-            return GuardResponse::Ok {
-                payload: serde_json::to_value(payload).unwrap_or_default(),
-            };
-        };
-        match escrow.shadow.diff() {
-            Ok(diff) => {
-                let payload = EscrowStatusPayload {
-                    active: true,
-                    tx_id: Some(escrow.tx_id.clone()),
-                    strategy: Some(escrow.shadow.strategy()),
-                    label: escrow.label.clone(),
-                    diff: Some(diff),
-                };
-                GuardResponse::Ok {
-                    payload: serde_json::to_value(payload).unwrap_or_default(),
-                }
-            }
-            Err(PlatformError::ReparseBlocked(r)) => GuardResponse::denied(r, None),
-            Err(e) => GuardResponse::Error {
-                code: "escrow_diff_error".into(),
-                message: e.to_string(),
-            },
-        }
-    }
-
-    fn handle_escrow_rollback(&mut self) -> GuardResponse {
-        let Some(escrow) = self.active_escrow.take() else {
-            return GuardResponse::Error {
-                code: "no_active_escrow".into(),
-                message: "no active escrow transaction to roll back".into(),
-            };
-        };
-        let tx_id = escrow.tx_id.clone();
-        match escrow.shadow.rollback() {
-            Ok(()) => {
-                self.log_event(AuditEvent::EscrowRolledBack {
-                    session_id: self.session_id.clone(),
-                    tx_id: tx_id.clone(),
-                    reason: "explicit rollback".into(),
-                });
-                let payload = EscrowRollbackPayload {
-                    tx_id,
-                    rolled_back: true,
-                };
-                GuardResponse::Ok {
-                    payload: serde_json::to_value(payload).unwrap_or_default(),
-                }
-            }
-            Err(e) => GuardResponse::Error {
-                code: "escrow_rollback_error".into(),
-                message: e.to_string(),
-            },
-        }
-    }
-
-    fn handle_escrow_commit(
-        &mut self,
-        approval_ticket_id: Option<Uuid>,
-        verified_cert: Option<&VerifiedCertInfo>,
-    ) -> GuardResponse {
-        let Some(ref escrow_ref) = self.active_escrow else {
-            return GuardResponse::Error {
-                code: "no_active_escrow".into(),
-                message: "no active escrow transaction to commit".into(),
-            };
-        };
-        let cert_id = verified_cert.map(|c| c.leaf_cert_id.to_string());
-        let tx_id = escrow_ref.tx_id.clone();
-        let act = format!("escrow_commit:{tx_id}");
-        let digest = compute_argv_digest_hex("escrow_commit", std::slice::from_ref(&tx_id));
-        let action_id = match self.record_intent(&act, &digest, "cow_escrow", verified_cert) {
-            Ok(id) => id,
-            Err(resp) => return resp,
-        };
-
-        let policy = self.effective_policy();
-        if self.is_tainted(&policy) && policy.manifest.provenance.deny_mutating_when_tainted {
-            let reason = "escrow_commit denied while session provenance is untrusted".to_string();
-            self.log_event(AuditEvent::ProvenanceViolation {
-                session_id: self.session_id.clone(),
-                action: act.clone(),
-                reason: reason.clone(),
-            });
-            self.record_outcome(
-                action_id,
-                &act,
-                "deny",
-                &reason,
-                None,
-                Some("provenance.tainted"),
-                verified_cert,
-            );
-            return GuardResponse::denied(reason, None);
-        }
-
-        let diff = match self
-            .active_escrow
-            .as_ref()
-            .expect("escrow present")
-            .shadow
-            .diff()
-        {
-            Ok(d) => d,
-            Err(PlatformError::ReparseBlocked(r)) => {
-                self.log_event(AuditEvent::ProvenanceViolation {
-                    session_id: self.session_id.clone(),
-                    action: act.clone(),
-                    reason: r.clone(),
-                });
-                self.record_outcome(
-                    action_id,
-                    &act,
-                    "deny",
-                    &r,
-                    None,
-                    Some("filesystem.reparse_blocked"),
-                    verified_cert,
-                );
-                return GuardResponse::denied(r, None);
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                self.record_outcome(
-                    action_id,
-                    &act,
-                    "error",
-                    &msg,
-                    None,
-                    Some("escrow.diff_error"),
-                    verified_cert,
-                );
-                return GuardResponse::Error {
-                    code: "escrow_diff_error".into(),
-                    message: msg,
-                };
-            }
-        };
-
-        // Re-validate every diff path against host policy, denied prefixes, operator_forbid, and reparse points.
-        let write_roots: Vec<String> = policy
-            .write_roots
-            .iter()
-            .flat_map(|raw| {
-                let p = Path::new(raw);
-                let joined = if p.is_absolute() {
-                    p.to_path_buf()
-                } else if raw == "." {
-                    self.cfg.base_dir.clone()
-                } else {
-                    self.cfg.base_dir.join(p)
-                };
-                let mut out = Vec::new();
-                if let Ok(lex) = normalize_host_lexical_path(&joined.to_string_lossy()) {
-                    out.push(lex);
-                }
-                if let Ok(canon) = canonicalize_if_exists(joined) {
-                    if let Ok(cn) = normalize_host_lexical_path(&canon.to_string_lossy()) {
-                        if !out.contains(&cn) {
-                            out.push(cn);
-                        }
-                    }
-                }
-                out
-            })
-            .collect();
-
-        let shadow_root = self
-            .active_escrow
-            .as_ref()
-            .expect("escrow present")
-            .shadow
-            .shadow_dir()
-            .to_path_buf();
-
-        for entry in diff
-            .added
-            .iter()
-            .chain(diff.modified.iter())
-            .chain(diff.deleted.iter())
-        {
-            if let Err(e) = validate_safe_host_path(&entry.rel_path) {
-                let msg = e.to_string();
-                self.record_outcome(
-                    action_id,
-                    &act,
-                    "deny",
-                    &msg,
-                    None,
-                    Some("filesystem.write_deny"),
-                    verified_cert,
-                );
-                return GuardResponse::denied(msg, None);
-            }
-            let host_path = self.cfg.base_dir.join(&entry.rel_path);
-            let host_norm = match normalize_host_lexical_path(&host_path.to_string_lossy()) {
-                Ok(n) => n,
-                Err(e) => {
-                    let msg = e.to_string();
-                    self.record_outcome(
-                        action_id,
-                        &act,
-                        "deny",
-                        &msg,
-                        None,
-                        Some("filesystem.write_deny"),
-                        verified_cert,
-                    );
-                    return GuardResponse::denied(msg, None);
-                }
-            };
-            for forbidden in &policy.manifest.operator_forbid.paths {
-                let f_norm =
-                    normalize_host_lexical_path(forbidden).unwrap_or_else(|_| forbidden.clone());
-                if is_host_prefix_match(&host_norm, &f_norm) {
-                    let msg = format!(
-                        "escrow commit blocked by operator_forbid path '{forbidden}' on '{}'",
-                        entry.rel_path
-                    );
-                    self.record_outcome(
-                        action_id,
-                        &act,
-                        "deny",
-                        &msg,
-                        None,
-                        Some("operator_forbid.paths"),
-                        verified_cert,
-                    );
-                    return GuardResponse::denied(msg, None);
-                }
-            }
-            if let Err(e) = check_denied_prefixes(&policy, &self.cfg.base_dir, &host_norm) {
-                let msg = e.to_string();
-                self.record_outcome(
-                    action_id,
-                    &act,
-                    "deny",
-                    &msg,
-                    None,
-                    Some("filesystem.denied_prefixes"),
-                    verified_cert,
-                );
-                return GuardResponse::denied(msg, None);
-            }
-            if !write_roots
-                .iter()
-                .any(|root| is_host_prefix_match(&host_norm, root))
-            {
-                let msg = format!(
-                    "escrow diff entry '{}' falls outside authorized [filesystem].workspace_write",
-                    entry.rel_path
-                );
-                self.record_outcome(
-                    action_id,
-                    &act,
-                    "deny",
-                    &msg,
-                    None,
-                    Some("filesystem.write_deny"),
-                    verified_cert,
-                );
-                return GuardResponse::denied(msg, None);
-            }
-            let shadow_entry = shadow_root.join(&entry.rel_path);
-            if let Err(e) = verify_no_reparse_from_root(&shadow_root, &shadow_entry) {
-                let msg = e.to_string();
-                self.log_event(AuditEvent::ProvenanceViolation {
-                    session_id: self.session_id.clone(),
-                    action: act.clone(),
-                    reason: msg.clone(),
-                });
-                self.record_outcome(
-                    action_id,
-                    &act,
-                    "deny",
-                    &msg,
-                    None,
-                    Some("filesystem.reparse_blocked"),
-                    verified_cert,
-                );
-                return GuardResponse::denied(msg, None);
-            }
-            if let Err(e) = verify_no_reparse_from_root(&self.cfg.base_dir, &host_path) {
-                let msg = e.to_string();
-                self.log_event(AuditEvent::ProvenanceViolation {
-                    session_id: self.session_id.clone(),
-                    action: act.clone(),
-                    reason: msg.clone(),
-                });
-                self.record_outcome(
-                    action_id,
-                    &act,
-                    "deny",
-                    &msg,
-                    None,
-                    Some("filesystem.reparse_blocked"),
-                    verified_cert,
-                );
-                return GuardResponse::denied(msg, None);
-            }
-        }
-
-        let tainted_approval =
-            self.is_tainted(&policy) && policy.manifest.provenance.require_approval_when_tainted;
-        let commit_approval = policy.manifest.provenance.require_approval_on_escrow_commit;
-        if tainted_approval || commit_approval {
-            let approval_rule = if tainted_approval {
-                "provenance.tainted"
-            } else {
-                "approvals.escrow_commit"
-            };
-            let Some(ref store) = self.cfg.approvals else {
-                let msg =
-                    "escrow_commit requires approval without active ApprovalStore".to_string();
-                self.record_outcome(
-                    action_id,
-                    &act,
-                    "deny",
-                    &msg,
-                    None,
-                    Some(approval_rule),
-                    verified_cert,
-                );
-                return GuardResponse::denied(msg, None);
-            };
-            let scope_key = if tainted_approval {
-                format!("taint:escrow_commit:{tx_id}")
-            } else {
-                format!("escrow_commit:{tx_id}")
-            };
-            let reason = if tainted_approval {
-                "session tainted by untrusted provenance; explicit approval required to commit escrow".to_string()
-            } else {
-                "policy requires explicit approval on escrow commit".to_string()
-            };
-            let synthetic_action = ActionRequest::FsWrite {
-                path: format!("escrow://{tx_id}"),
-            };
-            let mut binding = Vec::with_capacity(128);
-            binding.extend_from_slice(diff.diff_digest_hex.as_bytes());
-            if let Some(ref prov) = self.provenance_digest_if_enabled(&policy) {
-                binding.push(0);
-                binding.extend_from_slice(prov.as_bytes());
-            }
-            let approval_digest = match compute_bound_action_digest(
-                &synthetic_action,
-                &policy.manifest.name,
-                &scope_key,
-                &binding,
-            ) {
-                Ok(d) => d,
-                Err(e) => {
-                    return GuardResponse::Error {
-                        code: "digest_error".into(),
-                        message: e.to_string(),
-                    }
-                }
-            };
-            if let Some(tid) = approval_ticket_id {
-                if let Err(e) = store.consume(tid, approval_digest, unix_now_secs()) {
-                    let msg = format!("approval verification failed: {e}");
-                    self.record_outcome(
-                        action_id,
-                        &act,
-                        "deny",
-                        &msg,
-                        None,
-                        Some("approvals.invalid_ticket"),
-                        verified_cert,
-                    );
-                    return GuardResponse::denied(msg, None);
-                }
-            } else {
-                match store.submit_request(
-                    approval_digest,
-                    &scope_key,
-                    &reason,
-                    unix_now_secs(),
-                    policy.manifest.approvals.default_ttl_secs,
-                ) {
-                    Ok(ticket) => {
-                        self.record_outcome(
-                            action_id,
-                            &act,
-                            "require_approval",
-                            &reason,
-                            None,
-                            Some(approval_rule),
-                            verified_cert,
-                        );
-                        self.log_event(AuditEvent::PolicyDecision {
-                            action: act,
-                            decision: "require_approval".into(),
-                            reason: reason.clone(),
-                            rule_id: Some(approval_rule.to_string()),
-                            cert_id,
-                        });
-                        return GuardResponse::ApprovalRequired {
-                            ticket_id: ticket.ticket_id,
-                            action_digest_hex: ticket.action_digest_hex,
-                            scope_key,
-                            reason,
-                        };
-                    }
-                    Err(e) => {
-                        return GuardResponse::Error {
-                            code: "approval_store_error".into(),
-                            message: e.to_string(),
-                        }
-                    }
-                }
-            }
-        }
-
-        let escrow = self.active_escrow.take().expect("escrow present");
-        match escrow.shadow.commit() {
-            Ok(report) => {
-                let files_changed = (report.files_written + report.files_deleted) as u64;
-                self.log_event(AuditEvent::EscrowCommitted {
-                    session_id: self.session_id.clone(),
-                    tx_id: tx_id.clone(),
-                    files_changed,
-                    diff_digest_hex: report.diff_digest_hex.clone(),
-                });
-                self.record_outcome(
-                    action_id,
-                    &act,
-                    "allow",
-                    "escrow committed atomically",
-                    Some(0),
-                    Some("escrow.commit_allow"),
-                    verified_cert,
-                );
-                let payload = EscrowCommitPayload { tx_id, report };
-                GuardResponse::Ok {
-                    payload: serde_json::to_value(payload).unwrap_or_default(),
-                }
-            }
-            Err(PlatformError::ReparseBlocked(r)) => {
-                self.log_event(AuditEvent::ProvenanceViolation {
-                    session_id: self.session_id.clone(),
-                    action: act.clone(),
-                    reason: r.clone(),
-                });
-                self.record_outcome(
-                    action_id,
-                    &act,
-                    "deny",
-                    &r,
-                    None,
-                    Some("filesystem.reparse_blocked"),
-                    verified_cert,
-                );
-                GuardResponse::denied(r, None)
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                self.record_outcome(
-                    action_id,
-                    &act,
-                    "error",
-                    &msg,
-                    None,
-                    Some("escrow.commit_error"),
-                    verified_cert,
-                );
-                GuardResponse::Error {
-                    code: "escrow_commit_error".into(),
-                    message: msg,
-                }
             }
         }
     }
@@ -2630,1398 +1563,15 @@ impl GuardEngine {
             }
         }
     }
-
-    fn deny_exec(
-        &self,
-        executable: &str,
-        reason: String,
-        rule_id: Option<&str>,
-        verified_cert: Option<&VerifiedCertInfo>,
-    ) -> (GuardResponse, Option<String>) {
-        self.log_event(AuditEvent::PolicyDecision {
-            action: format!("exec:{executable}"),
-            decision: "deny".into(),
-            reason: reason.clone(),
-            rule_id: rule_id.map(ToOwned::to_owned),
-            cert_id: verified_cert.map(|c| c.leaf_cert_id.to_string()),
-        });
-        (
-            GuardResponse::denied(
-                reason,
-                Some(format!(
-                    "Inspect policy via 'wardline policy show' or allow '{executable}' only if explicitly trusted."
-                )),
-            ),
-            rule_id.map(ToOwned::to_owned),
-        )
-    }
-
-    fn handle_run_tool(
-        &mut self,
-        executable: String,
-        args: Vec<String>,
-        working_dir: Option<String>,
-        env_overrides: Vec<(String, String)>,
-        verified_cert: Option<&VerifiedCertInfo>,
-        approval_ticket_id: Option<Uuid>,
-    ) -> GuardResponse {
-        let intent_act = format!("exec:{executable}");
-        let argv_digest = compute_argv_digest_hex(&executable, &args);
-        let eff_iso = self
-            .effective_policy()
-            .manifest
-            .execution
-            .isolation
-            .as_str();
-        let action_id = match self.record_intent(&intent_act, &argv_digest, eff_iso, verified_cert)
-        {
-            Ok(id) => id,
-            Err(resp) => return resp,
-        };
-        let (resp, matched_rule) = self.handle_run_tool_inner(
-            executable,
-            args,
-            working_dir,
-            env_overrides,
-            verified_cert,
-            approval_ticket_id,
-        );
-        match &resp {
-            GuardResponse::Ok { payload } => {
-                let code = payload
-                    .get("exit_code")
-                    .and_then(|v| v.as_u64())
-                    .and_then(|c| u32::try_from(c).ok());
-                self.record_outcome(
-                    action_id,
-                    &intent_act,
-                    "allow",
-                    "sandbox execution finished",
-                    code,
-                    matched_rule.as_deref(),
-                    verified_cert,
-                );
-            }
-            GuardResponse::Denied { reason, .. } => {
-                self.record_outcome(
-                    action_id,
-                    &intent_act,
-                    "deny",
-                    reason,
-                    None,
-                    matched_rule.as_deref(),
-                    verified_cert,
-                );
-            }
-            GuardResponse::ApprovalRequired { reason, .. } => {
-                self.record_outcome(
-                    action_id,
-                    &intent_act,
-                    "require_approval",
-                    reason,
-                    None,
-                    matched_rule.as_deref(),
-                    verified_cert,
-                );
-            }
-            GuardResponse::Error { code, message } => {
-                self.record_outcome(
-                    action_id,
-                    &intent_act,
-                    "error",
-                    &format!("{code}: {message}"),
-                    None,
-                    matched_rule.as_deref(),
-                    verified_cert,
-                );
-            }
-        }
-        resp
-    }
-
-    fn handle_run_tool_inner(
-        &mut self,
-        executable: String,
-        args: Vec<String>,
-        working_dir: Option<String>,
-        env_overrides: Vec<(String, String)>,
-        verified_cert: Option<&VerifiedCertInfo>,
-        approval_ticket_id: Option<Uuid>,
-    ) -> (GuardResponse, Option<String>) {
-        let cert_id = verified_cert.map(|c| c.leaf_cert_id.to_string());
-        if executable.contains(['\0', '\r', '\n'])
-            || args.iter().any(|a| a.contains(['\0', '\r', '\n']))
-        {
-            return self.deny_exec(
-                &executable,
-                "control characters rejected in executable or args".into(),
-                Some("execution.control_chars"),
-                verified_cert,
-            );
-        }
-        if env_overrides.iter().any(|(k, v)| {
-            k.is_empty()
-                || k.contains(['\0', '=', '\r', '\n'])
-                || v.contains(['\0', '\r', '\n'])
-                || k.eq_ignore_ascii_case("PATH")
-                || k.eq_ignore_ascii_case("SystemRoot")
-                || k.eq_ignore_ascii_case("WINDIR")
-                || k.eq_ignore_ascii_case("LD_PRELOAD")
-                || k.eq_ignore_ascii_case("LD_LIBRARY_PATH")
-                || k.eq_ignore_ascii_case("LD_AUDIT")
-                || k.eq_ignore_ascii_case("DYLD_INSERT_LIBRARIES")
-                || k.eq_ignore_ascii_case("DYLD_LIBRARY_PATH")
-                || k.eq_ignore_ascii_case("DYLD_FRAMEWORK_PATH")
-                || k.eq_ignore_ascii_case("IFS")
-                || k.eq_ignore_ascii_case("BASH_ENV")
-                || k.eq_ignore_ascii_case("ENV")
-        }) {
-            return self.deny_exec(
-                &executable,
-                "invalid or protected system key in env_overrides".into(),
-                Some("execution.env_override"),
-                verified_cert,
-            );
-        }
-
-        let raw_policy = self.effective_policy();
-        let (eff_policy, eff_base_dir, eff_working_dir) =
-            if let Some(ref escrow) = self.active_escrow {
-                let sdir = canonicalize_if_exists(escrow.shadow.shadow_dir().to_path_buf())
-                    .unwrap_or_else(|_| escrow.shadow.shadow_dir().to_path_buf());
-                let remapped_wd = working_dir
-                    .as_deref()
-                    .map(|w| self.remap_path_into_escrow(w, &sdir));
-                (
-                    self.remap_policy_into_escrow(&raw_policy, &sdir),
-                    sdir,
-                    remapped_wd,
-                )
-            } else {
-                (raw_policy, self.cfg.base_dir.clone(), working_dir)
-            };
-
-        let cwd = match resolve_working_dir(
-            &eff_base_dir,
-            eff_working_dir.as_deref(),
-            &eff_policy.manifest.execution.working_dir,
-        ) {
-            Ok(p) => p,
-            Err(reason) => {
-                return self.deny_exec(
-                    &executable,
-                    reason,
-                    Some("execution.working_dir"),
-                    verified_cert,
-                )
-            }
-        };
-        if !cwd.is_dir() {
-            return self.deny_exec(
-                &executable,
-                format!(
-                    "working_dir '{}' is not an existing directory",
-                    cwd.display()
-                ),
-                Some("execution.working_dir"),
-                verified_cert,
-            );
-        }
-        let cwd_str = match normalize_host_lexical_path(&cwd.to_string_lossy()) {
-            Ok(s) => s,
-            Err(e) => {
-                return self.deny_exec(
-                    &executable,
-                    e.to_string(),
-                    Some("execution.working_dir"),
-                    verified_cert,
-                )
-            }
-        };
-        if let Err(e) = check_denied_prefixes(&eff_policy, &eff_base_dir, &cwd_str) {
-            return self.deny_exec(
-                &executable,
-                e.to_string(),
-                Some("filesystem.denied_prefixes"),
-                verified_cert,
-            );
-        }
-        if !is_path_within_policy_or_base(&eff_policy, &eff_base_dir, &cwd_str, true) {
-            return self.deny_exec(
-                &executable,
-                format!("working_dir '{cwd_str}' outside authorized workspace roots"),
-                Some("execution.working_dir"),
-                verified_cert,
-            );
-        }
-
-        let (resolved_exe, resolved_from_cwd) =
-            match resolve_executable_with_origin(&executable, &cwd) {
-                Ok(p) => p,
-                Err(r) => {
-                    return self.deny_exec(
-                        &executable,
-                        r,
-                        Some("execution.allow_binaries"),
-                        verified_cert,
-                    )
-                }
-            };
-
-        if !executable.contains(['\\', '/', ':'])
-            && resolved_from_cwd
-            && (resolved_exe.exists() || resolved_exe.symlink_metadata().is_ok())
-        {
-            return self.deny_exec(
-                &executable,
-                "bare executable resolved from working_dir is denied (use explicit path or PATH)"
-                    .into(),
-                Some("execution.workspace_binary"),
-                verified_cert,
-            );
-        }
-
-        let exe_str = match normalize_host_lexical_path(&resolved_exe.to_string_lossy()) {
-            Ok(s) => s,
-            Err(e) => {
-                return self.deny_exec(
-                    &executable,
-                    e.to_string(),
-                    Some("execution.allow_binaries"),
-                    verified_cert,
-                )
-            }
-        };
-        if let Err(e) = check_denied_prefixes(&eff_policy, &eff_base_dir, &exe_str) {
-            return self.deny_exec(
-                &exe_str,
-                e.to_string(),
-                Some("filesystem.denied_prefixes"),
-                verified_cert,
-            );
-        }
-        if !eff_policy.manifest.execution.allow_workspace_binaries
-            && !is_trusted_system_exec_path(&exe_str)
-        {
-            return self.deny_exec(
-                &exe_str,
-                format!(
-                    "workspace-planted executable '{exe_str}' denied by default ([execution].allow_workspace_binaries = false)"
-                ),
-                Some("execution.workspace_binary"),
-                verified_cert,
-            );
-        }
-        if !is_path_within_policy_or_base(&eff_policy, &eff_base_dir, &exe_str, false)
-            && !is_trusted_system_exec_path(&exe_str)
-        {
-            return self.deny_exec(
-                &exe_str,
-                format!(
-                    "executable '{exe_str}' outside authorized workspace roots or system directories"
-                ),
-                Some("execution.workspace_binary"),
-                verified_cert,
-            );
-        }
-
-        let binary_info = inspect_binary_file(&resolved_exe).ok();
-        let pe_class = binary_info
-            .as_ref()
-            .map(|b| b.to_pe_class())
-            .unwrap_or(wardline_core::PeClass::NotPe);
-        if binary_info
-            .as_ref()
-            .is_some_and(|b| b.format == BinaryFormat::ScriptOrRaw)
-            && eff_policy.manifest.execution.deny_scripts
-        {
-            return self.deny_exec(
-                &exe_str,
-                "non-executable script or raw file execution denied".into(),
-                Some("execution.deny_scripts"),
-                verified_cert,
-            );
-        }
-
-        let action = ActionRequest::ProcessExec {
-            executable: exe_str.clone(),
-            args: args.clone(),
-        };
-        let explained = evaluate_action_explained(
-            &eff_policy,
-            &action,
-            Some(ExecContext {
-                host_os: TargetOs::host(),
-                host_arch: TargetArch::host(),
-                pe_class,
-                binary_info,
-            }),
-        );
-
-        let mut matched_rule = explained.matched_rule;
-        let mut decision = explained.decision;
-        if matches!(decision, Decision::Allow | Decision::RequireApproval { .. }) {
-            if let Err(reason) = self.check_cedar_abac(&eff_policy, &action) {
-                self.log_event(AuditEvent::PolicyDecision {
-                    action: format!("exec:{exe_str}"),
-                    decision: "deny".into(),
-                    reason: reason.clone(),
-                    rule_id: Some("cedar.abac".into()),
-                    cert_id,
-                });
-                return (
-                    GuardResponse::denied(reason, None),
-                    Some("cedar.abac".to_string()),
-                );
-            }
-        }
-        if matches!(decision, Decision::Deny { .. }) {
-            if let Decision::Deny { reason } = decision {
-                self.log_event(AuditEvent::PolicyDecision {
-                    action: format!("exec:{exe_str}"),
-                    decision: "deny".into(),
-                    reason: reason.clone(),
-                    rule_id: Some(matched_rule.clone()),
-                    cert_id,
-                });
-                return (
-                    GuardResponse::denied(reason, explained.remediation),
-                    Some(matched_rule),
-                );
-            }
-        }
-
-        if self.is_tainted(&eff_policy) {
-            if eff_policy.manifest.provenance.deny_mutating_when_tainted {
-                let reason = "mutating tool execution denied while session provenance is untrusted"
-                    .to_string();
-                self.log_event(AuditEvent::ProvenanceViolation {
-                    session_id: self.session_id.clone(),
-                    action: format!("exec:{exe_str}"),
-                    reason: reason.clone(),
-                });
-                return self.deny_exec(&exe_str, reason, Some("provenance.tainted"), verified_cert);
-            } else if eff_policy.manifest.provenance.require_approval_when_tainted
-                && matches!(decision, Decision::Allow)
-            {
-                matched_rule = "provenance.tainted".to_string();
-                decision = Decision::RequireApproval {
-                    reason: "session tainted by untrusted provenance; explicit approval required for tool execution".into(),
-                    scope_key: format!("taint:exec:{exe_str}"),
-                };
-            }
-        }
-
-        match decision {
-            Decision::Allow => {}
-            Decision::Deny { reason } => {
-                self.log_event(AuditEvent::PolicyDecision {
-                    action: format!("exec:{exe_str}"),
-                    decision: "deny".into(),
-                    reason: reason.clone(),
-                    rule_id: Some(matched_rule.clone()),
-                    cert_id,
-                });
-                return (
-                    GuardResponse::denied(reason, explained.remediation),
-                    Some(matched_rule),
-                );
-            }
-            Decision::RequireApproval { reason, scope_key } => {
-                let Some(ref store) = self.cfg.approvals else {
-                    return self.deny_exec(
-                        &exe_str,
-                        "tool execution requires approval without active ApprovalStore".into(),
-                        Some(&matched_rule),
-                        verified_cert,
-                    );
-                };
-                let prov_binding = self.provenance_digest_if_enabled(&eff_policy);
-                let digest = match compute_bound_action_digest(
-                    &action,
-                    &eff_policy.manifest.name,
-                    &scope_key,
-                    prov_binding.as_deref().map(str::as_bytes).unwrap_or(b""),
-                ) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        return (
-                            GuardResponse::Error {
-                                code: "digest_error".into(),
-                                message: e.to_string(),
-                            },
-                            Some(matched_rule),
-                        )
-                    }
-                };
-                if let Some(tid) = approval_ticket_id {
-                    if let Err(e) = store.consume(tid, digest, unix_now_secs()) {
-                        return self.deny_exec(
-                            &exe_str,
-                            format!("approval verification failed: {e}"),
-                            Some("approvals.invalid_ticket"),
-                            verified_cert,
-                        );
-                    }
-                } else {
-                    match store.submit_request(
-                        digest,
-                        &scope_key,
-                        &reason,
-                        unix_now_secs(),
-                        eff_policy.manifest.approvals.default_ttl_secs,
-                    ) {
-                        Ok(ticket) => {
-                            self.log_event(AuditEvent::PolicyDecision {
-                                action: format!("exec:{exe_str}"),
-                                decision: "require_approval".into(),
-                                reason: reason.clone(),
-                                rule_id: Some(matched_rule.clone()),
-                                cert_id,
-                            });
-                            return (
-                                GuardResponse::ApprovalRequired {
-                                    ticket_id: ticket.ticket_id,
-                                    action_digest_hex: ticket.action_digest_hex,
-                                    scope_key,
-                                    reason,
-                                },
-                                Some(matched_rule),
-                            );
-                        }
-                        Err(e) => {
-                            return (
-                                GuardResponse::Error {
-                                    code: "approval_store_error".into(),
-                                    message: e.to_string(),
-                                },
-                                Some(matched_rule),
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        if !resolved_exe.is_file() {
-            return (
-                GuardResponse::Error {
-                    code: "executable_not_found".into(),
-                    message: format!("executable '{}' not found on disk", resolved_exe.display()),
-                },
-                Some(matched_rule),
-            );
-        }
-
-        // Auto-open escrow if WorkspaceMode::Escrow is active and no explicit escrow is open yet.
-        let mut active_policy = eff_policy;
-        let mut active_base_dir = eff_base_dir;
-        let mut active_cwd_str = cwd_str;
-        if self.active_escrow.is_none()
-            && active_policy.manifest.filesystem.workspace_mode == WorkspaceMode::Escrow
-        {
-            if let Err(resp) = self.open_escrow(Some("auto".into())) {
-                return (resp, Some("escrow.begin_error".to_string()));
-            }
-            if let Some(ref escrow) = self.active_escrow {
-                let sdir = canonicalize_if_exists(escrow.shadow.shadow_dir().to_path_buf())
-                    .unwrap_or_else(|_| escrow.shadow.shadow_dir().to_path_buf());
-                active_policy = self.remap_policy_into_escrow(&active_policy, &sdir);
-                active_cwd_str = self.remap_path_into_escrow(&active_cwd_str, &sdir);
-                active_base_dir = sdir;
-            }
-        }
-
-        self.session_counter = self.session_counter.wrapping_add(1);
-        let exec_cfg = &active_policy.manifest.execution;
-        let arch_mode = active_policy.manifest.architecture.mode;
-
-        let anchor = |raw: &str| -> String {
-            let p = Path::new(raw);
-            let joined = if p.is_absolute() {
-                p.to_path_buf()
-            } else if raw == "." {
-                active_base_dir.clone()
-            } else {
-                active_base_dir.join(p)
-            };
-            normalize_host_lexical_path(&joined.to_string_lossy())
-                .unwrap_or_else(|_| joined.to_string_lossy().into_owned())
-        };
-
-        let prefix_clean: String = active_policy
-            .manifest
-            .name
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .take(28)
-            .collect();
-        let container_name: String = format!(
-            "wardline.{}.{}.{}",
-            if prefix_clean.is_empty() {
-                "policy"
-            } else {
-                prefix_clean.as_str()
-            },
-            std::process::id(),
-            self.session_counter
-        )
-        .chars()
-        .take(63)
-        .collect();
-
-        let mut full_argv = Vec::with_capacity(1 + args.len());
-        full_argv.push(exe_str.clone());
-        full_argv.extend(args.iter().cloned());
-
-        #[cfg(windows)]
-        let cmdline = quote_win32_cmdline(&exe_str, &args);
-        #[cfg(unix)]
-        let cmdline = {
-            let _ = quote_win32_cmdline;
-            full_argv.join("\0")
-        };
-
-        let _session_copy = if self.active_escrow.is_none()
-            && active_policy.manifest.filesystem.workspace_mode == WorkspaceMode::SessionCopy
-        {
-            match SessionWorkspaceCopy::create_from(&self.cfg.base_dir) {
-                Ok(sc) => Some(sc),
-                Err(e) => {
-                    return (
-                        GuardResponse::Error {
-                            code: "session_copy_error".into(),
-                            message: format!("failed creating session-copy workspace: {e}"),
-                        },
-                        Some(matched_rule),
-                    );
-                }
-            }
-        } else {
-            None
-        };
-        let effective_cwd = match &_session_copy {
-            Some(sc) => normalize_host_lexical_path(&sc.dir.to_string_lossy())
-                .unwrap_or_else(|_| sc.dir.to_string_lossy().into_owned()),
-            None => active_cwd_str,
-        };
-        let rw_paths = match &_session_copy {
-            Some(_) => vec![effective_cwd.clone()],
-            None => active_policy
-                .write_roots
-                .iter()
-                .map(|r| anchor(r))
-                .collect(),
-        };
-
-        let spawn_cfg = SpawnConfig {
-            executable: exe_str.clone(),
-            cmdline,
-            argv: Some(full_argv),
-            working_dir: effective_cwd,
-            env_pairs: self.build_child_env(&env_overrides),
-            container_name,
-            rw_paths,
-            ro_paths: active_policy.read_roots.iter().map(|r| anchor(r)).collect(),
-            isolation: exec_cfg.isolation,
-            timeout_ms: exec_cfg.timeout_ms,
-            max_memory_bytes: exec_cfg.max_memory_mb.saturating_mul(1024 * 1024),
-            max_processes: exec_cfg.max_processes,
-            cpu_rate_percent: exec_cfg.cpu_rate_percent,
-            allow_prism_x64: arch_mode == ArchExecutionMode::AllowPrismX64,
-            allow_arm64ec: matches!(
-                arch_mode,
-                ArchExecutionMode::AllowArm64Ec | ArchExecutionMode::AllowPrismX64
-            ),
-            enable_acg: exec_cfg.acg,
-            enable_cet: exec_cfg.cet_shadow_stack,
-            single_process_mode: exec_cfg.isolation >= IsolationLevel::L1_5,
-            max_output_bytes: exec_cfg.max_output_bytes.max(1024),
-            require_userns: !exec_cfg.allow_degraded_linux_l1_without_userns,
-            ..SpawnConfig::default()
-        };
-
-        let caps = match probe_capabilities() {
-            Ok(c) => c,
-            Err(rc) => {
-                return self.deny_exec(
-                    &exe_str,
-                    format!("sandbox capability probe failed cleanly (status={rc})"),
-                    Some("sandbox.probe_failed"),
-                    verified_cert,
-                );
-            }
-        };
-        let l2_cfg = if exec_cfg.l2_image_dir.is_some()
-            || exec_cfg.l2_image_pubkey_hex.is_some()
-            || exec_cfg.l2_vsock_port.is_some()
-        {
-            let image_pubkey = match exec_cfg.l2_image_pubkey_hex.as_deref() {
-                Some(hex_str) => match crate::decode_hex_32(hex_str, "l2_image_pubkey_hex") {
-                    Ok(pk) => Some(pk),
-                    Err(e) => {
-                        return self.deny_exec(
-                            &exe_str,
-                            format!("invalid [execution].l2_image_pubkey_hex: {e}"),
-                            Some("sandbox.l2_config"),
-                            verified_cert,
-                        );
-                    }
-                },
-                None => None,
-            };
-            Some(L2RuntimeConfig {
-                image_dir: exec_cfg.l2_image_dir.as_deref().map(|raw| {
-                    let p = Path::new(raw);
-                    if p.is_absolute() {
-                        p.to_path_buf()
-                    } else {
-                        self.cfg.base_dir.join(p)
-                    }
-                }),
-                image_pubkey,
-                vsock_port: exec_cfg.l2_vsock_port,
-            })
-        } else {
-            None
-        };
-        let mut backend = match select_backend_for_tier_configured(
-            exec_cfg.isolation,
-            &caps,
-            l2_cfg.as_ref(),
-            exec_cfg.allow_degraded_linux_l1_without_userns,
-        ) {
-            Ok(b) => b,
-            Err(e) => {
-                return self.deny_exec(
-                    &exe_str,
-                    e.to_string(),
-                    Some("sandbox.unavailable"),
-                    verified_cert,
-                )
-            }
-        };
-        let out = match backend.execute(&spawn_cfg) {
-            Ok(o) => {
-                backend.teardown();
-                o
-            }
-            Err(
-                SandboxInitError::IsolationUnavailable { reason, .. }
-                | SandboxInitError::ImageVerificationFailed(reason),
-            ) => {
-                backend.teardown();
-                return self.deny_exec(
-                    &exe_str,
-                    reason,
-                    Some("sandbox.unavailable"),
-                    verified_cert,
-                );
-            }
-            Err(e) => {
-                backend.teardown();
-                return self.deny_exec(
-                    &exe_str,
-                    e.to_string(),
-                    Some("sandbox.unavailable"),
-                    verified_cert,
-                );
-            }
-        };
-        let payload = RunToolPayload {
-            status: out.status,
-            win32_error: out.win32_error,
-            exit_code: out.exit_code,
-            timed_out: out.timed_out,
-            oom_killed: out.oom_killed,
-            emulation_detected: out.emulation_detected,
-            acg_applied: out.acg_applied,
-            pid: out.pid,
-            peak_memory_bytes: out.peak_memory_bytes,
-            cpu_time_us: out.cpu_time_us,
-            stdout_utf8_lossy: self.scrub_output(&out.stdout),
-            stderr_utf8_lossy: self.scrub_output(&out.stderr),
-            detail: out.detail,
-            stdout_truncated: out.stdout_truncated,
-            stderr_truncated: out.stderr_truncated,
-            effective_degraded: out.effective_degraded,
-        };
-
-        if matches!(
-            out.status,
-            EngineStatus::PeDisallowedArch
-                | EngineStatus::PrismBlocked
-                | EngineStatus::IsolationUnavailable
-        ) {
-            let deny_rule = if out.status == EngineStatus::IsolationUnavailable {
-                "sandbox.isolation_unavailable"
-            } else {
-                "execution.arch_or_script_deny"
-            };
-            return self.deny_exec(&exe_str, payload.detail, Some(deny_rule), verified_cert);
-        }
-        if !matches!(
-            out.status,
-            EngineStatus::Ok | EngineStatus::TimeoutKilled | EngineStatus::MemoryLimit
-        ) {
-            return (
-                GuardResponse::Error {
-                    code: format!("sandbox_{:?}", out.status).to_ascii_lowercase(),
-                    message: format!("{} (win32_error={})", payload.detail, payload.win32_error),
-                },
-                Some(matched_rule),
-            );
-        }
-
-        let effective_isolation = if payload.effective_degraded {
-            Some("L1_degraded(no_userns)".to_string())
-        } else {
-            Some(format!("{:?}", exec_cfg.isolation))
-        };
-        self.log_event(AuditEvent::PolicyDecision {
-            action: format!("exec:{exe_str}"),
-            decision: "allow".into(),
-            reason: "policy allowed sandboxed execution".into(),
-            rule_id: Some(matched_rule.clone()),
-            cert_id,
-        });
-        self.log_event(AuditEvent::SandboxSpawned {
-            pid: payload.pid,
-            isolation: format!("{:?}", exec_cfg.isolation),
-            executable: exe_str,
-            emulation_prism: payload.emulation_detected,
-            acg_applied: payload.acg_applied,
-            effective_isolation,
-        });
-        self.log_event(AuditEvent::SandboxExited {
-            pid: payload.pid,
-            exit_code: payload.exit_code,
-            timed_out: payload.timed_out,
-            oom_killed: payload.oom_killed,
-            peak_memory_bytes: payload.peak_memory_bytes,
-            stdout_truncated: payload.stdout_truncated,
-            stderr_truncated: payload.stderr_truncated,
-        });
-
-        (
-            GuardResponse::Ok {
-                payload: serde_json::to_value(payload).unwrap_or_default(),
-            },
-            Some(matched_rule),
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn handle_http_fetch(
-        &mut self,
-        method: NetMethod,
-        url: String,
-        headers: Vec<(String, String)>,
-        body_b64: Option<String>,
-        grant_id: Option<String>,
-        timeout_ms: Option<u64>,
-        approval_ticket_id: Option<Uuid>,
-        verified_cert: Option<&VerifiedCertInfo>,
-    ) -> GuardResponse {
-        let cert_id = verified_cert.map(|c| c.leaf_cert_id.to_string());
-        let cert_budget_bytes = verified_cert.and_then(|c| c.effective_budget_bytes);
-        let cert_budgets: Vec<(String, u64)> = verified_cert
-            .map(|c| {
-                c.lineage_budgets
-                    .iter()
-                    .map(|(cid, cap)| (format!("__cert__:{cid}"), *cap))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let net_act = format!("net:{url}");
-        let net_digest =
-            compute_argv_digest_hex(&format!("{method:?}"), std::slice::from_ref(&url));
-        let action_id =
-            match self.record_intent(&net_act, &net_digest, "egress_proxy", verified_cert) {
-                Ok(id) => id,
-                Err(resp) => return resp,
-            };
-        let raw_body = match body_b64 {
-            Some(ref b64) => match B64.decode(b64) {
-                Ok(v) => Zeroizing::new(v),
-                Err(e) => {
-                    return GuardResponse::Error {
-                        code: "invalid_base64".into(),
-                        message: e.to_string(),
-                    }
-                }
-            },
-            None => Zeroizing::new(Vec::new()),
-        };
-
-        if !extract_opaque_handles(url.as_bytes()).is_empty() {
-            let reason = "opaque handles cannot be embedded in HTTP URLs".to_string();
-            self.log_event(AuditEvent::ProvenanceViolation {
-                session_id: self.session_id.clone(),
-                action: net_act.clone(),
-                reason: reason.clone(),
-            });
-            self.record_outcome(
-                action_id,
-                &net_act,
-                "deny",
-                &reason,
-                None,
-                Some("provenance.opaque_denied"),
-                verified_cert,
-            );
-            return GuardResponse::denied(reason, None);
-        }
-
-        let now_secs = unix_now_secs();
-        let mut deref_headers: Vec<(String, String)> = Vec::with_capacity(headers.len());
-        let mut deref_body = Zeroizing::new(raw_body.to_vec());
-        let mut extra_scrub_secrets: Vec<(String, SecretBytes)> = Vec::new();
-        let mut deref_handles: Vec<String> = Vec::new();
-        let mut parsed_host: Option<String> = None;
-
-        if let Ok((_, host, _, _)) = parse_canonical_destination(&url) {
-            parsed_host = Some(host.clone());
-            for (k, v) in headers {
-                match self
-                    .opaque_registry
-                    .dereference_for_http_host(v.as_bytes(), &host, now_secs)
-                {
-                    Ok((val_bytes, secrets, handles)) => {
-                        let val_bytes = Zeroizing::new(val_bytes);
-                        let val_str = match String::from_utf8(val_bytes.to_vec()) {
-                            Ok(s) if !s.contains(['\0', '\r', '\n']) => s,
-                            _ => {
-                                let reason =
-                                    "dereferenced opaque header value must be valid UTF-8 without control characters"
-                                        .to_string();
-                                self.log_event(AuditEvent::ProvenanceViolation {
-                                    session_id: self.session_id.clone(),
-                                    action: net_act.clone(),
-                                    reason: reason.clone(),
-                                });
-                                self.record_outcome(
-                                    action_id,
-                                    &net_act,
-                                    "deny",
-                                    &reason,
-                                    None,
-                                    Some("provenance.opaque_denied"),
-                                    verified_cert,
-                                );
-                                return GuardResponse::denied(reason, None);
-                            }
-                        };
-                        deref_headers.push((k, val_str));
-                        extra_scrub_secrets.extend(secrets);
-                        for h in handles {
-                            if !deref_handles.contains(&h) {
-                                deref_handles.push(h);
-                            }
-                        }
-                    }
-                    Err(reason) => {
-                        self.log_event(AuditEvent::ProvenanceViolation {
-                            session_id: self.session_id.clone(),
-                            action: net_act.clone(),
-                            reason: reason.clone(),
-                        });
-                        self.record_outcome(
-                            action_id,
-                            &net_act,
-                            "deny",
-                            &reason,
-                            None,
-                            Some("provenance.opaque_denied"),
-                            verified_cert,
-                        );
-                        return GuardResponse::denied(reason, None);
-                    }
-                }
-            }
-            match self
-                .opaque_registry
-                .dereference_for_http_host(&raw_body, &host, now_secs)
-            {
-                Ok((body_bytes, secrets, handles)) => {
-                    *deref_body = body_bytes;
-                    extra_scrub_secrets.extend(secrets);
-                    for h in handles {
-                        if !deref_handles.contains(&h) {
-                            deref_handles.push(h);
-                        }
-                    }
-                }
-                Err(reason) => {
-                    self.log_event(AuditEvent::ProvenanceViolation {
-                        session_id: self.session_id.clone(),
-                        action: net_act.clone(),
-                        reason: reason.clone(),
-                    });
-                    self.record_outcome(
-                        action_id,
-                        &net_act,
-                        "deny",
-                        &reason,
-                        None,
-                        Some("provenance.opaque_denied"),
-                        verified_cert,
-                    );
-                    return GuardResponse::denied(reason, None);
-                }
-            }
-        } else {
-            deref_headers = headers;
-        }
-
-        let policy = self.effective_policy();
-        let action = ActionRequest::NetworkRequest {
-            method,
-            url: url.clone(),
-            grant_id: grant_id.clone(),
-        };
-        let mut approval_granted = false;
-        let explained = evaluate_action_explained(&policy, &action, None);
-        let mut matched_rule = explained.matched_rule;
-        let mut decision = explained.decision;
-        if !matches!(decision, Decision::Deny { .. }) {
-            if let Err(reason) = self.check_cedar_abac(&policy, &action) {
-                for (_, mut v) in deref_headers {
-                    v.zeroize();
-                }
-                self.record_outcome(
-                    action_id,
-                    &net_act,
-                    "deny",
-                    &reason,
-                    None,
-                    Some("cedar.abac"),
-                    verified_cert,
-                );
-                self.log_event(AuditEvent::PolicyDecision {
-                    action: format!("net:{url}"),
-                    decision: "deny".into(),
-                    reason: reason.clone(),
-                    rule_id: Some("cedar.abac".into()),
-                    cert_id,
-                });
-                return GuardResponse::denied(reason, None);
-            }
-        }
-        if let Decision::Deny { reason } = decision {
-            for (_, mut v) in deref_headers {
-                v.zeroize();
-            }
-            self.record_outcome(
-                action_id,
-                &net_act,
-                "deny",
-                &reason,
-                None,
-                Some(matched_rule.as_str()),
-                verified_cert,
-            );
-            self.log_event(AuditEvent::PolicyDecision {
-                action: format!("net:{url}"),
-                decision: "deny".into(),
-                reason: reason.clone(),
-                rule_id: Some(matched_rule),
-                cert_id,
-            });
-            return GuardResponse::denied(
-                reason,
-                explained.remediation.or_else(|| {
-                    Some("Check allowed destinations via 'wardline check-net'.".into())
-                }),
-            );
-        }
-
-        if method.is_mutating() && self.is_tainted(&policy) {
-            if policy.manifest.provenance.deny_mutating_when_tainted {
-                for (_, mut v) in deref_headers {
-                    v.zeroize();
-                }
-                let reason = "mutating HTTP request denied while session provenance is untrusted"
-                    .to_string();
-                self.log_event(AuditEvent::ProvenanceViolation {
-                    session_id: self.session_id.clone(),
-                    action: net_act.clone(),
-                    reason: reason.clone(),
-                });
-                self.record_outcome(
-                    action_id,
-                    &net_act,
-                    "deny",
-                    &reason,
-                    None,
-                    Some("provenance.tainted"),
-                    verified_cert,
-                );
-                return GuardResponse::denied(reason, None);
-            } else if policy.manifest.provenance.require_approval_when_tainted
-                && matches!(decision, Decision::Allow)
-            {
-                matched_rule = "provenance.tainted".to_string();
-                decision = Decision::RequireApproval {
-                    reason: "session tainted by untrusted provenance; explicit approval required for mutating HTTP request".into(),
-                    scope_key: format!("taint:{net_act}"),
-                };
-            }
-        }
-
-        match decision {
-            Decision::Allow => {}
-            Decision::Deny { reason } => {
-                for (_, mut v) in deref_headers {
-                    v.zeroize();
-                }
-                self.record_outcome(
-                    action_id,
-                    &net_act,
-                    "deny",
-                    &reason,
-                    None,
-                    Some(matched_rule.as_str()),
-                    verified_cert,
-                );
-                self.log_event(AuditEvent::PolicyDecision {
-                    action: format!("net:{url}"),
-                    decision: "deny".into(),
-                    reason: reason.clone(),
-                    rule_id: Some(matched_rule),
-                    cert_id,
-                });
-                return GuardResponse::denied(
-                    reason,
-                    explained.remediation.or_else(|| {
-                        Some("Check allowed destinations via 'wardline check-net'.".into())
-                    }),
-                );
-            }
-            Decision::RequireApproval { reason, scope_key } => {
-                let Some(ref store) = self.cfg.approvals else {
-                    for (_, mut v) in deref_headers {
-                        v.zeroize();
-                    }
-                    let msg =
-                        "network action requires approval without active ApprovalStore".to_string();
-                    self.record_outcome(
-                        action_id,
-                        &net_act,
-                        "deny",
-                        &msg,
-                        None,
-                        Some(matched_rule.as_str()),
-                        verified_cert,
-                    );
-                    self.log_event(AuditEvent::PolicyDecision {
-                        action: format!("net:{url}"),
-                        decision: "deny".into(),
-                        reason: msg.clone(),
-                        rule_id: Some(matched_rule),
-                        cert_id,
-                    });
-                    return GuardResponse::denied(msg, None);
-                };
-                let mut binding = Zeroizing::new(
-                    serde_json::to_vec(&(&deref_headers, deref_body.as_slice()))
-                        .unwrap_or_default(),
-                );
-                if let Some(ref prov) = self.provenance_digest_if_enabled(&policy) {
-                    binding.push(0);
-                    binding.extend_from_slice(prov.as_bytes());
-                }
-                let digest = match compute_bound_action_digest(
-                    &action,
-                    &policy.manifest.name,
-                    &scope_key,
-                    &binding,
-                ) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        for (_, mut v) in deref_headers {
-                            v.zeroize();
-                        }
-                        return GuardResponse::Error {
-                            code: "digest_error".into(),
-                            message: e.to_string(),
-                        };
-                    }
-                };
-                if let Some(tid) = approval_ticket_id {
-                    if let Err(e) = store.consume(tid, digest, unix_now_secs()) {
-                        for (_, mut v) in deref_headers {
-                            v.zeroize();
-                        }
-                        let msg = format!("approval verification failed: {e}");
-                        self.record_outcome(
-                            action_id,
-                            &net_act,
-                            "deny",
-                            &msg,
-                            None,
-                            Some("approvals.invalid_ticket"),
-                            verified_cert,
-                        );
-                        self.log_event(AuditEvent::PolicyDecision {
-                            action: format!("net:{url}"),
-                            decision: "deny".into(),
-                            reason: msg.clone(),
-                            rule_id: Some("approvals.invalid_ticket".into()),
-                            cert_id,
-                        });
-                        return GuardResponse::denied(msg, None);
-                    }
-                    approval_granted = true;
-                } else {
-                    for (_, mut v) in deref_headers {
-                        v.zeroize();
-                    }
-                    match store.submit_request(
-                        digest,
-                        &scope_key,
-                        &reason,
-                        unix_now_secs(),
-                        policy.manifest.approvals.default_ttl_secs,
-                    ) {
-                        Ok(ticket) => {
-                            self.record_outcome(
-                                action_id,
-                                &net_act,
-                                "require_approval",
-                                &reason,
-                                None,
-                                Some(matched_rule.as_str()),
-                                verified_cert,
-                            );
-                            self.log_event(AuditEvent::PolicyDecision {
-                                action: format!("net:{url}"),
-                                decision: "require_approval".into(),
-                                reason: reason.clone(),
-                                rule_id: Some(matched_rule),
-                                cert_id,
-                            });
-                            return GuardResponse::ApprovalRequired {
-                                ticket_id: ticket.ticket_id,
-                                action_digest_hex: ticket.action_digest_hex,
-                                scope_key,
-                                reason,
-                            };
-                        }
-                        Err(e) => {
-                            return GuardResponse::Error {
-                                code: "approval_store_error".into(),
-                                message: e.to_string(),
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let sink_host = parsed_host.as_deref().unwrap_or(url.as_str());
-        for h in deref_handles {
-            self.log_event(AuditEvent::OpaqueHandleDereferenced {
-                session_id: self.session_id.clone(),
-                handle_id: h,
-                sink: format!("http:{sink_host}"),
-            });
-        }
-
-        let mut egress_req = EgressRequest {
-            method,
-            url: url.clone(),
-            headers: deref_headers,
-            body: std::mem::take(&mut *deref_body),
-            grant_id: grant_id.clone(),
-            timeout_ms: timeout_ms.unwrap_or(u64::from(policy.manifest.execution.timeout_ms)),
-        };
-
-        let egress_res = execute_egress_with_cert_budgets(
-            &policy,
-            self.cfg.vault.as_ref(),
-            self.cfg.budgets.as_ref(),
-            &egress_req,
-            approval_granted,
-            extra_scrub_secrets,
-            cert_budget_bytes,
-            &cert_budgets,
-        );
-        egress_req.body.zeroize();
-        for (_, mut v) in egress_req.headers {
-            v.zeroize();
-        }
-
-        match egress_res {
-            Ok(resp) => {
-                if policy.manifest.provenance.enabled
-                    && policy.manifest.provenance.taint_external_http
-                    && !policy.is_trusted_http_source(&url)
-                {
-                    let src_host = parsed_host.as_deref().unwrap_or(url.as_str());
-                    self.ratchet_provenance(
-                        Some(IntegrityLevel::Untrusted),
-                        None,
-                        format!("http:{src_host}"),
-                    );
-                }
-                if let Some(ref gid) = grant_id {
-                    self.log_event(AuditEvent::VaultAccess {
-                        grant_id: gid.clone(),
-                        destination: url.clone(),
-                        cert_id: cert_id.clone(),
-                    });
-                }
-                self.record_outcome(
-                    action_id,
-                    &net_act,
-                    "allow",
-                    "egress completed",
-                    Some(u32::from(resp.status_code)),
-                    Some(matched_rule.as_str()),
-                    verified_cert,
-                );
-                self.log_event(AuditEvent::EgressRequest {
-                    method: format!("{method:?}"),
-                    destination: url,
-                    status: resp.status_code,
-                    bytes_transferred: resp.bytes_received,
-                    rule_id: Some(matched_rule),
-                    cert_id,
-                });
-                GuardResponse::Ok {
-                    payload: serde_json::to_value(resp).unwrap_or_default(),
-                }
-            }
-            Err(EgressError::PolicyDenied(r)) => {
-                self.record_outcome(
-                    action_id,
-                    &net_act,
-                    "deny",
-                    &r,
-                    None,
-                    Some(matched_rule.as_str()),
-                    verified_cert,
-                );
-                self.log_event(AuditEvent::PolicyDecision {
-                    action: format!("net:{url}"),
-                    decision: "deny".into(),
-                    reason: r.clone(),
-                    rule_id: Some(matched_rule),
-                    cert_id,
-                });
-                GuardResponse::denied(r, None)
-            }
-            Err(EgressError::BlockedDestination(r)) => {
-                self.record_outcome(
-                    action_id,
-                    &net_act,
-                    "deny",
-                    &r,
-                    None,
-                    Some("network.ssrf_blocked"),
-                    verified_cert,
-                );
-                self.log_event(AuditEvent::PolicyDecision {
-                    action: format!("net:{url}"),
-                    decision: "deny".into(),
-                    reason: r.clone(),
-                    rule_id: Some("network.ssrf_blocked".into()),
-                    cert_id,
-                });
-                GuardResponse::denied(r, None)
-            }
-            Err(EgressError::CredentialError(r)) => {
-                self.record_outcome(
-                    action_id,
-                    &net_act,
-                    "deny",
-                    &r,
-                    None,
-                    Some("credentials.grant_error"),
-                    verified_cert,
-                );
-                self.log_event(AuditEvent::PolicyDecision {
-                    action: format!("net:{url}"),
-                    decision: "deny".into(),
-                    reason: r.clone(),
-                    rule_id: Some("credentials.grant_error".into()),
-                    cert_id,
-                });
-                GuardResponse::denied(r, None)
-            }
-            Err(EgressError::ByteBudgetExceeded(cap)) => {
-                let reason = format!("egress byte budget exceeded (cap={cap} bytes)");
-                let rule_id = if cert_budget_bytes.is_some() || !cert_budgets.is_empty() {
-                    "cert.budget_exceeded"
-                } else {
-                    "network.budget_exceeded"
-                };
-                self.record_outcome(
-                    action_id,
-                    &net_act,
-                    "deny",
-                    &reason,
-                    None,
-                    Some(rule_id),
-                    verified_cert,
-                );
-                self.log_event(AuditEvent::PolicyDecision {
-                    action: format!("net:{url}"),
-                    decision: "deny".into(),
-                    reason: reason.clone(),
-                    rule_id: Some(rule_id.to_string()),
-                    cert_id,
-                });
-                GuardResponse::denied(
-                    reason,
-                    Some(
-                        "Request exceeded cumulative certificate or destination byte budget."
-                            .into(),
-                    ),
-                )
-            }
-            Err(EgressError::ApprovalRequired { reason, .. }) => {
-                self.record_outcome(
-                    action_id,
-                    &net_act,
-                    "deny",
-                    &reason,
-                    None,
-                    Some(matched_rule.as_str()),
-                    verified_cert,
-                );
-                GuardResponse::denied(reason, None)
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                self.record_outcome(
-                    action_id,
-                    &net_act,
-                    "error",
-                    &msg,
-                    None,
-                    Some("network.transport_error"),
-                    verified_cert,
-                );
-                GuardResponse::Error {
-                    code: "egress_error".into(),
-                    message: msg,
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::{ApprovalDecidePayload, CertRevokeListPayload, ConsoleSnapshotPayload};
+    use wardline_approval::ApprovalStatus;
+    use wardline_cert::CertAuthority;
+    use wardline_log::{read_log_frames, trigger_panic_freeze, verify_log_file};
 
     #[test]
     fn cert_scope_allows_anchored_relative_read_and_blocks_cwd_exec_hijack() {
@@ -4291,6 +1841,487 @@ forbid(principal, action == Wardline::Action::"fs_read", resource == Wardline::P
         });
         assert!(matches!(denied, GuardResponse::Denied { .. }));
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn console_snapshot_and_cert_revoke_list_report_live_state() {
+        let base = std::env::temp_dir().join(format!(
+            "wardline_console_snap_{}_{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        let out_dir = base.join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let approvals_path = base.join("approvals.redb");
+        let crl_path = base.join("crl.redb");
+        let log_path = base.join("audit.wlog");
+
+        let crl = CrlStore::open(&crl_path).unwrap();
+        let revoked_id_1 = Uuid::new_v4();
+        let revoked_id_2 = Uuid::new_v4();
+        crl.revoke(revoked_id_1, unix_now_secs(), "compromised key")
+            .unwrap();
+        crl.revoke_prefix("org/team-a", unix_now_secs(), "team offboarded")
+            .unwrap();
+
+        let mut rev_list = RevocationList::default();
+        rev_list.add(revoked_id_1); // duplicate of CrlStore entry -> must deduplicate
+        rev_list.add(revoked_id_2);
+        rev_list.add_prefix("org/team-a"); // duplicate of CrlStore prefix -> must deduplicate
+        rev_list.add_prefix("org/team-b");
+
+        let policy = CompiledPolicy::from_toml_str(
+            r#"
+version = 1
+name = "console-snap-test"
+[execution]
+isolation = "L0"
+[filesystem]
+workspace_read = ["."]
+workspace_write = ["./out"]
+[approvals]
+require_on_write = false
+[[approvals.require_for]]
+action = "fs_write"
+paths = ["out/gated.txt"]
+reason = "gated write"
+[session.setup]
+egress_mode = "blocked"
+[session.run]
+egress_mode = "blocked"
+"#,
+        )
+        .unwrap();
+
+        let mut engine = GuardEngine::new(GuardRuntimeConfig {
+            policy,
+            base_dir: base.clone(),
+            vault: None,
+            approvals: Some(ApprovalStore::open(&approvals_path).unwrap()),
+            crl: Some(crl),
+            revocation_list: Some(rev_list),
+            budgets: None,
+            session_state: Some(SessionState::new(SessionPhase::Setup)),
+            wal: Some(WalWriter::new(&log_path, None, 1).unwrap()),
+            cert_root_pubkey: None,
+            require_cert: false,
+        });
+
+        assert!(matches!(
+            engine.handle_request(GuardRequest::OpaqueMint {
+                content_b64: B64.encode(b"live-opaque-secret"),
+                allowed_hosts: vec!["api.github.com".into()],
+                allow_fs_write: false,
+                ttl_secs: Some(300),
+                cert_chain: None,
+            }),
+            GuardResponse::Ok { .. }
+        ));
+        assert!(matches!(
+            engine.handle_request(GuardRequest::EscrowBegin {
+                label: Some("console-tx".into()),
+                cert_chain: None,
+            }),
+            GuardResponse::Ok { .. }
+        ));
+        assert!(matches!(
+            engine.handle_request(GuardRequest::BrokerFileWrite {
+                path: "out/plain.txt".into(),
+                content_b64: B64.encode(b"shadow-change"),
+                append: false,
+                cert_chain: None,
+                approval_ticket_id: None,
+            }),
+            GuardResponse::Ok { .. }
+        ));
+        let pending_tid = match engine.handle_request(GuardRequest::BrokerFileWrite {
+            path: "out/gated.txt".into(),
+            content_b64: B64.encode(b"needs-approval"),
+            append: false,
+            cert_chain: None,
+            approval_ticket_id: None,
+        }) {
+            GuardResponse::ApprovalRequired { ticket_id, .. } => ticket_id,
+            other => panic!("expected ApprovalRequired, got {other:?}"),
+        };
+
+        let snap: ConsoleSnapshotPayload =
+            match engine.handle_request(GuardRequest::ConsoleSnapshot { cert_chain: None }) {
+                GuardResponse::Ok { payload } => serde_json::from_value(payload).unwrap(),
+                other => panic!("expected ConsoleSnapshot Ok, got {other:?}"),
+            };
+        assert_eq!(snap.policy_name, "console-snap-test");
+        assert_eq!(snap.session_phase, SessionPhase::Setup);
+        assert_eq!(snap.active_handles, 1);
+        assert!(snap.escrow_active);
+        assert!(snap.escrow_tx_id.is_some());
+        assert_eq!(snap.escrow_diff.as_ref().unwrap().added.len(), 1);
+        assert_eq!(snap.pending_approvals.len(), 1);
+        assert_eq!(snap.pending_approvals[0].ticket_id, pending_tid);
+        assert_eq!(snap.pending_approvals[0].status, "pending");
+        assert!(
+            snap.pending_approvals[0].created_unix_s <= snap.pending_approvals[0].expires_unix_s
+        );
+        assert_eq!(snap.revoked_cert_count, 2);
+        assert_eq!(snap.revoked_prefix_count, 2);
+        assert!(!snap.panic_frozen);
+
+        let crl_list: CertRevokeListPayload =
+            match engine.handle_request(GuardRequest::CertRevokeList { cert_chain: None }) {
+                GuardResponse::Ok { payload } => serde_json::from_value(payload).unwrap(),
+                other => panic!("expected CertRevokeList Ok, got {other:?}"),
+            };
+        assert_eq!(crl_list.revoked_certs.len(), 2);
+        assert_eq!(crl_list.revoked_prefixes.len(), 2);
+
+        // Trigger panic freeze -> ConsoleSnapshot must report panic_frozen = true.
+        let wal_freezer = WalWriter::new(&log_path, None, 1).unwrap();
+        trigger_panic_freeze(&wal_freezer, unix_now_ms(), "unit-test freeze").unwrap();
+        let snap_frozen: ConsoleSnapshotPayload =
+            match engine.handle_request(GuardRequest::ConsoleSnapshot { cert_chain: None }) {
+                GuardResponse::Ok { payload } => serde_json::from_value(payload).unwrap(),
+                other => panic!("expected ConsoleSnapshot Ok when frozen, got {other:?}"),
+            };
+        assert!(snap_frozen.panic_frozen);
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn approval_decide_approves_denies_logs_wal_and_refuses_when_panic_frozen() {
+        let base = std::env::temp_dir().join(format!(
+            "wardline_appr_decide_{}_{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        let out_dir = base.join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let approvals_path = base.join("approvals.redb");
+        let log_path = base.join("audit.wlog");
+
+        let policy = CompiledPolicy::from_toml_str(
+            r#"
+version = 1
+name = "approval-decide-test"
+[execution]
+isolation = "L0"
+[filesystem]
+workspace_read = ["."]
+workspace_write = ["./out"]
+[approvals]
+require_on_write = true
+"#,
+        )
+        .unwrap();
+
+        let mut engine = GuardEngine::new(GuardRuntimeConfig {
+            policy,
+            base_dir: base.clone(),
+            vault: None,
+            approvals: Some(ApprovalStore::open(&approvals_path).unwrap()),
+            crl: None,
+            revocation_list: None,
+            budgets: None,
+            session_state: None,
+            wal: Some(WalWriter::new(&log_path, None, 1).unwrap()),
+            cert_root_pubkey: None,
+            require_cert: false,
+        });
+
+        let submit = |eng: &mut GuardEngine, rel: &str, body: &[u8]| -> Uuid {
+            match eng.handle_request(GuardRequest::BrokerFileWrite {
+                path: rel.into(),
+                content_b64: B64.encode(body),
+                append: false,
+                cert_chain: None,
+                approval_ticket_id: None,
+            }) {
+                GuardResponse::ApprovalRequired { ticket_id, .. } => ticket_id,
+                other => panic!("expected ApprovalRequired for {rel}, got {other:?}"),
+            }
+        };
+
+        let t_approve = submit(&mut engine, "out/approved.txt", b"approved-body");
+        let t_deny = submit(&mut engine, "out/denied.txt", b"denied-body");
+        let t_frozen = submit(&mut engine, "out/frozen.txt", b"frozen-body");
+
+        // Approve t_approve via live ApprovalDecide IPC and verify subsequent write consumes it.
+        let approved_res: ApprovalDecidePayload =
+            match engine.handle_request(GuardRequest::ApprovalDecide {
+                ticket_id: t_approve,
+                approve: true,
+                approver: Some("alice".into()),
+                cert_chain: None,
+            }) {
+                GuardResponse::Ok { payload } => serde_json::from_value(payload).unwrap(),
+                other => panic!("expected ApprovalDecide(approve) Ok, got {other:?}"),
+            };
+        assert_eq!(approved_res.ticket_id, t_approve);
+        assert_eq!(approved_res.decision, "approved");
+        assert_eq!(approved_res.approver, "alice");
+
+        assert!(matches!(
+            engine.handle_request(GuardRequest::BrokerFileWrite {
+                path: "out/approved.txt".into(),
+                content_b64: B64.encode(b"approved-body"),
+                append: false,
+                cert_chain: None,
+                approval_ticket_id: Some(t_approve),
+            }),
+            GuardResponse::Ok { .. }
+        ));
+        assert_eq!(
+            std::fs::read(out_dir.join("approved.txt")).unwrap(),
+            b"approved-body"
+        );
+
+        // Deny t_deny via live ApprovalDecide IPC and verify subsequent write fails closed.
+        let denied_res: ApprovalDecidePayload =
+            match engine.handle_request(GuardRequest::ApprovalDecide {
+                ticket_id: t_deny,
+                approve: false,
+                approver: Some("bob".into()),
+                cert_chain: None,
+            }) {
+                GuardResponse::Ok { payload } => serde_json::from_value(payload).unwrap(),
+                other => panic!("expected ApprovalDecide(deny) Ok, got {other:?}"),
+            };
+        assert_eq!(denied_res.ticket_id, t_deny);
+        assert_eq!(denied_res.decision, "denied");
+        assert_eq!(denied_res.approver, "bob");
+
+        assert!(matches!(
+            engine.handle_request(GuardRequest::BrokerFileWrite {
+                path: "out/denied.txt".into(),
+                content_b64: B64.encode(b"denied-body"),
+                append: false,
+                cert_chain: None,
+                approval_ticket_id: Some(t_deny),
+            }),
+            GuardResponse::Denied { .. }
+        ));
+        assert!(!out_dir.join("denied.txt").exists());
+
+        // Verify both PolicyDecision WAL frames were recorded and hash chain is valid.
+        let frames = read_log_frames(&log_path).unwrap();
+        let expected_approve_action = format!("approval_decide:{t_approve}");
+        let expected_deny_action = format!("approval_decide:{t_deny}");
+        assert!(frames.iter().any(|f| matches!(
+            &f.event,
+            AuditEvent::PolicyDecision {
+                action,
+                decision,
+                rule_id,
+                ..
+            } if *action == expected_approve_action
+                && decision == "approved"
+                && rule_id.as_deref() == Some("approvals.operator_approved")
+        )));
+        assert!(frames.iter().any(|f| matches!(
+            &f.event,
+            AuditEvent::PolicyDecision {
+                action,
+                decision,
+                rule_id,
+                ..
+            } if *action == expected_deny_action
+                && decision == "denied"
+                && rule_id.as_deref() == Some("approvals.operator_denied")
+        )));
+        assert!(verify_log_file(&log_path, None).unwrap().valid);
+
+        // Panic-freeze the WAL -> ApprovalDecide(approve=true) MUST refuse fail-closed and leave ticket Pending!
+        let wal_freezer = WalWriter::new(&log_path, None, 1).unwrap();
+        trigger_panic_freeze(&wal_freezer, unix_now_ms(), "freeze before approval").unwrap();
+
+        let frozen_resp = engine.handle_request(GuardRequest::ApprovalDecide {
+            ticket_id: t_frozen,
+            approve: true,
+            approver: Some("alice".into()),
+            cert_chain: None,
+        });
+        assert!(
+            matches!(frozen_resp, GuardResponse::Denied { .. }),
+            "expected Denied when approving under panic freeze, got {frozen_resp:?}"
+        );
+        let store_check = ApprovalStore::open(&approvals_path).unwrap();
+        assert_eq!(
+            store_check.get(t_frozen).unwrap().status,
+            ApprovalStatus::Pending
+        );
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn console_approval_and_crl_ipc_fail_closed_when_cert_and_pop_armed() {
+        let base = std::env::temp_dir().join(format!(
+            "wardline_console_pop_{}_{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let approvals_path = base.join("approvals.redb");
+        let crl_path = base.join("crl.redb");
+
+        let root = CertAuthority::generate();
+        let holder = CertAuthority::generate();
+        let wrong_holder = CertAuthority::generate();
+        let now = unix_now_secs();
+        let cert = root
+            .issue_root(
+                "org/ops/console-admin",
+                holder.public_key_bytes(),
+                now.saturating_sub(10),
+                now + 600,
+                IsolationLevel::L1,
+                None,
+                1,
+                vec![CapabilityScope::FsWrite { root: ".".into() }],
+            )
+            .unwrap();
+        let leaf_id = cert.nodes[0].claim.cert_id;
+
+        let approvals = ApprovalStore::open(&approvals_path).unwrap();
+        let pending = approvals
+            .submit_request([0x22u8; 32], "fs_write:test", "needs ops signoff", now, 300)
+            .unwrap();
+        let crl = CrlStore::open(&crl_path).unwrap();
+
+        let policy = CompiledPolicy::from_toml_str(
+            r#"
+version = 1
+name = "console-pop-test"
+[execution]
+isolation = "L1"
+[filesystem]
+workspace_read = ["."]
+workspace_write = ["."]
+"#,
+        )
+        .unwrap();
+
+        let mut engine = GuardEngine::new(GuardRuntimeConfig {
+            policy,
+            base_dir: base.clone(),
+            vault: None,
+            approvals: Some(approvals),
+            crl: Some(crl),
+            revocation_list: None,
+            budgets: None,
+            session_state: None,
+            wal: None,
+            cert_root_pubkey: Some(root.public_key_bytes()),
+            require_cert: true,
+        })
+        .with_require_holder_pop(true);
+
+        // 1. Cert-less requests fail closed for all 3 IPC operations.
+        assert!(matches!(
+            engine.handle_request(GuardRequest::ConsoleSnapshot { cert_chain: None }),
+            GuardResponse::Denied { .. }
+        ));
+        assert!(matches!(
+            engine.handle_request(GuardRequest::ApprovalDecide {
+                ticket_id: pending.ticket_id,
+                approve: true,
+                approver: None,
+                cert_chain: None,
+            }),
+            GuardResponse::Denied { .. }
+        ));
+        assert!(matches!(
+            engine.handle_request(GuardRequest::CertRevokeList { cert_chain: None }),
+            GuardResponse::Denied { .. }
+        ));
+
+        // 2. Cert-bearing requests without Ed25519 Holder PoP fail closed for all 3 IPC operations.
+        let snap_req = GuardRequest::ConsoleSnapshot {
+            cert_chain: Some(cert.clone()),
+        };
+        let decide_req = GuardRequest::ApprovalDecide {
+            ticket_id: pending.ticket_id,
+            approve: true,
+            approver: None,
+            cert_chain: Some(cert.clone()),
+        };
+        let crl_req = GuardRequest::CertRevokeList {
+            cert_chain: Some(cert),
+        };
+        assert!(matches!(
+            engine.handle_request(snap_req.clone()),
+            GuardResponse::Denied { .. }
+        ));
+        assert!(matches!(
+            engine.handle_request(decide_req.clone()),
+            GuardResponse::Denied { .. }
+        ));
+        assert!(matches!(
+            engine.handle_request(crl_req.clone()),
+            GuardResponse::Denied { .. }
+        ));
+
+        // 3. Wrong holder key PoP fails closed.
+        let bad_digest = compute_request_pop_digest(&snap_req).unwrap();
+        let bad_proof = wrong_holder.sign_request_proof(leaf_id, &bad_digest, now);
+        assert!(matches!(
+            engine.handle_request(GuardRequest::Authenticated {
+                request: Box::new(snap_req.clone()),
+                cert_proof: bad_proof,
+            }),
+            GuardResponse::Denied { .. }
+        ));
+
+        // 4. Valid holder PoP succeeds for all 3 operations, and nonce replay is denied!
+        let snap_digest = compute_request_pop_digest(&snap_req).unwrap();
+        let snap_proof = holder.sign_request_proof(leaf_id, &snap_digest, now);
+        let auth_snap = GuardRequest::Authenticated {
+            request: Box::new(snap_req),
+            cert_proof: snap_proof,
+        };
+        assert!(matches!(
+            engine.handle_request(auth_snap.clone()),
+            GuardResponse::Ok { .. }
+        ));
+        assert!(matches!(
+            engine.handle_request(auth_snap),
+            GuardResponse::Denied { .. }
+        ));
+
+        let crl_digest = compute_request_pop_digest(&crl_req).unwrap();
+        let crl_proof = holder.sign_request_proof(leaf_id, &crl_digest, now);
+        assert!(matches!(
+            engine.handle_request(GuardRequest::Authenticated {
+                request: Box::new(crl_req),
+                cert_proof: crl_proof,
+            }),
+            GuardResponse::Ok { .. }
+        ));
+
+        let decide_digest = compute_request_pop_digest(&decide_req).unwrap();
+        let decide_proof = holder.sign_request_proof(leaf_id, &decide_digest, now);
+        let decided_payload: ApprovalDecidePayload =
+            match engine.handle_request(GuardRequest::Authenticated {
+                request: Box::new(decide_req),
+                cert_proof: decide_proof,
+            }) {
+                GuardResponse::Ok { payload } => serde_json::from_value(payload).unwrap(),
+                other => panic!("expected Authenticated ApprovalDecide Ok, got {other:?}"),
+            };
+        // Default approver falls back to verified cert subject when approver=None.
+        assert_eq!(decided_payload.approver, "org/ops/console-admin");
+        assert_eq!(decided_payload.decision, "approved");
+
+        let store_check = ApprovalStore::open(&approvals_path).unwrap();
+        assert_eq!(
+            store_check.get(pending.ticket_id).unwrap().status,
+            ApprovalStatus::Approved
+        );
+
+        drop(engine);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

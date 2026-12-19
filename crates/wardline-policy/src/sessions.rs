@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use serde::{Deserialize, Serialize};
 
 use crate::manifest::EgressMode;
@@ -6,8 +8,12 @@ use crate::manifest::EgressMode;
 pub struct SessionPhaseConfig {
     #[serde(default)]
     pub egress_mode: Option<EgressMode>,
+    /// Optional phase-scoped destination override:
+    /// - `None` (omitted in TOML): inherit top-level `[network].allowed_destinations`.
+    /// - `Some(list)` (including `Some(vec![])` from `allowed_destinations = []`): override
+    ///   top-level destinations fail-closed with `list`.
     #[serde(default)]
-    pub allowed_destinations: Vec<String>,
+    pub allowed_destinations: Option<Vec<String>>,
     #[serde(default)]
     pub allow_binaries: Vec<String>,
 }

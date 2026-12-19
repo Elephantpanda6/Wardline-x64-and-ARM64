@@ -91,7 +91,10 @@ impl LearnRecorder {
             | GuardRequest::EscrowStatus
             | GuardRequest::EscrowCommit { .. }
             | GuardRequest::EscrowRollback { .. }
-            | GuardRequest::PolicyReload { .. } => {}
+            | GuardRequest::PolicyReload { .. }
+            | GuardRequest::ConsoleSnapshot { .. }
+            | GuardRequest::ApprovalDecide { .. }
+            | GuardRequest::CertRevokeList { .. } => {}
         }
     }
 

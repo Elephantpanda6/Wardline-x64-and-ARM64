@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -330,6 +332,34 @@ pub fn broker_read(
     })
 }
 
+fn canonicalize_path_or_ancestor_for_rule(path: &Path) -> Option<PathBuf> {
+    let mut suffix = Vec::new();
+    let mut cur = path;
+    loop {
+        let has_glob = cur
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|s| s.contains(['*', '?']));
+        if !has_glob && (cur.exists() || cur.symlink_metadata().is_ok()) {
+            let mut base = os_broker::resolve_existing_final_path(cur)
+                .map(PathBuf::from)
+                .or_else(|_| canonicalize_existing_path_no_follow(cur))
+                .ok()?;
+            for comp in suffix.into_iter().rev() {
+                base.push(comp);
+            }
+            return Some(base);
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) => {
+                suffix.push(name.to_os_string());
+                cur = parent;
+            }
+            _ => return None,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn broker_write(
     policy: &CompiledPolicy,
@@ -492,7 +522,19 @@ pub fn broker_write_with_provenance(
                                 || path_matches_glob(&canonical_target, &a)
                         })
                         .unwrap_or(false);
-                    matches_direct || matches_rel || matches_final_base || matches_canon_base
+                    let matches_canon_abs = Path::new(p).is_absolute()
+                        && canonicalize_path_or_ancestor_for_rule(Path::new(p))
+                            .and_then(|cp| normalize_host_lexical_path(&cp.to_string_lossy()).ok())
+                            .map(|a| {
+                                is_host_prefix_match(&canonical_target, &a)
+                                    || path_matches_glob(&canonical_target, &a)
+                            })
+                            .unwrap_or(false);
+                    matches_direct
+                        || matches_rel
+                        || matches_final_base
+                        || matches_canon_base
+                        || matches_canon_abs
                 }))
     }) {
         Decision::RequireApproval {

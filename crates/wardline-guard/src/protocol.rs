@@ -118,6 +118,22 @@ pub enum GuardRequest {
         #[serde(default)]
         cert_chain: Option<WardCertChain>,
     },
+    ConsoleSnapshot {
+        #[serde(default)]
+        cert_chain: Option<WardCertChain>,
+    },
+    ApprovalDecide {
+        ticket_id: Uuid,
+        approve: bool,
+        #[serde(default)]
+        approver: Option<String>,
+        #[serde(default)]
+        cert_chain: Option<WardCertChain>,
+    },
+    CertRevokeList {
+        #[serde(default)]
+        cert_chain: Option<WardCertChain>,
+    },
     Authenticated {
         request: Box<GuardRequest>,
         cert_proof: CertProof,
@@ -318,6 +334,48 @@ pub struct PolicyReloadPayload {
     pub policy_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingApprovalSummary {
+    pub ticket_id: Uuid,
+    pub action_digest_hex: String,
+    pub scope_key: String,
+    pub status: String,
+    pub created_unix_s: u64,
+    pub expires_unix_s: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConsoleSnapshotPayload {
+    pub distro: String,
+    pub policy_name: String,
+    pub session_phase: SessionPhase,
+    pub provenance: ProvenanceLabel,
+    pub provenance_digest_hex: String,
+    pub active_handles: usize,
+    pub escrow_active: bool,
+    #[serde(default)]
+    pub escrow_tx_id: Option<String>,
+    #[serde(default)]
+    pub escrow_diff: Option<WorkspaceDiff>,
+    pub pending_approvals: Vec<PendingApprovalSummary>,
+    pub revoked_cert_count: usize,
+    pub revoked_prefix_count: usize,
+    pub panic_frozen: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalDecidePayload {
+    pub ticket_id: Uuid,
+    pub decision: String,
+    pub approver: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CertRevokeListPayload {
+    pub revoked_certs: Vec<serde_json::Value>,
+    pub revoked_prefixes: Vec<serde_json::Value>,
 }
 
 pub fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, String> {

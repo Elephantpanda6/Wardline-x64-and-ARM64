@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
@@ -9,6 +10,7 @@ use clap::{Parser, Subcommand};
 use wardline_cert::{CertAuthority, WardCertChain};
 use wardline_core::IsolationLevel;
 use wardline_guard::{decode_hex_32, DEFAULT_PIPE_NAME};
+use wardline_mcp::http::{start_mcp_http_server, McpHttpConfig};
 use wardline_mcp::registry::{check_server_entry, McpRegistry, McpServerEntry};
 use wardline_mcp::wrap::{WrapConfig, WrappedMcpProxy};
 use wardline_mcp::{McpServer, NamedPipeTransport};
@@ -68,6 +70,42 @@ enum McpCommand {
         /// Optional holder Ed25519 private seed file (64 hex chars) used to sign holder Proof-of-Possession proofs.
         #[arg(long)]
         holder_key: Option<PathBuf>,
+    },
+    /// Serve the Wardline MCP Streamable HTTP (2025-03-26) transport forwarding to wardline-guard.
+    ServeHttp {
+        /// Bind address for the HTTP/HTTPS listener (loopback by default).
+        #[arg(long, default_value = "127.0.0.1:8787")]
+        bind: String,
+        /// Target hardened Named Pipe / Unix domain socket served by `wardline-guard`.
+        #[arg(long, default_value = DEFAULT_PIPE_NAME)]
+        pipe: String,
+        /// Static Bearer token for Authorization header (auto-generated on loopback if omitted).
+        #[arg(long, env = "WARDLINE_MCP_TOKEN")]
+        token: Option<String>,
+        /// Additional allowed Origin header values (repeatable; loopback origins allowed by default).
+        #[arg(long)]
+        allow_origin: Vec<String>,
+        /// Maximum accepted HTTP request body size in bytes.
+        #[arg(long, default_value_t = 2 * 1024 * 1024)]
+        max_body_bytes: usize,
+        /// Per-connection socket I/O timeout in milliseconds.
+        #[arg(long, default_value_t = 15_000)]
+        io_timeout_ms: u64,
+        /// Optional operator-bound WardCertChain file (JSON or CBOR) injected on every cert-bearing request.
+        #[arg(long)]
+        cert: Option<PathBuf>,
+        /// Optional holder Ed25519 private seed file (64 hex chars) used to sign holder Proof-of-Possession proofs.
+        #[arg(long)]
+        holder_key: Option<PathBuf>,
+        /// Optional PEM server certificate chain for rustls HTTPS/mTLS (requires `--features tls`).
+        #[arg(long)]
+        tls_cert: Option<PathBuf>,
+        /// Optional PEM server private key for rustls HTTPS/mTLS (requires `--features tls`).
+        #[arg(long)]
+        tls_key: Option<PathBuf>,
+        /// Optional PEM client CA certificate for mTLS verification (requires `--features tls`).
+        #[arg(long)]
+        tls_client_ca: Option<PathBuf>,
     },
     /// Wrap an arbitrary third-party stdio MCP server inside policy + fail-closed sandbox gating.
     Wrap {
@@ -172,14 +210,12 @@ fn load_holder_seed(path: &Path) -> anyhow::Result<[u8; 32]> {
     decode_hex_32(&raw, "holder-key")
 }
 
-fn run_serve(
+fn build_mcp_server(
     pipe: String,
     learn: bool,
-    policy: Option<PathBuf>,
-    learn_out: Option<PathBuf>,
-    cert: Option<PathBuf>,
-    holder_key: Option<PathBuf>,
-) -> anyhow::Result<()> {
+    cert: Option<&Path>,
+    holder_key: Option<&Path>,
+) -> anyhow::Result<McpServer<NamedPipeTransport>> {
     if holder_key.is_some() && cert.is_none() {
         anyhow::bail!("--holder-key requires --cert to bind an operator session certificate");
     }
@@ -189,9 +225,9 @@ fn run_serve(
     } else {
         McpServer::new(transport)
     };
-    if let Some(ref cert_path) = cert {
+    if let Some(cert_path) = cert {
         let chain = load_cert_chain(cert_path)?;
-        let seed = holder_key.as_deref().map(load_holder_seed).transpose()?;
+        let seed = holder_key.map(load_holder_seed).transpose()?;
         if let Some(s) = seed {
             let expected_pk = CertAuthority::from_seed(s).public_key_bytes();
             let leaf_pk = chain
@@ -205,6 +241,18 @@ fn run_serve(
         }
         server = server.with_operator_cert(chain, seed);
     }
+    Ok(server)
+}
+
+fn run_serve(
+    pipe: String,
+    learn: bool,
+    policy: Option<PathBuf>,
+    learn_out: Option<PathBuf>,
+    cert: Option<PathBuf>,
+    holder_key: Option<PathBuf>,
+) -> anyhow::Result<()> {
+    let mut server = build_mcp_server(pipe, learn, cert.as_deref(), holder_key.as_deref())?;
     let stdin = std::io::stdin().lock();
     let stdout = std::io::stdout().lock();
     server.run_stdio_loop(stdin, stdout)?;
@@ -222,6 +270,71 @@ fn run_serve(
             }
         }
     }
+    Ok(())
+}
+
+struct ServeHttpArgs {
+    bind: String,
+    pipe: String,
+    token: Option<String>,
+    allow_origin: Vec<String>,
+    max_body_bytes: usize,
+    io_timeout_ms: u64,
+    cert: Option<PathBuf>,
+    holder_key: Option<PathBuf>,
+    tls_cert: Option<PathBuf>,
+    tls_key: Option<PathBuf>,
+    tls_client_ca: Option<PathBuf>,
+}
+
+fn run_serve_http(args: ServeHttpArgs) -> anyhow::Result<()> {
+    let server = build_mcp_server(
+        args.pipe,
+        false,
+        args.cert.as_deref(),
+        args.holder_key.as_deref(),
+    )?;
+    let mut cfg = McpHttpConfig {
+        bind_addr: args.bind,
+        auth_token: args.token,
+        max_body_bytes: args.max_body_bytes,
+        io_timeout_ms: args.io_timeout_ms,
+        ..McpHttpConfig::default()
+    };
+    cfg.allowed_origins.extend(args.allow_origin);
+
+    #[cfg(feature = "tls")]
+    let tls_enabled = args.tls_cert.is_some() || args.tls_key.is_some();
+    #[cfg(feature = "tls")]
+    {
+        cfg.tls_cert_pem = args.tls_cert;
+        cfg.tls_key_pem = args.tls_key;
+        cfg.tls_client_ca_pem = args.tls_client_ca;
+    }
+    #[cfg(not(feature = "tls"))]
+    let tls_enabled = {
+        if args.tls_cert.is_some() || args.tls_key.is_some() || args.tls_client_ca.is_some() {
+            anyhow::bail!(
+                "TLS flags (--tls-cert/--tls-key/--tls-client-ca) require compiling wardline-mcp with `--features tls`"
+            );
+        }
+        false
+    };
+
+    let scheme = if tls_enabled { "https" } else { "http" };
+    let explicit_token = cfg.auth_token.is_some();
+    let handle =
+        start_mcp_http_server(Arc::new(Mutex::new(server)), cfg).map_err(|e| anyhow::anyhow!(e))?;
+    let token_note = if explicit_token {
+        "explicit bearer token configured"
+    } else {
+        "ephemeral bearer token generated (pass --token or WARDLINE_MCP_TOKEN for a fixed token)"
+    };
+    eprintln!(
+        "wardline-mcp Streamable HTTP (2025-03-26) listening on {scheme}://{}/mcp ({token_note})",
+        handle.bind_addr()
+    );
+    handle.join();
     Ok(())
 }
 
@@ -244,6 +357,31 @@ fn main() -> anyhow::Result<()> {
             cert,
             holder_key,
         }) => run_serve(pipe, learn, policy, learn_out, cert, holder_key),
+        Some(McpCommand::ServeHttp {
+            bind,
+            pipe,
+            token,
+            allow_origin,
+            max_body_bytes,
+            io_timeout_ms,
+            cert,
+            holder_key,
+            tls_cert,
+            tls_key,
+            tls_client_ca,
+        }) => run_serve_http(ServeHttpArgs {
+            bind,
+            pipe,
+            token,
+            allow_origin,
+            max_body_bytes,
+            io_timeout_ms,
+            cert,
+            holder_key,
+            tls_cert,
+            tls_key,
+            tls_client_ca,
+        }),
         Some(McpCommand::Wrap {
             name,
             policy,

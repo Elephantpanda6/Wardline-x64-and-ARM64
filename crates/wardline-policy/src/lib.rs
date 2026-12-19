@@ -6,6 +6,7 @@ pub mod diff;
 pub mod eval;
 pub mod explain;
 pub mod manifest;
+pub mod replay;
 pub mod schema;
 pub mod sessions;
 
@@ -22,6 +23,11 @@ pub use manifest::{
     CredentialsConfig, DestinationAlias, DestinationRule, EgressMode, ExecutionConfig,
     FilesystemConfig, NetworkConfig, OperatorForbidConfig, PolicyManifest, ProvenancePolicyConfig,
     WorkspaceMode,
+};
+pub use replay::{
+    diff_policies_with_cedar, replay_records, semantic_diff_policies, ChangeKind, PolicyChange,
+    PolicyDiff as SemanticPolicyDiff, ReplayAction, ReplayDelta, ReplayOutcomeKind, ReplayRecord,
+    ReplayReport,
 };
 pub use schema::{
     generate_policy_schema_json, generate_starter_policy, validate_toml_against_schema,

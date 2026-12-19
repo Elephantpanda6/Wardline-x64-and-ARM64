@@ -2,59 +2,227 @@
 set -euo pipefail
 
 # Reproducible Linux ARM64 & x64 MicroVM golden guest image builder.
-# Produces: kernel artifact, ext4 rootfs containing static /init (wardline-guest-agent),
-# and unsigned manifest.json ready for `wardline image sign`.
+# Produces: verified Linux guest kernel (vmlinux), ext4 rootfs (rootfs.ext4) containing
+# static /init (wardline-guest-agent), and unsigned manifest.json ready for
+# `wardline image sign` and `wardline image verify`.
 
-ARCH="${1:-x64}"
-OUT_DIR="${2:-./images/out-${ARCH}}"
-mkdir -p "${OUT_DIR}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+usage() {
+  cat <<'EOF'
+Usage: images/build.sh [arch] [out_dir] [options]
+
+Positional arguments (optional):
+  arch                    Target architecture: x64|x86_64 or arm64|aarch64 (default: x64)
+  out_dir                 Output directory (default: ./images/out-<canon_arch>)
+
+Options:
+  --arch <arch>           Set target architecture (x64|x86_64|arm64|aarch64)
+  --out-dir <dir>         Set output directory
+  --strict                Fail closed if real verified kernel or mke2fs is missing
+                          (never writes kernel placeholders or tar fallbacks)
+  --fetch-kernel          Fetch official Firecracker CI kernel via images/fetch-kernel.sh
+  --target-bin <path>     Reuse an already-built wardline-guest-agent binary instead of cargo build
+  -h, --help              Show this help message
+EOF
+}
+
+ARCH=""
+OUT_DIR=""
+STRICT=0
+FETCH_KERNEL=0
+TARGET_BIN=""
+POSITIONAL=()
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --strict)
+      STRICT=1
+      shift
+      ;;
+    --fetch-kernel)
+      FETCH_KERNEL=1
+      shift
+      ;;
+    --target-bin)
+      if [[ $# -lt 2 ]]; then
+        echo "[wardline-image] --target-bin requires a file path argument" >&2
+        exit 1
+      fi
+      TARGET_BIN="$2"
+      shift 2
+      ;;
+    --arch)
+      if [[ $# -lt 2 ]]; then
+        echo "[wardline-image] --arch requires an architecture argument" >&2
+        exit 1
+      fi
+      ARCH="$2"
+      shift 2
+      ;;
+    --out-dir)
+      if [[ $# -lt 2 ]]; then
+        echo "[wardline-image] --out-dir requires a directory argument" >&2
+        exit 1
+      fi
+      OUT_DIR="$2"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --*)
+      echo "[wardline-image] Unknown option: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+    *)
+      POSITIONAL+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if [[ -z "${ARCH}" ]]; then
+  ARCH="${POSITIONAL[0]:-x64}"
+fi
 
 case "${ARCH}" in
   arm64|aarch64)
     RUST_TARGET="aarch64-unknown-linux-musl"
     CANON_ARCH="arm64"
+    FC_ARCH="aarch64"
     ;;
-  x64|x86_64)
+  x64|x86_64|amd64)
     RUST_TARGET="x86_64-unknown-linux-musl"
     CANON_ARCH="x64"
+    FC_ARCH="x86_64"
     ;;
   *)
-    echo "Unsupported arch: ${ARCH} (expected arm64 or x64)" >&2
+    echo "[wardline-image] Unsupported arch: '${ARCH}' (expected arm64|aarch64 or x64|x86_64)" >&2
     exit 1
     ;;
 esac
 
-echo "[wardline-image] Building static guest agent for ${RUST_TARGET}..."
-cargo build --release --package wardline-guest-agent --target "${RUST_TARGET}"
+if [[ -z "${OUT_DIR}" ]]; then
+  OUT_DIR="${POSITIONAL[1]:-./images/out-${CANON_ARCH}}"
+fi
+mkdir -p "${OUT_DIR}"
+
+compute_sha256() {
+  local target="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "${target}" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "${target}" | awk '{print $1}'
+  else
+    echo "[wardline-image] Neither sha256sum nor shasum found on PATH" >&2
+    exit 1
+  fi
+}
+
+verify_kernel_binary() {
+  local kernel_path="$1"
+  if [[ ! -f "${kernel_path}" ]]; then
+    return 1
+  fi
+  local size
+  size="$(wc -c < "${kernel_path}" | tr -d '[:space:]')"
+  if [[ -z "${size}" || "${size}" -lt 64 ]]; then
+    return 1
+  fi
+  if head -c 28 "${kernel_path}" 2>/dev/null | grep -q "WARDLINE_KERNEL_PLACEHOLDER"; then
+    return 1
+  fi
+  local magic_hex
+  magic_hex="$(od -An -tx1 -N4 "${kernel_path}" | tr -d ' \n\r\t')"
+  if [[ "${magic_hex}" == "7f454c46" ]]; then
+    return 0
+  fi
+  if [[ "${FC_ARCH}" == "aarch64" ]]; then
+    local arm64_magic
+    arm64_magic="$(od -An -tx1 -j56 -N4 "${kernel_path}" | tr -d ' \n\r\t')"
+    if [[ "${arm64_magic}" == "41524d64" ]]; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+if [[ -n "${TARGET_BIN}" ]]; then
+  if [[ ! -f "${TARGET_BIN}" ]]; then
+    echo "[wardline-image] Fail-closed: --target-bin '${TARGET_BIN}' does not exist" >&2
+    exit 1
+  fi
+  GUEST_AGENT_BIN="${TARGET_BIN}"
+  echo "[wardline-image] Reusing prebuilt guest agent binary: ${GUEST_AGENT_BIN}"
+else
+  echo "[wardline-image] Building static guest agent for ${RUST_TARGET}..."
+  cargo build --release --package wardline-guest-agent --target "${RUST_TARGET}"
+  GUEST_AGENT_BIN="target/${RUST_TARGET}/release/wardline-guest-agent"
+fi
 
 STAGE_DIR="$(mktemp -d)"
 trap 'rm -rf "${STAGE_DIR}"' EXIT
 
-mkdir -p "${STAGE_DIR}/workspace" "${STAGE_DIR}/bin" "${STAGE_DIR}/dev" "${STAGE_DIR}/proc" "${STAGE_DIR}/tmp"
-cp "target/${RUST_TARGET}/release/wardline-guest-agent" "${STAGE_DIR}/init"
+mkdir -p \
+  "${STAGE_DIR}/workspace" \
+  "${STAGE_DIR}/bin" \
+  "${STAGE_DIR}/dev" \
+  "${STAGE_DIR}/proc" \
+  "${STAGE_DIR}/sys" \
+  "${STAGE_DIR}/tmp" \
+  "${STAGE_DIR}/etc"
+cp "${GUEST_AGENT_BIN}" "${STAGE_DIR}/init"
 chmod 0755 "${STAGE_DIR}/init"
 
 ROOTFS_IMG="${OUT_DIR}/rootfs.ext4"
 KERNEL_IMG="${OUT_DIR}/vmlinux"
 
+MKE2FS_BIN=""
 if command -v mke2fs >/dev/null 2>&1; then
+  MKE2FS_BIN="$(command -v mke2fs)"
+elif [[ -x "/sbin/mke2fs" ]]; then
+  MKE2FS_BIN="/sbin/mke2fs"
+elif [[ -x "/usr/sbin/mke2fs" ]]; then
+  MKE2FS_BIN="/usr/sbin/mke2fs"
+fi
+
+if [[ -n "${MKE2FS_BIN}" ]]; then
   rm -f "${ROOTFS_IMG}"
-  mke2fs -t ext4 -d "${STAGE_DIR}" -r 1 -N 0 -m 5 -L wardline-guest "${ROOTFS_IMG}" 32M
+  "${MKE2FS_BIN}" -t ext4 -d "${STAGE_DIR}" -r 1 -N 0 -m 5 -L wardline-guest "${ROOTFS_IMG}" 32M
+elif [[ "${STRICT}" -eq 1 ]]; then
+  echo "[wardline-image] Fail-closed (--strict): mke2fs (e2fsprogs) is required to build ext4 rootfs" >&2
+  exit 1
 else
+  echo "[wardline-image] Warning: mke2fs not found; falling back to tar archive at ${ROOTFS_IMG}" >&2
   tar -cf "${ROOTFS_IMG}" -C "${STAGE_DIR}" .
 fi
 
-if [ ! -f "${KERNEL_IMG}" ]; then
-  if [ -n "${WARDLINE_KERNEL_PATH:-}" ] && [ -f "${WARDLINE_KERNEL_PATH}" ]; then
-    cp "${WARDLINE_KERNEL_PATH}" "${KERNEL_IMG}"
-  else
-    echo "Note: place guest kernel at ${KERNEL_IMG} (or set WARDLINE_KERNEL_PATH) before signing." >&2
-    printf "WARDLINE_KERNEL_PLACEHOLDER_%s\n" "${CANON_ARCH}" > "${KERNEL_IMG}"
+if [[ -n "${WARDLINE_KERNEL_PATH:-}" ]]; then
+  if [[ ! -f "${WARDLINE_KERNEL_PATH}" ]]; then
+    echo "[wardline-image] Fail-closed: WARDLINE_KERNEL_PATH='${WARDLINE_KERNEL_PATH}' does not exist" >&2
+    exit 1
   fi
+  cp "${WARDLINE_KERNEL_PATH}" "${KERNEL_IMG}"
+elif [[ "${FETCH_KERNEL}" -eq 1 ]]; then
+  bash "${SCRIPT_DIR}/fetch-kernel.sh" "${FC_ARCH}" "${KERNEL_IMG}"
 fi
 
-KERNEL_SHA="$(sha256sum "${KERNEL_IMG}" | awk '{print $1}')"
-ROOTFS_SHA="$(sha256sum "${ROOTFS_IMG}" | awk '{print $1}')"
+if [[ "${STRICT}" -eq 1 ]]; then
+  if ! verify_kernel_binary "${KERNEL_IMG}"; then
+    echo "[wardline-image] Fail-closed (--strict): real verified Linux kernel missing or invalid at ${KERNEL_IMG}" >&2
+    echo "[wardline-image] Pass --fetch-kernel or set WARDLINE_KERNEL_PATH=<path-to-vmlinux>." >&2
+    exit 1
+  fi
+elif [[ ! -f "${KERNEL_IMG}" ]]; then
+  echo "[wardline-image] Note: place guest kernel at ${KERNEL_IMG} (or pass --fetch-kernel / set WARDLINE_KERNEL_PATH) before signing." >&2
+  printf "WARDLINE_KERNEL_PLACEHOLDER_%s\n" "${CANON_ARCH}" > "${KERNEL_IMG}"
+fi
+
+KERNEL_SHA="$(compute_sha256 "${KERNEL_IMG}")"
+ROOTFS_SHA="$(compute_sha256 "${ROOTFS_IMG}")"
 EPOCH="$(date -u +%s)"
 
 cat > "${OUT_DIR}/manifest.json" <<EOF
@@ -72,4 +240,9 @@ cat > "${OUT_DIR}/manifest.json" <<EOF
 EOF
 
 echo "[wardline-image] Built ${OUT_DIR}/manifest.json (arch=${CANON_ARCH})"
-echo "[wardline-image] Next: wardline image sign --dir ${OUT_DIR} --key-hex <64_HEX>"
+echo "[wardline-image]   vmlinux:     ${KERNEL_SHA}"
+echo "[wardline-image]   rootfs.ext4: ${ROOTFS_SHA}"
+echo "[wardline-image] Sign golden image:"
+echo "  wardline image sign --dir ${OUT_DIR} --arch ${CANON_ARCH} --kernel vmlinux --rootfs rootfs.ext4 --seed-file <PATH_TO_32B_ED25519_SEED>"
+echo "[wardline-image] Verify golden image:"
+echo "  wardline image verify --dir ${OUT_DIR} --pubkey <64_HEX_ED25519_PUBKEY>"

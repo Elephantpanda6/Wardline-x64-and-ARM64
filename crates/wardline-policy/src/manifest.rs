@@ -463,8 +463,10 @@ impl CompiledPolicy {
 
         if let Some(ref session) = manifest.session {
             for phase_cfg in [&session.setup, &session.run].into_iter().flatten() {
-                for pat in &phase_cfg.allowed_destinations {
-                    let _ = parse_destination_rule(pat)?;
+                if let Some(ref dests) = phase_cfg.allowed_destinations {
+                    for pat in dests {
+                        let _ = parse_destination_rule(pat)?;
+                    }
                 }
             }
         }
@@ -497,8 +499,11 @@ impl CompiledPolicy {
         if !cfg.allow_binaries.is_empty() {
             next.manifest.execution.allow_binaries = cfg.allow_binaries.clone();
         }
-        if !cfg.allowed_destinations.is_empty() {
-            next.manifest.network.allowed_destinations = cfg.allowed_destinations.clone();
+        if let Some(ref dests) = cfg.allowed_destinations {
+            next.manifest.network.allowed_destinations = dests.clone();
+            if dests.is_empty() {
+                next.manifest.network.destinations.clear();
+            }
             if let Ok(rules) = compile_destination_rules(&next.manifest.network) {
                 next.destination_rules = rules;
             }

@@ -506,13 +506,17 @@ impl FirecrackerBootPlan {
     /// with zero virtual Ethernet `/network-interfaces` configured.
     pub fn rest_sequence(&self) -> Vec<RestStep> {
         let cid = compute_vm_cid(&self.vm_id);
+        #[cfg(target_arch = "aarch64")]
+        let boot_args = "console=ttyAMA0 reboot=k panic=1 init=/init";
+        #[cfg(not(target_arch = "aarch64"))]
+        let boot_args = "console=ttyS0 reboot=k panic=1 pci=off init=/init";
         vec![
             RestStep {
                 method: "PUT".into(),
                 path: "/boot-source".into(),
                 body: json!({
                     "kernel_image_path": self.kernel_image_path.display().to_string(),
-                    "boot_args": "console=ttyS0 reboot=k panic=1 pci=off init=/init"
+                    "boot_args": boot_args
                 }),
             },
             RestStep {
@@ -841,7 +845,9 @@ impl IsolationBackend for FirecrackerBackend {
                 rootfs_path,
                 vsock_uds_path: vsock_uds.clone(),
                 vcpu_count: 1,
-                mem_size_mib: ((cfg.max_memory_bytes / (1024 * 1024)) as u32).max(128),
+                mem_size_mib: u32::try_from(cfg.max_memory_bytes / (1024 * 1024))
+                    .unwrap_or(u32::MAX)
+                    .max(128),
             };
             for step in plan.rest_sequence() {
                 firecracker_http_over_uds(&api_sock, &step).map_err(|e| {
