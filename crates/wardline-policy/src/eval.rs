@@ -158,12 +158,15 @@ fn check_denied_fs_prefixes(policy: &CompiledPolicy, raw_path: &str) -> Result<S
     };
     let lc = norm.to_ascii_lowercase();
     for denied in &policy.denied_prefixes_raw_lc {
-        let sep = if denied.contains('/') { '/' } else { '\\' };
-        let hit = if denied.ends_with(sep) {
+        let hit = if denied.ends_with('/') || denied.ends_with('\\') {
             lc.starts_with(denied)
         } else {
-            let d = denied.trim_end_matches(sep);
-            !d.is_empty() && (lc == d || lc.starts_with(&format!("{d}{sep}")))
+            let d = denied.trim_end_matches(['/', '\\']);
+            !d.is_empty()
+                && (lc == d
+                    || lc
+                        .strip_prefix(d)
+                        .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('\\')))
         };
         if hit {
             return Err(Decision::Deny {
