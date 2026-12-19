@@ -47,7 +47,7 @@ ciborium = "0.2"
 blake3 = { version = "1", default-features = false, features = ["std", "pure"] }
 ed25519-dalek = { version = "3", features = ["zeroize"] }
 sha2 = "0.10"
-chacha20poly1305 = "0.10"
+chacha20poly1305 = "0.11"
 zeroize = { version = "1", features = ["derive"] }
 rand = "0.8"
 redb = "2"
