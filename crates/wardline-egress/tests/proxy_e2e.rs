@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -856,6 +856,9 @@ allowed_destinations = [
     "https://10.0.0.1/**"
 ]
 max_bytes_total = 1048576
+
+[approvals]
+require_on_network_post = false
 "#
         ))
         .expect("compile connect policy"),
@@ -982,4 +985,563 @@ max_bytes_total = 1048576
     );
     assert_eq!(http_status_code(&resp_disabled), 403);
     no_tunnel_proxy.join();
+}
+
+// =========================================================================
+// 7. Adversarial Security Regression Tests (Findings 1-8)
+// =========================================================================
+
+#[test]
+fn adversarial_upstream_echoing_secret_in_framing_headers_and_chunk_size_never_leaks_in_502() {
+    let dir = TempDirGuard::new("no-secret-reflect");
+    let vault = Arc::new(VaultStore::open(&dir.path).expect("open vault"));
+    let secret_str = "sk_vault_NoReflectSecret_919191";
+    vault
+        .store_secret(
+            SecretGrant {
+                grant_id: "leak_tok".into(),
+                host_pattern: "127.0.0.1".into(),
+                path_prefix: "/v1".into(),
+                header_name: "Authorization".into(),
+                value_prefix: "Bearer ".into(),
+                methods: vec!["GET".into()],
+                expires_at_unix: Some(unix_now() + 3600),
+            },
+            secret_str.as_bytes(),
+        )
+        .expect("store grant");
+
+    let upstream = TcpListener::bind("127.0.0.1:0").expect("bind adversarial upstream");
+    let up_port = upstream.local_addr().expect("addr").port();
+    let payloads = vec![
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {secret_str}\r\n\r\n"),
+        format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: {secret_str}\r\n\r\n"),
+        format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{secret_str}\r\n0\r\n\r\n"),
+    ];
+
+    let srv = thread::spawn(move || {
+        for raw_resp in payloads {
+            let (mut conn, _) = upstream.accept().expect("accept adversarial req");
+            let _ = read_full_http_request(&mut conn);
+            let _ = conn.write_all(raw_resp.as_bytes());
+            let _ = conn.flush();
+        }
+    });
+
+    let policy = Arc::new(
+        CompiledPolicy::from_toml_str(&format!(
+            r#"
+version = 1
+name = "no-reflect-test"
+
+[execution]
+isolation = "L1"
+
+[network]
+egress_mode = "proxy_only"
+allowed_destinations = ["http://127.0.0.1:{up_port}/**"]
+
+[credentials]
+allowed_grants = ["leak_tok"]
+
+[approvals]
+require_on_network_post = false
+"#
+        ))
+        .expect("compile policy"),
+    );
+
+    let proxy = start_egress_proxy(
+        policy,
+        Some(vault),
+        None,
+        ProxyConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            allow_loopback_upstream_for_tests: true,
+            ..ProxyConfig::default()
+        },
+    )
+    .expect("start proxy");
+    let proxy_addr = proxy.bind_addr();
+
+    for idx in 0..3 {
+        let resp = send_raw_http(
+            proxy_addr,
+            format!(
+                "GET http://127.0.0.1:{up_port}/v1/case{idx} HTTP/1.1\r\nHost: 127.0.0.1:{up_port}\r\nX-Wardline-Grant: leak_tok\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        assert_eq!(
+            http_status_code(&resp),
+            502,
+            "case {idx} expected 502 Bad Gateway, got: {resp}"
+        );
+        assert!(
+            !resp.contains(secret_str) && !resp.contains("NoReflectSecret"),
+            "case {idx} leaked vault secret in 502 error body: {resp}"
+        );
+    }
+
+    srv.join().expect("join adversarial server");
+    proxy.join();
+}
+
+#[test]
+fn connect_tunnel_enforces_approval_path_method_and_rejects_content_length_with_400() {
+    let sentinel = TcpListener::bind("127.0.0.1:0").expect("bind sentinel");
+    sentinel.set_nonblocking(true).expect("nonblocking");
+    let port = sentinel.local_addr().expect("addr").port();
+
+    // 1. Default policy (`require_on_network_post = true`) -> CONNECT denied 403.
+    let policy_req_post = Arc::new(
+        CompiledPolicy::from_toml_str(&format!(
+            r#"
+version = 1
+name = "connect-req-post"
+[execution]
+isolation = "L1"
+[network]
+egress_mode = "proxy_only"
+allowed_destinations = ["http://127.0.0.1:{port}/**"]
+"#
+        ))
+        .expect("compile"),
+    );
+    let p1 = start_egress_proxy(
+        policy_req_post,
+        None,
+        None,
+        ProxyConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            allow_connect_tunnel: true,
+            allow_loopback_upstream_for_tests: true,
+            ..ProxyConfig::default()
+        },
+    )
+    .expect("start p1");
+    let r1 = send_raw_http(
+        p1.bind_addr(),
+        format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes(),
+    );
+    assert_eq!(http_status_code(&r1), 403);
+    assert!(r1.contains("CONNECT tunnel denied"));
+    p1.join();
+
+    // 2. Narrowed path rule (`/api/**`) -> CONNECT denied 403.
+    let policy_narrow_path = Arc::new(
+        CompiledPolicy::from_toml_str(&format!(
+            r#"
+version = 1
+name = "connect-narrow-path"
+[execution]
+isolation = "L1"
+[network]
+egress_mode = "proxy_only"
+allowed_destinations = ["http://127.0.0.1:{port}/api/**"]
+[approvals]
+require_on_network_post = false
+"#
+        ))
+        .expect("compile"),
+    );
+    let p2 = start_egress_proxy(
+        policy_narrow_path,
+        None,
+        None,
+        ProxyConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            allow_connect_tunnel: true,
+            allow_loopback_upstream_for_tests: true,
+            ..ProxyConfig::default()
+        },
+    )
+    .expect("start p2");
+    let r2 = send_raw_http(
+        p2.bind_addr(),
+        format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes(),
+    );
+    assert_eq!(http_status_code(&r2), 403);
+    p2.join();
+
+    // 3. Restricted method alias (`GET` only) -> CONNECT denied 403.
+    let policy_narrow_method = Arc::new(
+        CompiledPolicy::from_toml_str(&format!(
+            r#"
+version = 1
+name = "connect-narrow-method"
+[execution]
+isolation = "L1"
+[network]
+egress_mode = "proxy_only"
+[[network.destinations]]
+alias = "ro_local"
+host = "http://127.0.0.1:{port}"
+methods = ["GET"]
+[approvals]
+require_on_network_post = false
+"#
+        ))
+        .expect("compile"),
+    );
+    let p3 = start_egress_proxy(
+        policy_narrow_method,
+        None,
+        None,
+        ProxyConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            allow_connect_tunnel: true,
+            allow_loopback_upstream_for_tests: true,
+            ..ProxyConfig::default()
+        },
+    )
+    .expect("start p3");
+    let r3 = send_raw_http(
+        p3.bind_addr(),
+        format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes(),
+    );
+    assert_eq!(http_status_code(&r3), 403);
+    p3.join();
+
+    // 4. Matching `approvals.require_for` HTTP rule -> CONNECT denied 403.
+    let policy_req_for = Arc::new(
+        CompiledPolicy::from_toml_str(&format!(
+            r#"
+version = 1
+name = "connect-req-for"
+[execution]
+isolation = "L1"
+[network]
+egress_mode = "proxy_only"
+allowed_destinations = ["http://127.0.0.1:{port}/**"]
+[approvals]
+require_on_network_post = false
+[[approvals.require_for]]
+action = "http"
+hosts = ["127.0.0.1"]
+"#
+        ))
+        .expect("compile"),
+    );
+    let p4 = start_egress_proxy(
+        policy_req_for,
+        None,
+        None,
+        ProxyConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            allow_connect_tunnel: true,
+            allow_loopback_upstream_for_tests: true,
+            ..ProxyConfig::default()
+        },
+    )
+    .expect("start p4");
+    let r4 = send_raw_http(
+        p4.bind_addr(),
+        format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes(),
+    );
+    assert_eq!(http_status_code(&r4), 403);
+    p4.join();
+
+    // 5. CONNECT with Content-Length or Transfer-Encoding -> rejected with 400 Bad Request!
+    let policy_open = Arc::new(
+        CompiledPolicy::from_toml_str(&format!(
+            r#"
+version = 1
+name = "connect-open"
+[execution]
+isolation = "L1"
+[network]
+egress_mode = "proxy_only"
+allowed_destinations = ["http://127.0.0.1:{port}/**"]
+[approvals]
+require_on_network_post = false
+"#
+        ))
+        .expect("compile"),
+    );
+    let p5 = start_egress_proxy(
+        policy_open,
+        None,
+        None,
+        ProxyConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            allow_connect_tunnel: true,
+            allow_loopback_upstream_for_tests: true,
+            ..ProxyConfig::default()
+        },
+    )
+    .expect("start p5");
+    let r_cl = send_raw_http(
+        p5.bind_addr(),
+        format!(
+            "CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 5\r\n\r\nhello"
+        )
+        .as_bytes(),
+    );
+    assert_eq!(http_status_code(&r_cl), 400);
+    let r_te = send_raw_http(
+        p5.bind_addr(),
+        format!(
+            "CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    assert_eq!(http_status_code(&r_te), 400);
+    p5.join();
+
+    assert!(
+        matches!(sentinel.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "denied/rejected CONNECT requests must never dial upstream"
+    );
+}
+
+#[test]
+fn vault_secret_and_grant_with_crlf_rejected_fail_closed() {
+    let dir = TempDirGuard::new("vault-crlf");
+    let vault = Arc::new(VaultStore::open(&dir.path).expect("open vault"));
+    vault
+        .store_secret(
+            SecretGrant {
+                grant_id: "crlf_secret".into(),
+                host_pattern: "127.0.0.1".into(),
+                path_prefix: "/v1".into(),
+                header_name: "Authorization".into(),
+                value_prefix: "Bearer ".into(),
+                methods: vec!["GET".into()],
+                expires_at_unix: Some(unix_now() + 3600),
+            },
+            b"tok_part1\r\nX-Injected: evil",
+        )
+        .expect("store crlf secret");
+    vault
+        .store_secret(
+            SecretGrant {
+                grant_id: "crlf_prefix".into(),
+                host_pattern: "127.0.0.1".into(),
+                path_prefix: "/v1".into(),
+                header_name: "Authorization".into(),
+                value_prefix: "Bearer \nX-Evil: 1".into(),
+                methods: vec!["GET".into()],
+                expires_at_unix: Some(unix_now() + 3600),
+            },
+            b"clean_secret_val",
+        )
+        .expect("store crlf prefix");
+    vault
+        .store_secret(
+            SecretGrant {
+                grant_id: "bad_hdr_name".into(),
+                host_pattern: "127.0.0.1".into(),
+                path_prefix: "/v1".into(),
+                header_name: "Bad Header".into(),
+                value_prefix: "Bearer ".into(),
+                methods: vec!["GET".into()],
+                expires_at_unix: Some(unix_now() + 3600),
+            },
+            b"clean_secret_val",
+        )
+        .expect("store bad header name");
+
+    let sentinel = TcpListener::bind("127.0.0.1:0").expect("bind sentinel");
+    sentinel.set_nonblocking(true).expect("nonblocking");
+    let port = sentinel.local_addr().expect("addr").port();
+
+    let policy = Arc::new(
+        CompiledPolicy::from_toml_str(&format!(
+            r#"
+version = 1
+name = "vault-crlf-guard"
+[execution]
+isolation = "L1"
+[network]
+egress_mode = "proxy_only"
+allow_private_ips = true
+allowed_destinations = ["http://127.0.0.1:{port}/**"]
+[credentials]
+allowed_grants = ["crlf_secret", "crlf_prefix", "bad_hdr_name"]
+"#
+        ))
+        .expect("compile policy"),
+    );
+
+    let client = EgressClient::new(policy, Some(vault), None);
+    for gid in ["crlf_secret", "crlf_prefix", "bad_hdr_name"] {
+        let err = client
+            .execute(&EgressRequest {
+                method: NetMethod::Get,
+                url: format!("http://127.0.0.1:{port}/v1/check"),
+                headers: vec![],
+                body: vec![],
+                grant_id: Some(gid.into()),
+                timeout_ms: 2000,
+            })
+            .expect_err("CRLF/invalid vault grant must fail closed");
+        assert!(
+            matches!(err, EgressError::CredentialError(_)),
+            "expected CredentialError for {gid}, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(!msg.contains("X-Injected") && !msg.contains("tok_part1"));
+    }
+
+    assert!(
+        matches!(sentinel.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "rejected vault CRLF grant must fail closed before dialing TCP"
+    );
+}
+
+#[test]
+fn stream_scrubber_self_overlapping_256kib_runs_in_linear_time_with_zero_leakage() {
+    let mut payload = Vec::with_capacity(256 * 1024 + 16);
+    payload.extend_from_slice(b"prefix:");
+    payload.resize(payload.len() + 256 * 1024, b'A');
+    payload.extend_from_slice(b":suffix");
+
+    let t0 = Instant::now();
+    let mut scrubber = StreamScrubber::new([b"AAAA".as_slice()]);
+    let mut out = Vec::new();
+    for chunk in payload.chunks(1024) {
+        out.extend_from_slice(&scrubber.push(chunk));
+    }
+    let (tail, hits) = scrubber.finish_with_hits();
+    out.extend_from_slice(&tail);
+    let elapsed = t0.elapsed();
+
+    let text = String::from_utf8(out).expect("utf8 output");
+    assert_eq!(text, "prefix:[WARDLINE_REDACTED]:suffix");
+    assert_eq!(hits, 1);
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "self-overlapping 256 KiB scrub took too long ({elapsed:?}), expected O(N)"
+    );
+
+    // Adjacent non-overlapping occurrences streamed 1 byte at a time emit distinct markers cleanly.
+    let mut adj = StreamScrubber::new([b"ABCD".as_slice()]);
+    let mut adj_out = Vec::new();
+    for b in b"xABCDABCDy" {
+        adj_out.extend_from_slice(&adj.push(&[*b]));
+    }
+    let (adj_tail, adj_hits) = adj.finish_with_hits();
+    adj_out.extend_from_slice(&adj_tail);
+    assert_eq!(
+        String::from_utf8(adj_out).expect("utf8"),
+        "x[WARDLINE_REDACTED][WARDLINE_REDACTED]y"
+    );
+    assert_eq!(adj_hits, 2);
+}
+
+#[test]
+fn truncated_upstream_content_length_and_response_hop_headers_enforced() {
+    let upstream = TcpListener::bind("127.0.0.1:0").expect("bind mock upstream");
+    let up_port = upstream.local_addr().expect("addr").port();
+
+    let srv = thread::spawn(move || {
+        // 1 & 2: Truncated Content-Length response (declares 50 bytes, sends 5 then closes).
+        for _ in 0..2 {
+            let (mut conn, _) = upstream.accept().expect("accept truncated req");
+            let _ = read_full_http_request(&mut conn);
+            let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nshort");
+            let _ = conn.flush();
+        }
+        // 3: Custom header nominated in Connection: must be stripped by proxy.
+        let (mut c3, _) = upstream.accept().expect("accept hop req");
+        let _ = read_full_http_request(&mut c3);
+        let _ = c3.write_all(
+            b"HTTP/1.1 200 OK\r\nConnection: X-Custom-Hop\r\nX-Custom-Hop: strip-me\r\nX-Safe: keep\r\nContent-Length: 2\r\n\r\nok",
+        );
+        let _ = c3.flush();
+        // 4: 204 No Content must omit Content-Length header in proxied response.
+        let (mut c4, _) = upstream.accept().expect("accept 204 req");
+        let _ = read_full_http_request(&mut c4);
+        let _ = c4.write_all(b"HTTP/1.1 204 No Content\r\n\r\n");
+        let _ = c4.flush();
+    });
+
+    let policy = Arc::new(
+        CompiledPolicy::from_toml_str(&format!(
+            r#"
+version = 1
+name = "framing-hardening"
+[execution]
+isolation = "L1"
+[network]
+egress_mode = "proxy_only"
+allowed_destinations = ["http://127.0.0.1:{up_port}/**"]
+[approvals]
+require_on_network_post = false
+"#
+        ))
+        .expect("compile policy"),
+    );
+
+    // Verify ProxyConfig Debug redacts auth_token (Finding 8).
+    let debug_cfg = format!(
+        "{:?}",
+        ProxyConfig {
+            auth_token: Some("top_secret_proxy_token_42".into()),
+            ..ProxyConfig::default()
+        }
+    );
+    assert!(!debug_cfg.contains("top_secret_proxy_token_42"));
+    assert!(debug_cfg.contains("[REDACTED]"));
+
+    let proxy = start_egress_proxy(
+        Arc::clone(&policy),
+        None,
+        None,
+        ProxyConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            allow_loopback_upstream_for_tests: true,
+            ..ProxyConfig::default()
+        },
+    )
+    .expect("start proxy");
+
+    // 1. Proxy rejects truncated Content-Length response with 502 (never 200 OK).
+    let resp_trunc = send_raw_http(
+        proxy.bind_addr(),
+        format!(
+            "GET http://127.0.0.1:{up_port}/trunc HTTP/1.1\r\nHost: 127.0.0.1:{up_port}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    assert_eq!(http_status_code(&resp_trunc), 502);
+
+    // 2. Direct EgressClient also rejects truncated Content-Length response fail-closed.
+    let client = EgressClient::new(policy, None, None).with_allow_loopback_for_tests(true);
+    let err = client
+        .execute(&EgressRequest {
+            method: NetMethod::Get,
+            url: format!("http://127.0.0.1:{up_port}/trunc2"),
+            headers: vec![],
+            body: vec![],
+            grant_id: None,
+            timeout_ms: 3000,
+        })
+        .expect_err("truncated Content-Length must fail closed");
+    assert!(matches!(err, EgressError::Transport(_)));
+
+    // 3. Connection-nominated custom header is stripped while safe headers pass through.
+    let resp_hop = send_raw_http(
+        proxy.bind_addr(),
+        format!("GET http://127.0.0.1:{up_port}/hop HTTP/1.1\r\nHost: 127.0.0.1:{up_port}\r\n\r\n")
+            .as_bytes(),
+    );
+    assert_eq!(http_status_code(&resp_hop), 200);
+    assert!(!resp_hop.to_ascii_lowercase().contains("x-custom-hop"));
+    assert!(resp_hop.contains("X-Safe: keep\r\n"));
+
+    // 4. 204 No Content omits Content-Length.
+    let resp_204 = send_raw_http(
+        proxy.bind_addr(),
+        format!(
+            "GET http://127.0.0.1:{up_port}/empty HTTP/1.1\r\nHost: 127.0.0.1:{up_port}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    assert_eq!(http_status_code(&resp_204), 204);
+    assert!(!resp_204.to_ascii_lowercase().contains("content-length"));
+
+    srv.join().expect("join mock upstream");
+    proxy.join();
 }

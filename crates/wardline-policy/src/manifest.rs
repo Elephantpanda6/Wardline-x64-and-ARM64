@@ -501,11 +501,10 @@ impl CompiledPolicy {
         }
         if let Some(ref dests) = cfg.allowed_destinations {
             next.manifest.network.allowed_destinations = dests.clone();
-            if dests.is_empty() {
-                next.manifest.network.destinations.clear();
-            }
-            if let Ok(rules) = compile_destination_rules(&next.manifest.network) {
-                next.destination_rules = rules;
+            next.manifest.network.destinations.clear();
+            match compile_destination_rules(&next.manifest.network) {
+                Ok(rules) => next.destination_rules = rules,
+                Err(_) => next.destination_rules.clear(),
             }
         }
         next

@@ -246,11 +246,19 @@ pub fn hardenCurrentProcessDaclImpl(out_err: *u32) u32 {
     return @intFromEnum(common.WlStatusCode.ok);
 }
 
+const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x00000800;
+
+extern "kernel32" fn LoadLibraryExW(
+    lpLibFileName: [*:0]const u16,
+    hFile: ?*anyopaque,
+    dwFlags: u32,
+) callconv(.winapi) ?w.HMODULE;
+
 /// Verifies BOTH `computecore.dll` HCS entry points AND a running Hyper-V Host Compute Service
 /// (`vmcompute`) so Windows Home / hosts without Hyper-V do not false-positive L2 MicroVM support.
 pub fn checkHcsServiceRunning() u8 {
     const dll_w = std.unicode.wtf8ToWtf16LeStringLiteral("computecore.dll");
-    const h = w.LoadLibraryW(dll_w) orelse return 0;
+    const h = LoadLibraryExW(dll_w, null, LOAD_LIBRARY_SEARCH_SYSTEM32) orelse return 0;
     defer _ = w.FreeLibrary(h);
     if (w.GetProcAddress(h, "HcsCreateComputeSystem") == null or
         w.GetProcAddress(h, "HcsEnumerateComputeSystems") == null)

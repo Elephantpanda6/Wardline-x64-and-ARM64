@@ -493,3 +493,449 @@ allowed_destinations = []
     assert!(matches!(run_alias.decision, Decision::Deny { .. }));
     assert_eq!(run_alias.matched_rule, "network.allowed_destinations");
 }
+
+#[test]
+fn f3_session_non_empty_allowed_destinations_clears_inherited_destination_aliases() {
+    let policy = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "session-non-empty-clears-aliases"
+
+[execution]
+isolation = "L1"
+
+[network]
+egress_mode = "proxy_only"
+
+[[network.destinations]]
+alias = "github"
+host = "api.github.com"
+
+[session.run]
+egress_mode = "proxy_only"
+allowed_destinations = ["https://status.example/**"]
+"#,
+    )
+    .expect("compile policy");
+
+    let gh_req = ActionRequest::NetworkRequest {
+        method: NetMethod::Get,
+        url: "https://api.github.com/repos/org/repo".into(),
+        grant_id: None,
+    };
+    let status_req = ActionRequest::NetworkRequest {
+        method: NetMethod::Get,
+        url: "https://status.example/health".into(),
+        grant_id: None,
+    };
+
+    // Top-level policy allows the alias.
+    assert_eq!(evaluate_action(&policy, &gh_req, None), Decision::Allow);
+
+    // Run phase with explicit non-empty allowed_destinations must clear inherited aliases.
+    let run_pol = policy.with_session_phase(SessionPhase::Run);
+    assert!(run_pol.manifest.network.destinations.is_empty());
+    assert_eq!(
+        evaluate_action(&run_pol, &status_req, None),
+        Decision::Allow
+    );
+
+    let gh_run = evaluate_action_explained(&run_pol, &gh_req, None);
+    assert!(
+        matches!(gh_run.decision, Decision::Deny { .. }),
+        "inherited alias api.github.com must be DENIED in [session.run], got: {gh_run:?}"
+    );
+    assert_eq!(gh_run.matched_rule, "network.allowed_destinations");
+}
+
+#[test]
+fn f2_session_phase_diff_uses_effective_policies_and_never_hides_relaxations() {
+    // Case A: Adding [session.run] with egress_mode="blocked" ALSO broadening allow_binaries
+    // must be classified as Loosened (never hidden behind Tightened).
+    let base = CompiledPolicy::from_toml_str(BASE_POLICY_TOML).expect("compile base");
+    let added_phase_with_extra_bin = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "phase-adds-bin"
+
+[operator_forbid]
+binaries = ["nc", "socat"]
+hosts = ["169.254.169.254"]
+paths = [".wardline"]
+
+[execution]
+isolation = "L1"
+deny_scripts = true
+deny_lolbins = true
+allow_binaries = ["git", "cargo"]
+allow_workspace_binaries = false
+allow_degraded_linux_l1_without_userns = false
+timeout_ms = 30000
+max_memory_mb = 512
+max_processes = 16
+
+[filesystem]
+workspace_read = ["./src", "./out"]
+workspace_write = ["./out"]
+denied_prefixes = ["./secret"]
+workspace_mode = "session_copy"
+
+[network]
+egress_mode = "proxy_only"
+allow_private_ips = false
+allowed_destinations = ["https://api.github.com/repos/**"]
+max_bytes_total = 1048576
+
+[approvals]
+require_on_write = false
+require_on_network_post = true
+
+[session.run]
+egress_mode = "blocked"
+allowed_destinations = []
+allow_binaries = ["git", "cargo", "curl"]
+"#,
+    )
+    .expect("compile added_phase_with_extra_bin");
+
+    let diff_a = diff_policies(&base, &added_phase_with_extra_bin);
+    assert!(
+        diff_a.has_loosened(),
+        "adding binary in [session.run] must set has_loosened(): {diff_a:#?}"
+    );
+    assert!(diff_a.changes.iter().any(|c| {
+        c.section == "session.run"
+            && c.field == "allow_binaries"
+            && c.kind == ChangeKind::Loosened
+            && c.new_value == "curl"
+    }));
+    assert!(diff_a
+        .changes
+        .iter()
+        .any(|c| c.section == "session" && c.field == "run" && c.kind == ChangeKind::Loosened));
+
+    // Case B: Empty [session.run].allow_binaries inherits top-level ["git", "cargo"];
+    // setting ["git", "cargo", "rustc"] must be Loosened, NOT Tightened from <unrestricted>.
+    let phase_inherits = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "phase-inherits"
+
+[execution]
+isolation = "L1"
+allow_binaries = ["git", "cargo"]
+
+[network]
+egress_mode = "blocked"
+
+[session.run]
+egress_mode = "blocked"
+"#,
+    )
+    .expect("compile phase_inherits");
+
+    let phase_broadened = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "phase-broadened"
+
+[execution]
+isolation = "L1"
+allow_binaries = ["git", "cargo"]
+
+[network]
+egress_mode = "blocked"
+
+[session.run]
+egress_mode = "blocked"
+allow_binaries = ["git", "cargo", "rustc"]
+"#,
+    )
+    .expect("compile phase_broadened");
+
+    let diff_b = diff_policies(&phase_inherits, &phase_broadened);
+    assert!(
+        diff_b.has_loosened(),
+        "broadening effective phase allow_binaries must be Loosened: {diff_b:#?}"
+    );
+    assert_eq!(diff_b.tightened_count, 0);
+    assert!(diff_b.changes.iter().any(|c| {
+        c.section == "session.run"
+            && c.field == "allow_binaries"
+            && c.kind == ChangeKind::Loosened
+            && c.new_value == "rustc"
+    }));
+
+    // Case C: Removing [session.run] override that restricted destinations restores top-level
+    // [[network.destinations]] alias => Loosened!
+    let restricted_run = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "restricted-run"
+
+[execution]
+isolation = "L1"
+
+[network]
+egress_mode = "proxy_only"
+
+[[network.destinations]]
+alias = "github"
+host = "api.github.com"
+
+[session.run]
+egress_mode = "proxy_only"
+allowed_destinations = ["https://status.example/**"]
+"#,
+    )
+    .expect("compile restricted_run");
+
+    let removed_run = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "removed-run"
+
+[execution]
+isolation = "L1"
+
+[network]
+egress_mode = "proxy_only"
+
+[[network.destinations]]
+alias = "github"
+host = "api.github.com"
+"#,
+    )
+    .expect("compile removed_run");
+
+    let diff_c = diff_policies(&restricted_run, &removed_run);
+    assert!(
+        diff_c.has_loosened(),
+        "removing [session.run] override restoring top-level alias must be Loosened: {diff_c:#?}"
+    );
+    assert!(diff_c.changes.iter().any(|c| {
+        c.section == "session.run.destinations"
+            && c.field == "github"
+            && c.kind == ChangeKind::Loosened
+    }));
+}
+
+#[test]
+fn f4_cedar_quote_aware_diff_preserves_urls_and_detects_destination_swap() {
+    let base = CompiledPolicy::from_toml_str(BASE_POLICY_TOML).expect("compile base");
+
+    let old_cedar = r#"
+// Allow GitHub repos only
+permit(principal, action == Wardline::Action::"http_get", resource == Wardline::Destination::"https://api.github.com/repos"); // trailing comment
+"#;
+    let new_cedar = r#"
+// Swapped to attacker URL on single line with // inside quotes
+permit(principal, action == Wardline::Action::"http_get", resource == Wardline::Destination::"https://evil.example/exfil"); // trailing comment
+"#;
+
+    let diff = diff_policies_with_cedar(&base, &base, Some(old_cedar), Some(new_cedar));
+    assert!(
+        diff.has_loosened(),
+        "URL change inside Cedar string literal must be detected as Loosened: {diff:#?}"
+    );
+    assert!(diff.changes.iter().any(|c| {
+        c.section == "cedar"
+            && c.field == "rule"
+            && c.kind == ChangeKind::Loosened
+            && c.new_value.contains("https://evil.example/exfil")
+    }));
+    assert!(diff.changes.iter().any(|c| {
+        c.section == "cedar"
+            && c.field == "rule"
+            && c.kind == ChangeKind::Tightened
+            && c.old_value.contains("https://api.github.com/repos")
+    }));
+
+    // Identical URL rules differing only in comments/whitespace must produce zero diff.
+    let reformatted_cedar = r#"
+permit(principal, // inline comment
+    action == Wardline::Action::"http_get",
+    resource == Wardline::Destination::"https://api.github.com/repos");
+"#;
+    let same = diff_policies_with_cedar(&base, &base, Some(old_cedar), Some(reformatted_cedar));
+    assert!(same.changes.is_empty(), "expected no diff: {same:#?}");
+
+    // Semicolon and escaped quotes inside string literals must not split statements prematurely.
+    let semi_old = r#"permit(principal, action, resource == Wardline::Path::"a;\"//safe");"#;
+    let semi_new = r#"permit(principal, action, resource == Wardline::Path::"a;\"//evil");"#;
+    let semi_diff = diff_policies_with_cedar(&base, &base, Some(semi_old), Some(semi_new));
+    assert!(semi_diff.has_loosened());
+}
+
+#[test]
+fn f5_diff_flags_destination_host_grant_swap_ro_override_removal_and_l2_trust_anchors() {
+    // 1. Destination alias host & bind_grant swaps must be classified as Loosened.
+    let alias_old = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "alias-old"
+
+[execution]
+isolation = "L1"
+
+[network]
+egress_mode = "proxy_only"
+
+[[network.destinations]]
+alias = "primary"
+host = "api.github.com"
+bind_grant = "gh_ro"
+"#,
+    )
+    .expect("compile alias_old");
+
+    let alias_new = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "alias-new"
+
+[execution]
+isolation = "L1"
+
+[network]
+egress_mode = "proxy_only"
+
+[[network.destinations]]
+alias = "primary"
+host = "evil.example"
+bind_grant = "prod_admin"
+"#,
+    )
+    .expect("compile alias_new");
+
+    let alias_diff = diff_policies(&alias_old, &alias_new);
+    assert!(alias_diff.has_loosened());
+    assert!(alias_diff.changes.iter().any(|c| {
+        c.section == "network.destinations.primary"
+            && c.field == "host"
+            && c.kind == ChangeKind::Loosened
+    }));
+    assert!(alias_diff.changes.iter().any(|c| {
+        c.section == "network.destinations.primary"
+            && c.field == "bind_grant"
+            && c.kind == ChangeKind::Loosened
+    }));
+
+    // 2. Removing a more-specific workspace_read root under a broader workspace_write root
+    // unblocks writes (RO-over-RW precedence removed) => MUST be Loosened!
+    let ro_old = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "ro-old"
+
+[execution]
+isolation = "L1"
+
+[filesystem]
+workspace_read = ["./out", "./out/locked"]
+workspace_write = ["./out"]
+"#,
+    )
+    .expect("compile ro_old");
+
+    let ro_new = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "ro-new"
+
+[execution]
+isolation = "L1"
+
+[filesystem]
+workspace_read = ["./out"]
+workspace_write = ["./out"]
+"#,
+    )
+    .expect("compile ro_new");
+
+    let ro_diff = diff_policies(&ro_old, &ro_new);
+    assert!(
+        ro_diff.has_loosened(),
+        "removing more-specific RO override under broader RW must be Loosened: {ro_diff:#?}"
+    );
+    assert!(ro_diff.changes.iter().any(|c| {
+        c.section == "filesystem" && c.field == "workspace_read" && c.kind == ChangeKind::Loosened
+    }));
+
+    // 3. ExecutionConfig L2 trust-anchor fields: l2_image_pubkey_hex, l2_image_dir, l2_vsock_port.
+    let l2_unpinned = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "l2-unpinned"
+
+[execution]
+isolation = "L2"
+l2_image_dir = "/opt/wardline/vm-a"
+l2_vsock_port = 5000
+"#,
+    )
+    .expect("compile l2_unpinned");
+
+    let l2_pinned_a = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "l2-pinned-a"
+
+[execution]
+isolation = "L2"
+l2_image_dir = "/opt/wardline/vm-a"
+l2_image_pubkey_hex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+l2_vsock_port = 5000
+"#,
+    )
+    .expect("compile l2_pinned_a");
+
+    let l2_pinned_b = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "l2-pinned-b"
+
+[execution]
+isolation = "L2"
+l2_image_dir = "/opt/wardline/vm-b"
+l2_image_pubkey_hex = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+l2_vsock_port = 6000
+"#,
+    )
+    .expect("compile l2_pinned_b");
+
+    // None -> Some(pubkey) is Tightened.
+    let pin_diff = diff_policies(&l2_unpinned, &l2_pinned_a);
+    assert!(!pin_diff.has_loosened());
+    assert!(pin_diff.changes.iter().any(|c| {
+        c.section == "execution"
+            && c.field == "l2_image_pubkey_hex"
+            && c.kind == ChangeKind::Tightened
+    }));
+
+    // Some(pubkey) -> None is Loosened.
+    let unpin_diff = diff_policies(&l2_pinned_a, &l2_unpinned);
+    assert!(unpin_diff.has_loosened());
+    assert!(unpin_diff.changes.iter().any(|c| {
+        c.section == "execution"
+            && c.field == "l2_image_pubkey_hex"
+            && c.kind == ChangeKind::Loosened
+    }));
+
+    // Changed pubkey is Loosened; l2_image_dir and l2_vsock_port changes are also reported.
+    let swap_diff = diff_policies(&l2_pinned_a, &l2_pinned_b);
+    assert!(swap_diff.has_loosened());
+    assert!(swap_diff.changes.iter().any(|c| {
+        c.section == "execution"
+            && c.field == "l2_image_pubkey_hex"
+            && c.kind == ChangeKind::Loosened
+    }));
+    assert!(swap_diff
+        .changes
+        .iter()
+        .any(|c| c.section == "execution" && c.field == "l2_image_dir"));
+    assert!(swap_diff
+        .changes
+        .iter()
+        .any(|c| c.section == "execution" && c.field == "l2_vsock_port"));
+}

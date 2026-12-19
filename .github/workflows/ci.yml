@@ -44,6 +44,8 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           zig build all-engines
           zig build test
+          zig build hcs-runner
+          .\zig-out\bin\wardline-hcs-runner.exe --check
       - name: Cargo clippy (default + pure-Rust TLS)
         shell: pwsh
         run: |
@@ -117,6 +119,8 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           zig build all-engines
           zig build test
+          zig build hcs-runner
+          .\zig-out\bin\wardline-hcs-runner.exe --check
       - name: Cargo clippy & full live workspace + TLS tests
         shell: pwsh
         run: |
@@ -225,6 +229,11 @@ jobs:
           cargo test --workspace -- --test-threads=1
           cargo test -p wardline-mcp --features tls -- --test-threads=1
           cargo build --release --bins
+      - name: Build & probe native macOS Virtualization.framework L2 runner
+        run: |
+          mkdir -p target
+          swiftc -O platforms/macos/wardline-vz-runner.swift -o target/wardline-vz-runner
+          ./target/wardline-vz-runner --check
 
   bench-x64:
     name: Linux x64 Release Performance & RSS Benchmarks
@@ -295,8 +304,8 @@ jobs:
           command -v zstd >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq zstd)
           ARCH=$(uname -m)
           URL="https://storage.googleapis.com/gvisor/releases/release/latest/${ARCH}"
-          curl -fsSL "${URL}/gvisor.tar.zstd" -o /tmp/gvisor.tar.zstd
-          curl -fsSL "${URL}/gvisor.tar.zstd.sha512" -o /tmp/gvisor.tar.zstd.sha512
+          curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 "${URL}/gvisor.tar.zstd" -o /tmp/gvisor.tar.zstd
+          curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 "${URL}/gvisor.tar.zstd.sha512" -o /tmp/gvisor.tar.zstd.sha512
           (cd /tmp && sha512sum -c gvisor.tar.zstd.sha512)
           sudo tar --zstd -xf /tmp/gvisor.tar.zstd -C /usr/local/bin
           sudo chmod a+rx /usr/local/bin/runsc
@@ -341,11 +350,21 @@ jobs:
           set -euo pipefail
           ARCH=$(uname -m)
           VER="v1.10.1"
-          curl -fsSL "https://github.com/firecracker-microvm/firecracker/releases/download/${VER}/firecracker-${VER}-${ARCH}.tgz" -o /tmp/firecracker.tgz
-          tar -xzf /tmp/firecracker.tgz -C /tmp
+          case "${ARCH}" in
+            x86_64)  PINNED_SHA256="36112969952b0e34fadcfca769d48a55dc22cbba99af17e02bd0e24fc35adc77" ;;
+            aarch64) PINNED_SHA256="9e3641071de140979afaac0c52fdc107baeba398bdb5709c12f77ee469207fcd" ;;
+            *) echo "Unsupported Firecracker arch: ${ARCH}" >&2; exit 1 ;;
+          esac
+          TGZ="firecracker-${VER}-${ARCH}.tgz"
+          BASE="https://github.com/firecracker-microvm/firecracker/releases/download/${VER}"
+          curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 "${BASE}/${TGZ}" -o "/tmp/${TGZ}"
+          curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 "${BASE}/${TGZ}.sha256.txt" -o "/tmp/${TGZ}.sha256.txt"
+          (cd /tmp && sha256sum -c "${TGZ}.sha256.txt")
+          printf '%s  %s\n' "${PINNED_SHA256}" "${TGZ}" | (cd /tmp && sha256sum -c -)
+          tar -xzf "/tmp/${TGZ}" -C /tmp
           sudo install -m 0755 "/tmp/release-${VER}-${ARCH}/firecracker-${VER}-${ARCH}" /usr/local/bin/firecracker
           sudo install -m 0755 "/tmp/release-${VER}-${ARCH}/jailer-${VER}-${ARCH}" /usr/local/bin/jailer
-          rm -rf /tmp/firecracker.tgz "/tmp/release-${VER}-${ARCH}"
+          rm -rf "/tmp/${TGZ}" "/tmp/${TGZ}.sha256.txt" "/tmp/release-${VER}-${ARCH}"
           firecracker --version
           jailer --version
       - name: Build Linux Zig engine
@@ -358,3 +377,31 @@ jobs:
           python3 -c 'import json, sys; d = json.loads(sys.argv[1]); assert d.get("firecracker_version"), f"missing firecracker_version: {d}"' "$DOCTOR_JSON"
           cargo test -p wardline-sandbox l2_firecracker -- --nocapture
           cargo test -p wardline-sandbox --test live_vm firecracker -- --nocapture
+      - name: Build, sign, and verify Firecracker golden ext4 image
+        run: |
+          set -euo pipefail
+          cargo build --release --bin wardline --bin wardline-guest-agent
+          RAW_ARCH="$(uname -m)"
+          case "${RAW_ARCH}" in
+            aarch64|arm64) CANON_ARCH="arm64" ;;
+            *) CANON_ARCH="x64" ;;
+          esac
+          rm -rf /tmp/wl-ci-golden /tmp/wl-ci-golden-img.seed
+          mkdir -p /tmp/wl-ci-golden
+          bash images/build.sh "${RAW_ARCH}" /tmp/wl-ci-golden --strict --fetch-kernel --target-bin target/release/wardline-guest-agent
+          test -f /tmp/wl-ci-golden/manifest.json
+          test -f /tmp/wl-ci-golden/rootfs.ext4
+          KEY_JSON=$(./target/release/wardline cert keygen --out-seed /tmp/wl-ci-golden-img.seed --json)
+          IMG_PUBKEY=$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["public_key_hex"])' "$KEY_JSON")
+          ./target/release/wardline image sign \
+            --dir /tmp/wl-ci-golden \
+            --arch "${CANON_ARCH}" \
+            --kernel vmlinux \
+            --rootfs rootfs.ext4 \
+            --seed-file /tmp/wl-ci-golden-img.seed \
+            --json
+          ./target/release/wardline image verify \
+            --dir /tmp/wl-ci-golden \
+            --pubkey "${IMG_PUBKEY}" \
+            --json
+          rm -rf /tmp/wl-ci-golden /tmp/wl-ci-golden-img.seed

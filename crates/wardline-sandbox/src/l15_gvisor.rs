@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -24,6 +25,10 @@ pub const HOST_RUNTIME_RO_MOUNTS: &[&str] = &[
     "/lib",
     "/lib64",
     "/etc/ld.so.cache",
+];
+
+const CRITICAL_HOST_RW_BLOCKED_ROOTS: &[&str] = &[
+    "/proc", "/dev", "/sys", "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64",
 ];
 
 /// Resolves the ordered list of gVisor platforms to try.
@@ -180,13 +185,112 @@ pub fn ensure_no_symlinks_under(path: &Path) -> Result<(), SandboxInitError> {
     Ok(())
 }
 
-/// Builds a hardened OCI 1.0.2 runtime spec for gVisor `runsc` with:
-/// - Read-only rootfs + read-only host system bind mounts (`/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/etc/ld.so.cache`)
-/// - Isolated read-write `tmpfs` at `/tmp` (`nosuid,nodev,noexec,mode=1777,size=64m`)
-/// - Explicit `ro_paths` (`rbind,ro,nosuid,nodev`) and `rw_paths` (`rbind,rw,nosuid,nodev`)
-/// - Empty Linux capabilities & empty device list
-/// - Strict resource limits (`memory`, `pids`, `cpu`) and isolated `network` namespace
-pub fn build_oci_config_json(cfg: &SpawnConfig, rootfs_dir: &Path) -> Value {
+fn is_same_or_descendant(norm_path: &str, root: &str) -> bool {
+    norm_path == root
+        || (norm_path.starts_with(root) && norm_path.as_bytes().get(root.len()) == Some(&b'/'))
+}
+
+fn path_component_depth(norm_path: &str) -> usize {
+    if norm_path == "/" {
+        return 0;
+    }
+    norm_path
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .count()
+}
+
+fn normalize_gvisor_posix_path(raw: &str) -> Result<String, SandboxInitError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(SandboxInitError::InvalidConfig(
+            "empty gVisor bind path rejected".into(),
+        ));
+    }
+    if trimmed.contains('\0') {
+        return Err(SandboxInitError::InvalidConfig(
+            "NUL byte rejected in gVisor bind path".into(),
+        ));
+    }
+    if !trimmed.starts_with('/') {
+        return Err(SandboxInitError::InvalidConfig(format!(
+            "non-absolute gVisor path '{trimmed}' rejected"
+        )));
+    }
+    #[cfg(unix)]
+    if !Path::new(trimmed).is_absolute() {
+        return Err(SandboxInitError::InvalidConfig(format!(
+            "non-absolute gVisor path '{trimmed}' rejected"
+        )));
+    }
+
+    let mut segments: Vec<String> = Vec::new();
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(seg) => {
+                let s = seg.to_str().ok_or_else(|| {
+                    SandboxInitError::InvalidConfig(format!(
+                        "non-UTF-8 segment rejected in gVisor path '{trimmed}'"
+                    ))
+                })?;
+                if s == ".." {
+                    return Err(SandboxInitError::InvalidConfig(format!(
+                        "parent traversal '..' rejected in gVisor path '{trimmed}'"
+                    )));
+                }
+                segments.push(s.to_string());
+            }
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(SandboxInitError::InvalidConfig(format!(
+                    "unsafe path '{trimmed}' rejected for gVisor bind mount"
+                )));
+            }
+        }
+    }
+
+    if segments.is_empty() {
+        Ok("/".to_string())
+    } else {
+        Ok(format!("/{}", segments.join("/")))
+    }
+}
+
+/// Validates and normalizes a POSIX path used for gVisor bind mounts or working directory:
+/// - Trims whitespace, rejects empty strings, NUL bytes, non-absolute paths, and `..` components
+/// - Strips redundant slashes (preserving `"/"`)
+/// - When `is_rw` is true, fails closed on `"/"` or any ancestor/child of critical host roots
+///   (`/proc`, `/dev`, `/sys`, `/etc`, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`)
+/// - On Unix, rejects symlinks at the path or any existing ancestor via `fs::symlink_metadata`
+pub fn validate_and_normalize_gvisor_bind_path(
+    raw: &str,
+    is_rw: bool,
+) -> Result<String, SandboxInitError> {
+    let norm = normalize_gvisor_posix_path(raw)?;
+    if is_rw
+        && (norm == "/"
+            || CRITICAL_HOST_RW_BLOCKED_ROOTS.iter().any(|root| {
+                is_same_or_descendant(&norm, root) || is_same_or_descendant(root, &norm)
+            }))
+    {
+        return Err(SandboxInitError::InvalidConfig(format!(
+            "read-write gVisor bind mount on critical host root '{norm}' rejected fail-closed"
+        )));
+    }
+    #[cfg(unix)]
+    {
+        ensure_no_symlinks_under(Path::new(&norm))?;
+    }
+    Ok(norm)
+}
+
+fn build_oci_spec_from_mounts(
+    cfg: &SpawnConfig,
+    rootfs_dir: &Path,
+    cwd: String,
+    user_mounts: BTreeMap<String, bool>,
+) -> Value {
     let mut args = if let Some(ref argv) = cfg.argv {
         if !argv.is_empty() {
             argv.clone()
@@ -214,11 +318,6 @@ pub fn build_oci_config_json(cfg: &SpawnConfig, rootfs_dir: &Path) -> Value {
         .iter()
         .map(|(k, v)| format!("{k}={v}"))
         .collect();
-    let cwd = if cfg.working_dir.is_empty() {
-        "/".to_string()
-    } else {
-        cfg.working_dir.clone()
-    };
 
     let mut mounts = vec![
         json!({ "destination": "/proc", "type": "proc", "source": "proc" }),
@@ -230,12 +329,7 @@ pub fn build_oci_config_json(cfg: &SpawnConfig, rootfs_dir: &Path) -> Value {
         }),
     ];
 
-    let explicit_tmp = cfg
-        .ro_paths
-        .iter()
-        .chain(cfg.rw_paths.iter())
-        .any(|p| p.trim() == "/tmp");
-    if !explicit_tmp {
+    if !user_mounts.contains_key("/tmp") {
         mounts.push(json!({
             "destination": "/tmp",
             "type": "tmpfs",
@@ -244,43 +338,32 @@ pub fn build_oci_config_json(cfg: &SpawnConfig, rootfs_dir: &Path) -> Value {
         }));
     }
 
+    let mut bind_entries: Vec<(String, bool)> = Vec::new();
     for sys_dir in HOST_RUNTIME_RO_MOUNTS {
-        if Path::new(sys_dir).exists() && !cfg.ro_paths.iter().any(|p| p.trim() == *sys_dir) {
-            let is_file = fs::metadata(sys_dir).is_ok_and(|m| m.is_file());
-            let bind_opt = if is_file { "bind" } else { "rbind" };
-            mounts.push(json!({
-                "destination": sys_dir,
-                "type": "bind",
-                "source": sys_dir,
-                "options": [bind_opt, "ro", "nosuid", "nodev"]
-            }));
+        if Path::new(sys_dir).exists() && !user_mounts.contains_key(*sys_dir) {
+            bind_entries.push(((*sys_dir).to_string(), false));
         }
     }
-    for ro in &cfg.ro_paths {
-        let trimmed = ro.trim();
-        if !trimmed.is_empty() {
-            let is_file = fs::metadata(trimmed).is_ok_and(|m| m.is_file());
-            let bind_opt = if is_file { "bind" } else { "rbind" };
-            mounts.push(json!({
-                "destination": ro,
-                "type": "bind",
-                "source": ro,
-                "options": [bind_opt, "ro", "nosuid", "nodev"]
-            }));
-        }
-    }
-    for rw in &cfg.rw_paths {
-        let trimmed = rw.trim();
-        if !trimmed.is_empty() {
-            let is_file = fs::metadata(trimmed).is_ok_and(|m| m.is_file());
-            let bind_opt = if is_file { "bind" } else { "rbind" };
-            mounts.push(json!({
-                "destination": rw,
-                "type": "bind",
-                "source": rw,
-                "options": [bind_opt, "rw", "nosuid", "nodev"]
-            }));
-        }
+    bind_entries.extend(user_mounts);
+
+    // Mount shallower parents strictly before deeper children so deeper RO subtrees always
+    // overlay shallower RW mounts (preserving Wardline's RO-over-RW invariant).
+    bind_entries.sort_by(|a, b| {
+        path_component_depth(&a.0)
+            .cmp(&path_component_depth(&b.0))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    for (norm, is_rw) in bind_entries {
+        let is_file = fs::symlink_metadata(&norm).is_ok_and(|m| m.is_file());
+        let bind_opt = if is_file { "bind" } else { "rbind" };
+        let mode_opt = if is_rw { "rw" } else { "ro" };
+        mounts.push(json!({
+            "destination": norm,
+            "type": "bind",
+            "source": norm,
+            "options": [bind_opt, mode_opt, "nosuid", "nodev"]
+        }));
     }
 
     let mem_limit = cfg.max_memory_bytes.max(16 * 1024 * 1024);
@@ -346,14 +429,102 @@ pub fn build_oci_config_json(cfg: &SpawnConfig, rootfs_dir: &Path) -> Value {
     })
 }
 
+/// Builds and strictly validates a hardened OCI 1.0.2 runtime spec for gVisor `runsc`.
+///
+/// Fails closed if any `ro_paths`, `rw_paths`, or `working_dir` entry is non-absolute, traverses
+/// via `..`, contains NUL bytes, traverses a symlink on Unix, attempts a bind mount onto `"/"`,
+/// or requests read-write access to `"/"` or any critical host root (`/proc`, `/dev`, `/sys`,
+/// `/etc`, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`).
+pub fn build_oci_config_json_checked(
+    cfg: &SpawnConfig,
+    rootfs_dir: &Path,
+) -> Result<Value, SandboxInitError> {
+    let cwd = if cfg.working_dir.trim().is_empty() {
+        "/".to_string()
+    } else {
+        validate_and_normalize_gvisor_bind_path(&cfg.working_dir, false)?
+    };
+
+    let mut user_mounts: BTreeMap<String, bool> = BTreeMap::new();
+    for ro in &cfg.ro_paths {
+        if ro.trim().is_empty() {
+            continue;
+        }
+        let norm = validate_and_normalize_gvisor_bind_path(ro, false)?;
+        if norm == "/" {
+            return Err(SandboxInitError::InvalidConfig(
+                "gVisor bind mount destination '/' rejected fail-closed".into(),
+            ));
+        }
+        user_mounts.entry(norm).or_insert(false);
+    }
+    for rw in &cfg.rw_paths {
+        if rw.trim().is_empty() {
+            continue;
+        }
+        let norm = validate_and_normalize_gvisor_bind_path(rw, true)?;
+        user_mounts.insert(norm, true);
+    }
+
+    Ok(build_oci_spec_from_mounts(
+        cfg,
+        rootfs_dir,
+        cwd,
+        user_mounts,
+    ))
+}
+
+/// Builds a hardened OCI 1.0.2 runtime spec for gVisor `runsc` with:
+/// - Read-only rootfs + read-only host system bind mounts (`/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/etc/ld.so.cache`)
+/// - Isolated read-write `tmpfs` at `/tmp` (`nosuid,nodev,noexec,mode=1777,size=64m`)
+/// - Explicit `ro_paths` (`rbind,ro,nosuid,nodev`) and `rw_paths` (`rbind,rw,nosuid,nodev`)
+///   normalized, deduplicated, and sorted by ascending component depth (RO-over-RW preserved)
+/// - Empty Linux capabilities & empty device list
+/// - Strict resource limits (`memory`, `pids`, `cpu`) and isolated `network` namespace
+pub fn build_oci_config_json(cfg: &SpawnConfig, rootfs_dir: &Path) -> Value {
+    if let Ok(spec) = build_oci_config_json_checked(cfg, rootfs_dir) {
+        return spec;
+    }
+
+    let cwd = if cfg.working_dir.trim().is_empty() {
+        "/".to_string()
+    } else {
+        validate_and_normalize_gvisor_bind_path(&cfg.working_dir, false)
+            .unwrap_or_else(|_| "/".to_string())
+    };
+    let mut user_mounts: BTreeMap<String, bool> = BTreeMap::new();
+    for ro in &cfg.ro_paths {
+        if ro.trim().is_empty() {
+            continue;
+        }
+        if let Some(norm) = validate_and_normalize_gvisor_bind_path(ro, false)
+            .ok()
+            .filter(|n| n != "/")
+        {
+            user_mounts.entry(norm).or_insert(false);
+        }
+    }
+    for rw in &cfg.rw_paths {
+        if rw.trim().is_empty() {
+            continue;
+        }
+        if let Ok(norm) = validate_and_normalize_gvisor_bind_path(rw, true) {
+            user_mounts.insert(norm, true);
+        }
+    }
+    build_oci_spec_from_mounts(cfg, rootfs_dir, cwd, user_mounts)
+}
+
 fn create_rootfs_mountpoint(
     rootfs: &Path,
     dest: &str,
     is_file: bool,
 ) -> Result<(), SandboxInitError> {
     let trimmed = dest.trim();
-    if trimmed.is_empty() || trimmed == "/" {
-        return Ok(());
+    if trimmed.is_empty() || !trimmed.starts_with('/') {
+        return Err(SandboxInitError::InvalidConfig(format!(
+            "non-absolute mount destination '{dest}' rejected for gVisor rootfs"
+        )));
     }
     let mut rel = PathBuf::new();
     for comp in Path::new(trimmed).components() {
@@ -368,7 +539,9 @@ fn create_rootfs_mountpoint(
         }
     }
     if rel.as_os_str().is_empty() {
-        return Ok(());
+        return Err(SandboxInitError::InvalidConfig(format!(
+            "root mount destination '{dest}' rejected fail-closed for gVisor rootfs"
+        )));
     }
     let target = rootfs.join(&rel);
     if is_file {
@@ -432,7 +605,7 @@ pub fn prepare_rootfs_mountpoints(
                 mount
                     .get("source")
                     .and_then(Value::as_str)
-                    .and_then(|src| fs::metadata(src).ok())
+                    .and_then(|src| fs::symlink_metadata(src).ok())
                     .is_some_and(|m| m.is_file())
             } else {
                 false
@@ -552,8 +725,22 @@ impl IsolationBackend for GvisorBackend {
             ensure_no_symlinks_under(&bundle)?;
             let rootfs = bundle.join("rootfs");
             let state_dir = bundle.join("state");
-            fs::create_dir_all(&state_dir)
-                .map_err(|e| SandboxInitError::InvalidConfig(e.to_string()))?;
+
+            let oci = build_oci_config_json_checked(cfg, &rootfs)?;
+
+            #[cfg_attr(not(unix), allow(unused_mut))]
+            let mut bundle_builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                bundle_builder.mode(0o700);
+            }
+            bundle_builder.create(&bundle).map_err(|e| {
+                SandboxInitError::InvalidConfig(format!(
+                    "failed creating gVisor bundle directory '{}': {e}",
+                    bundle.display()
+                ))
+            })?;
 
             let _cleanup = BundleCleanupGuard {
                 runsc: runsc.clone(),
@@ -562,9 +749,17 @@ impl IsolationBackend for GvisorBackend {
                 bundle: bundle.clone(),
             };
 
-            let oci = build_oci_config_json(cfg, &rootfs);
+            wardline_platform::acl::protect_path_owner_only(&bundle).map_err(|e| {
+                SandboxInitError::InvalidConfig(format!(
+                    "failed protecting gVisor bundle directory '{}': {e}",
+                    bundle.display()
+                ))
+            })?;
+
+            fs::create_dir_all(&state_dir)
+                .map_err(|e| SandboxInitError::InvalidConfig(e.to_string()))?;
+
             prepare_rootfs_mountpoints(&rootfs, &oci, &cfg.working_dir)?;
-            let _ = wardline_platform::acl::protect_path_owner_only(&bundle);
 
             let oci_bytes = serde_json::to_vec_pretty(&oci)
                 .map_err(|e| SandboxInitError::InvalidConfig(e.to_string()))?;

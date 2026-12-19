@@ -1269,7 +1269,7 @@ fn b_m6_mutating_control_rpcs_require_cert_and_pop_when_armed() {
 
     let cert = root
         .issue_root(
-            "org/ctrl/operator",
+            "org/ctrl/agent-writer",
             holder.public_key_bytes(),
             now - 10,
             now + 600,
@@ -1280,6 +1280,20 @@ fn b_m6_mutating_control_rpcs_require_cert_and_pop_when_armed() {
         )
         .unwrap();
     let leaf_id = cert.nodes[0].claim.cert_id;
+
+    let admin_cert = root
+        .issue_root(
+            "org/ctrl/operator",
+            holder.public_key_bytes(),
+            now - 10,
+            now + 600,
+            IsolationLevel::L1,
+            None,
+            1,
+            vec![CapabilityScope::OperatorAdmin],
+        )
+        .unwrap();
+    let admin_leaf_id = admin_cert.nodes[0].claim.cert_id;
 
     let mut engine = GuardEngine::new(GuardRuntimeConfig {
         policy: strict_policy(),
@@ -1314,17 +1328,35 @@ fn b_m6_mutating_control_rpcs_require_cert_and_pop_when_armed() {
     ));
 
     // Cert-bearing without PoP is also DENIED when require_holder_pop = true.
-    let reload_req = GuardRequest::PolicyReload {
+    let agent_reload_req = GuardRequest::PolicyReload {
         cert_chain: Some(cert.clone()),
+    };
+    assert!(matches!(
+        engine.handle_request(agent_reload_req.clone()),
+        GuardResponse::Denied { .. }
+    ));
+
+    // Non-admin FsWrite cert WITH valid PoP is STILL DENIED on PolicyReload (requires OperatorAdmin)!
+    let agent_reload_digest = compute_request_pop_digest(&agent_reload_req).unwrap();
+    let agent_reload_proof = holder.sign_request_proof(leaf_id, &agent_reload_digest, now);
+    assert!(matches!(
+        engine.handle_request(GuardRequest::Authenticated {
+            request: Box::new(agent_reload_req),
+            cert_proof: agent_reload_proof,
+        }),
+        GuardResponse::Denied { .. }
+    ));
+
+    // OperatorAdmin cert without PoP is denied, and WITH valid holder PoP succeeds on PolicyReload!
+    let reload_req = GuardRequest::PolicyReload {
+        cert_chain: Some(admin_cert),
     };
     assert!(matches!(
         engine.handle_request(reload_req.clone()),
         GuardResponse::Denied { .. }
     ));
-
-    // Authenticated with valid holder PoP succeeds!
     let reload_digest = compute_request_pop_digest(&reload_req).unwrap();
-    let reload_proof = holder.sign_request_proof(leaf_id, &reload_digest, now);
+    let reload_proof = holder.sign_request_proof(admin_leaf_id, &reload_digest, now);
     assert!(matches!(
         engine.handle_request(GuardRequest::Authenticated {
             request: Box::new(reload_req),

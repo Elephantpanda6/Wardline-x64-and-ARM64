@@ -11,9 +11,24 @@ import Virtualization
 // VZLinuxBootLoader direct boot, and fail-closed entitlement/config diagnostics.
 
 final class SendableBox<T>: @unchecked Sendable {
-    var value: T
+    private let lock = NSLock()
+    private var storage: T
+
     init(_ value: T) {
-        self.value = value
+        self.storage = value
+    }
+
+    var value: T {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return storage
+        }
+        set {
+            lock.lock()
+            defer { lock.unlock() }
+            storage = newValue
+        }
     }
 }
 
@@ -139,31 +154,103 @@ func validateZeroNetworkInJsonObject(_ obj: Any) -> String? {
     return nil
 }
 
-func validateRegularNonSymlinkFile(_ path: String, label: String) -> String? {
+func validateRegularNonSymlinkFile(_ path: String, label: String) -> (path: String?, error: String?) {
     let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
     if trimmed.isEmpty {
-        return "\(label) path is empty"
+        return (nil, "\(label) path is empty")
     }
+    if trimmed.contains("\0") {
+        return (nil, "NUL byte rejected in \(label) path")
+    }
+    let fm = FileManager.default
+    let components = (trimmed as NSString).pathComponents
+    var current = ""
+    for comp in components {
+        if comp == "/" {
+            current = "/"
+            continue
+        }
+        if comp == ".." {
+            return (nil, "parent traversal '..' rejected in \(label) path '\(trimmed)'")
+        }
+        if current.isEmpty {
+            current = comp
+        } else if current == "/" {
+            current = "/" + comp
+        } else {
+            current = (current as NSString).appendingPathComponent(comp)
+        }
+        do {
+            let compAttrs = try fm.attributesOfItem(atPath: current)
+            let compType = compAttrs[.type] as? FileAttributeType
+            if compType == .typeSymbolicLink {
+                return (nil, "symlink rejected in \(label) ancestor component '\(current)'")
+            }
+        } catch {
+            return (nil, "cannot inspect \(label) component '\(current)': \(error.localizedDescription)")
+        }
+    }
+
     do {
-        let attrs = try FileManager.default.attributesOfItem(atPath: trimmed)
+        let attrs = try fm.attributesOfItem(atPath: trimmed)
         let ftype = attrs[.type] as? FileAttributeType
         if ftype == .typeSymbolicLink {
-            return "symlink rejected for \(label) at '\(trimmed)'"
+            return (nil, "symlink rejected for \(label) at '\(trimmed)'")
         }
         if ftype != .typeRegular {
-            return "\(label) at '\(trimmed)' is not a regular file"
+            return (nil, "\(label) at '\(trimmed)' is not a regular file")
         }
         let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
         if size == 0 {
-            return "\(label) at '\(trimmed)' is empty"
+            return (nil, "\(label) at '\(trimmed)' is empty")
         }
-        return nil
+        return (trimmed, nil)
     } catch {
-        return "cannot inspect \(label) at '\(trimmed)': \(error.localizedDescription)"
+        return (nil, "cannot inspect \(label) at '\(trimmed)': \(error.localizedDescription)")
     }
 }
 
 #if canImport(Darwin)
+func configureVsockFd(_ fd: Int32, timeoutMs: UInt64) -> Bool {
+    var noSigPipe: Int32 = 1
+    let sigRc = withUnsafePointer(to: &noSigPipe) { ptr in
+        Darwin.setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_NOSIGPIPE,
+            ptr,
+            socklen_t(MemoryLayout<Int32>.size)
+        )
+    }
+    if sigRc != 0 {
+        return false
+    }
+    let clampedMs = max(100, min(timeoutMs, 3_600_000))
+    var tv = timeval(
+        tv_sec: Int(clampedMs / 1000),
+        tv_usec: Int32((clampedMs % 1000) * 1000)
+    )
+    let rcvRc = withUnsafePointer(to: &tv) { ptr in
+        Darwin.setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_RCVTIMEO,
+            ptr,
+            socklen_t(MemoryLayout<timeval>.size)
+        )
+    }
+    let sndRc = withUnsafePointer(to: &tv) { ptr in
+        Darwin.setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_SNDTIMEO,
+            ptr,
+            socklen_t(MemoryLayout<timeval>.size)
+        )
+    }
+    return rcvRc == 0 && sndRc == 0
+}
+
 func writeAllFd(_ fd: Int32, data: Data) -> Bool {
     return data.withUnsafeBytes { rawBuf -> Bool in
         guard let base = rawBuf.baseAddress else { return true }
@@ -231,7 +318,7 @@ func handleCheck() -> Int32 {
     return 0
 }
 
-func runVzSpec(specJson: String, execCmd: String) -> Int32 {
+func runVzSpec(specJson: String, execCmd: String, execArgs: [String], timeoutMs: UInt64) -> Int32 {
     guard let data = specJson.data(using: .utf8) else {
         return failClosed(code: "invalid_json", message: "vz-spec-json is not valid UTF-8")
     }
@@ -253,12 +340,14 @@ func runVzSpec(specJson: String, execCmd: String) -> Int32 {
         )
     }
 
-    if let kernelErr = validateRegularNonSymlinkFile(spec.bootLoader.kernelPath, label: "kernel") {
-        return failClosed(code: "invalid_kernel", message: kernelErr)
+    let kernelCheck = validateRegularNonSymlinkFile(spec.bootLoader.kernelPath, label: "kernel")
+    guard let trimmedKernelPath = kernelCheck.path else {
+        return failClosed(code: "invalid_kernel", message: kernelCheck.error ?? "invalid kernel path")
     }
-    let rootfsPath = spec.bootLoader.rootfsPath ?? spec.bootLoader.initialRamdiskPath ?? ""
-    if let rootfsErr = validateRegularNonSymlinkFile(rootfsPath, label: "rootfs") {
-        return failClosed(code: "invalid_rootfs", message: rootfsErr)
+    let rawRootfsPath = spec.bootLoader.rootfsPath ?? spec.bootLoader.initialRamdiskPath ?? ""
+    let rootfsCheck = validateRegularNonSymlinkFile(rawRootfsPath, label: "rootfs")
+    guard let trimmedRootfsPath = rootfsCheck.path else {
+        return failClosed(code: "invalid_rootfs", message: rootfsCheck.error ?? "invalid rootfs path")
     }
 
     #if canImport(Virtualization)
@@ -281,12 +370,12 @@ func runVzSpec(specJson: String, execCmd: String) -> Int32 {
 
         config.platform = VZGenericPlatformConfiguration()
 
-        let kernelURL = URL(fileURLWithPath: spec.bootLoader.kernelPath)
+        let kernelURL = URL(fileURLWithPath: trimmedKernelPath)
         let bootLoader = VZLinuxBootLoader(kernelURL: kernelURL)
-        bootLoader.commandLine = spec.bootLoader.commandLine ?? "console=hvc0 init=/init"
+        bootLoader.commandLine = spec.bootLoader.commandLine ?? "console=hvc0 root=/dev/vda ro init=/init"
         config.bootLoader = bootLoader
 
-        let rootfsURL = URL(fileURLWithPath: rootfsPath)
+        let rootfsURL = URL(fileURLWithPath: trimmedRootfsPath)
         do {
             let diskAttachment = try VZDiskImageStorageDeviceAttachment(
                 url: rootfsURL,
@@ -407,49 +496,63 @@ func runVzSpec(specJson: String, execCmd: String) -> Int32 {
         }
 
         #if canImport(Darwin)
-        let fd = connection.fileDescriptor
-        let reqObj: [String: Any] = [
-            "op": "exec",
-            "executable": execCmd,
-            "args": [String](),
-            "working_dir": ".",
-            "env": [[String]](),
-            "timeout_ms": 15_000,
-        ]
-        guard let reqPayload = try? JSONSerialization.data(withJSONObject: reqObj, options: []) else {
-            return failClosed(code: "encode_failed", message: "failed encoding guest exec request")
+        return withExtendedLifetime(connection) { () -> Int32 in
+            let fd = connection.fileDescriptor
+            guard fd >= 0 else {
+                return failClosed(
+                    code: "vsock_invalid_fd",
+                    message: "VZVirtioSocketConnection returned invalid file descriptor (\(fd))"
+                )
+            }
+            guard configureVsockFd(fd, timeoutMs: timeoutMs) else {
+                return failClosed(
+                    code: "vsock_sockopt_failed",
+                    message: "failed configuring SO_NOSIGPIPE/SO_RCVTIMEO/SO_SNDTIMEO on vsock fd"
+                )
+            }
+            let reqObj: [String: Any] = [
+                "op": "exec",
+                "executable": execCmd,
+                "args": execArgs,
+                "working_dir": ".",
+                "env": [[String]](),
+                "timeout_ms": timeoutMs,
+            ]
+            guard let reqPayload = try? JSONSerialization.data(withJSONObject: reqObj, options: []) else {
+                return failClosed(code: "encode_failed", message: "failed encoding guest exec request")
+            }
+            var lenLE = UInt32(reqPayload.count).littleEndian
+            let header = withUnsafeBytes(of: &lenLE) { Data($0) }
+            guard writeAllFd(fd, data: header), writeAllFd(fd, data: reqPayload) else {
+                return failClosed(code: "vsock_write_failed", message: "failed sending guest exec request over vsock")
+            }
+            guard let respHdr = readExactFd(fd, count: 4) else {
+                return failClosed(code: "vsock_read_failed", message: "failed reading guest response frame header")
+            }
+            let respLen = Int(
+                UInt32(respHdr[0])
+                    | (UInt32(respHdr[1]) << 8)
+                    | (UInt32(respHdr[2]) << 16)
+                    | (UInt32(respHdr[3]) << 24)
+            )
+            guard respLen > 0, respLen <= 4 * 1024 * 1024,
+                  let respBody = readExactFd(fd, count: respLen),
+                  let respObj = try? JSONSerialization.jsonObject(with: respBody, options: []) as? [String: Any] else {
+                return failClosed(code: "vsock_protocol_error", message: "invalid guest response frame (len=\(respLen))")
+            }
+            guard let status = respObj["status"] as? String, status == "exec_result" else {
+                let msg = respObj["message"] as? String ?? "guest agent returned non-exec_result"
+                return failClosed(code: "guest_exec_error", message: msg)
+            }
+            if let outB64 = respObj["stdout_b64"] as? String, let outBytes = Data(base64Encoded: outB64) {
+                FileHandle.standardOutput.write(outBytes)
+            }
+            if let errB64 = respObj["stderr_b64"] as? String, let errBytes = Data(base64Encoded: errB64) {
+                FileHandle.standardError.write(errBytes)
+            }
+            let exitCode = (respObj["exit_code"] as? Int) ?? 1
+            return Int32(clamping: exitCode)
         }
-        var lenLE = UInt32(reqPayload.count).littleEndian
-        let header = withUnsafeBytes(of: &lenLE) { Data($0) }
-        guard writeAllFd(fd, data: header), writeAllFd(fd, data: reqPayload) else {
-            return failClosed(code: "vsock_write_failed", message: "failed sending guest exec request over vsock")
-        }
-        guard let respHdr = readExactFd(fd, count: 4) else {
-            return failClosed(code: "vsock_read_failed", message: "failed reading guest response frame header")
-        }
-        let respLen = Int(
-            UInt32(respHdr[0])
-                | (UInt32(respHdr[1]) << 8)
-                | (UInt32(respHdr[2]) << 16)
-                | (UInt32(respHdr[3]) << 24)
-        )
-        guard respLen > 0, respLen <= 4 * 1024 * 1024,
-              let respBody = readExactFd(fd, count: respLen),
-              let respObj = try? JSONSerialization.jsonObject(with: respBody, options: []) as? [String: Any] else {
-            return failClosed(code: "vsock_protocol_error", message: "invalid guest response frame (len=\(respLen))")
-        }
-        guard let status = respObj["status"] as? String, status == "exec_result" else {
-            let msg = respObj["message"] as? String ?? "guest agent returned non-exec_result"
-            return failClosed(code: "guest_exec_error", message: msg)
-        }
-        if let outB64 = respObj["stdout_b64"] as? String, let outBytes = Data(base64Encoded: outB64) {
-            FileHandle.standardOutput.write(outBytes)
-        }
-        if let errB64 = respObj["stderr_b64"] as? String, let errBytes = Data(base64Encoded: errB64) {
-            FileHandle.standardError.write(errBytes)
-        }
-        let exitCode = (respObj["exit_code"] as? Int) ?? 1
-        return Int32(clamping: exitCode)
         #else
         return failClosed(code: "darwin_unavailable", message: "Darwin vsock file descriptor I/O unavailable")
         #endif
@@ -463,10 +566,16 @@ func runVzSpec(specJson: String, execCmd: String) -> Int32 {
 }
 
 func runMain() -> Int32 {
+    #if canImport(Darwin)
+    _ = Darwin.signal(SIGPIPE, SIG_IGN)
+    #endif
+
     let args = CommandLine.arguments
     var checkMode = false
     var specJson: String? = nil
     var execCmd: String? = nil
+    var execArgs: [String] = []
+    var timeoutMs: UInt64 = 15_000
 
     var idx = 1
     while idx < args.count {
@@ -487,8 +596,27 @@ func runMain() -> Int32 {
             }
             execCmd = args[idx + 1]
             idx += 2
+        case "--args-json":
+            guard idx + 1 < args.count else {
+                return failClosed(code: "invalid_args", message: "--args-json requires a JSON array argument")
+            }
+            guard let argsData = args[idx + 1].data(using: .utf8),
+                  let parsedArgs = try? JSONDecoder().decode([String].self, from: argsData) else {
+                return failClosed(code: "invalid_args", message: "--args-json must be a valid JSON array of strings")
+            }
+            execArgs = parsedArgs
+            idx += 2
+        case "--timeout-ms":
+            guard idx + 1 < args.count else {
+                return failClosed(code: "invalid_args", message: "--timeout-ms requires a millisecond integer argument")
+            }
+            guard let parsedMs = UInt64(args[idx + 1]), parsedMs > 0 else {
+                return failClosed(code: "invalid_args", message: "--timeout-ms must be a positive unsigned integer")
+            }
+            timeoutMs = parsedMs
+            idx += 2
         case "--help", "-h":
-            writeStdout("Usage: wardline-vz-runner [--check | --vz-spec-json <json> --exec <cmd>]\n")
+            writeStdout("Usage: wardline-vz-runner [--check | --vz-spec-json <json> --exec <cmd> [--args-json <json-array>] [--timeout-ms <ms>]]\n")
             return 0
         default:
             return failClosed(code: "invalid_args", message: "unrecognized argument '\(arg)'")
@@ -504,7 +632,7 @@ func runMain() -> Int32 {
     guard let cmd = execCmd, !cmd.isEmpty else {
         return failClosed(code: "invalid_args", message: "missing required --exec argument")
     }
-    return runVzSpec(specJson: spec, execCmd: cmd)
+    return runVzSpec(specJson: spec, execCmd: cmd, execArgs: execArgs, timeoutMs: timeoutMs)
 }
 
 exit(runMain())

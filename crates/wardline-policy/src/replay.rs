@@ -7,12 +7,15 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 use wardline_core::binary::{BinaryArch, BinaryFormat, BinaryInfo};
+use wardline_core::path::is_host_prefix_match;
 use wardline_core::pe::PeClass;
 use wardline_core::{ActionRequest, ArchExecutionMode, Decision, NetMethod, TargetArch, TargetOs};
 
 use crate::eval::{evaluate_action_explained, ExecContext};
-use crate::manifest::{CompiledPolicy, DestinationAlias, EgressMode, WorkspaceMode};
-use crate::sessions::SessionPhaseConfig;
+use crate::manifest::{
+    CompiledPolicy, DestinationAlias, DestinationRule, EgressMode, WorkspaceMode,
+};
+use crate::sessions::SessionPhase;
 
 /// Security posture classification for a single policy change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -406,6 +409,20 @@ fn compare_destination_aliases(
     old_aliases: &[DestinationAlias],
     new_aliases: &[DestinationAlias],
 ) {
+    compare_destination_aliases_in_section(
+        builder,
+        "network.destinations",
+        old_aliases,
+        new_aliases,
+    );
+}
+
+fn compare_destination_aliases_in_section(
+    builder: &mut DiffBuilder,
+    base_section: &str,
+    old_aliases: &[DestinationAlias],
+    new_aliases: &[DestinationAlias],
+) {
     let old_map: BTreeMap<String, &DestinationAlias> = old_aliases
         .iter()
         .map(|a| (a.alias.to_ascii_lowercase(), a))
@@ -418,7 +435,7 @@ fn compare_destination_aliases(
     for (key, &new_a) in &new_map {
         if !old_map.contains_key(key) {
             builder.add(PolicyChange {
-                section: "network.destinations".to_string(),
+                section: base_section.to_string(),
                 field: new_a.alias.clone(),
                 kind: ChangeKind::Loosened,
                 old_value: "<absent>".to_string(),
@@ -430,7 +447,7 @@ fn compare_destination_aliases(
     for (key, &old_a) in &old_map {
         if !new_map.contains_key(key) {
             builder.add(PolicyChange {
-                section: "network.destinations".to_string(),
+                section: base_section.to_string(),
                 field: old_a.alias.clone(),
                 kind: ChangeKind::Tightened,
                 old_value: old_a.host.clone(),
@@ -450,15 +467,18 @@ fn compare_destination_aliases(
         if old_a == new_a {
             continue;
         }
-        let sec = format!("network.destinations.{}", new_a.alias);
+        let sec = format!("{base_section}.{}", new_a.alias);
         if old_a.host != new_a.host {
             builder.add(PolicyChange {
                 section: sec.clone(),
                 field: "host".to_string(),
-                kind: ChangeKind::Modified,
+                kind: ChangeKind::Loosened,
                 old_value: old_a.host.clone(),
                 new_value: new_a.host.clone(),
-                summary: format!("changed destination alias '{}' host", new_a.alias),
+                summary: format!(
+                    "changed destination alias '{}' host (conservative fail-closed review required)",
+                    new_a.alias
+                ),
             });
         }
         builder.compare_allowlist_where_empty_means_any(
@@ -471,8 +491,7 @@ fn compare_destination_aliases(
         if old_a.bind_grant != new_a.bind_grant {
             let kind = match (&old_a.bind_grant, &new_a.bind_grant) {
                 (None, Some(_)) => ChangeKind::Tightened,
-                (Some(_), None) => ChangeKind::Loosened,
-                _ => ChangeKind::Modified,
+                _ => ChangeKind::Loosened,
             };
             builder.add(PolicyChange {
                 section: sec.clone(),
@@ -510,139 +529,295 @@ fn compare_destination_aliases(
     }
 }
 
+fn canonical_destination_rule_key(rule: &DestinationRule) -> String {
+    let path = if rule.allow_subpaths {
+        if rule.path_prefix == "/" {
+            "/**".to_string()
+        } else {
+            format!("{}/**", rule.path_prefix)
+        }
+    } else {
+        rule.path_prefix.clone()
+    };
+    format!(
+        "{}://{}:{}{}",
+        rule.scheme, rule.host_pattern, rule.port, path
+    )
+}
+
+fn canonical_non_alias_rules(policy: &CompiledPolicy) -> Vec<String> {
+    policy
+        .destination_rules
+        .iter()
+        .filter(|r| r.alias.is_none())
+        .map(canonical_destination_rule_key)
+        .collect()
+}
+
+fn active_effective_aliases(policy: &CompiledPolicy) -> Vec<DestinationAlias> {
+    let active_names: BTreeSet<String> = policy
+        .destination_rules
+        .iter()
+        .filter_map(|r| r.alias.as_ref().map(|a| a.to_ascii_lowercase()))
+        .collect();
+    policy
+        .manifest
+        .network
+        .destinations
+        .iter()
+        .filter(|d| active_names.contains(&d.alias.to_ascii_lowercase()))
+        .cloned()
+        .collect()
+}
+
+fn compare_workspace_read_roots(
+    builder: &mut DiffBuilder,
+    old_read_roots: &[String],
+    new_read_roots: &[String],
+    new_write_roots: &[String],
+) {
+    let old_set: BTreeSet<&str> = old_read_roots.iter().map(String::as_str).collect();
+    let new_set: BTreeSet<&str> = new_read_roots.iter().map(String::as_str).collect();
+
+    for added in new_set.difference(&old_set) {
+        builder.add(PolicyChange {
+            section: "filesystem".to_string(),
+            field: "workspace_read".to_string(),
+            kind: ChangeKind::Loosened,
+            old_value: "<absent>".to_string(),
+            new_value: (*added).to_string(),
+            summary: format!("added '{added}' to filesystem.workspace_read"),
+        });
+    }
+    for removed in old_set.difference(&new_set) {
+        let removed_len = removed.trim_end_matches(['\\', '/']).len();
+        let unblocks_write = new_write_roots.iter().any(|w| {
+            let write_len = w.trim_end_matches(['\\', '/']).len();
+            is_host_prefix_match(removed, w) && removed_len > write_len
+        });
+        let (kind, summary) = if unblocks_write {
+            (
+                ChangeKind::Loosened,
+                format!(
+                    "removed more-specific read-only override '{removed}' from filesystem.workspace_read (unblocks writes under broader workspace_write)"
+                ),
+            )
+        } else {
+            (
+                ChangeKind::Tightened,
+                format!("removed '{removed}' from filesystem.workspace_read"),
+            )
+        };
+        builder.add(PolicyChange {
+            section: "filesystem".to_string(),
+            field: "workspace_read".to_string(),
+            kind,
+            old_value: (*removed).to_string(),
+            new_value: "<absent>".to_string(),
+            summary,
+        });
+    }
+}
+
 fn compare_session_phase(
     builder: &mut DiffBuilder,
-    phase_name: &str,
-    old_phase: Option<&SessionPhaseConfig>,
-    new_phase: Option<&SessionPhaseConfig>,
+    phase: SessionPhase,
+    old: &CompiledPolicy,
+    new: &CompiledPolicy,
 ) {
+    let phase_name = match phase {
+        SessionPhase::Setup => "setup",
+        SessionPhase::Run => "run",
+    };
+    let old_phase = match phase {
+        SessionPhase::Setup => old.manifest.session.as_ref().and_then(|s| s.setup.as_ref()),
+        SessionPhase::Run => old.manifest.session.as_ref().and_then(|s| s.run.as_ref()),
+    };
+    let new_phase = match phase {
+        SessionPhase::Setup => new.manifest.session.as_ref().and_then(|s| s.setup.as_ref()),
+        SessionPhase::Run => new.manifest.session.as_ref().and_then(|s| s.run.as_ref()),
+    };
+    if old_phase.is_none() && new_phase.is_none() {
+        return;
+    }
+
+    let old_eff = old.with_session_phase(phase);
+    let new_eff = new.with_session_phase(phase);
+    let sec = format!("session.{phase_name}");
+    let mut phase_b = DiffBuilder::new();
+
+    // 1. Effective egress_mode
+    let old_mode = old_eff.manifest.network.egress_mode;
+    let new_mode = new_eff.manifest.network.egress_mode;
+    if old_mode != new_mode {
+        let kind = if egress_mode_rank(new_mode) > egress_mode_rank(old_mode) {
+            ChangeKind::Tightened
+        } else {
+            ChangeKind::Loosened
+        };
+        phase_b.add(PolicyChange {
+            section: sec.clone(),
+            field: "egress_mode".to_string(),
+            kind,
+            old_value: egress_mode_str(old_mode).to_string(),
+            new_value: egress_mode_str(new_mode).to_string(),
+            summary: format!(
+                "changed effective {sec}.egress_mode {} -> {}",
+                egress_mode_str(old_mode),
+                egress_mode_str(new_mode)
+            ),
+        });
+    }
+
+    // 2. Effective allowed_destinations & destination_rules
+    let old_dest_rules = canonical_non_alias_rules(&old_eff);
+    let new_dest_rules = canonical_non_alias_rules(&new_eff);
+    phase_b.compare_allow_set(
+        &sec,
+        "allowed_destinations",
+        &old_dest_rules,
+        &new_dest_rules,
+    );
+
+    let old_eff_aliases = active_effective_aliases(&old_eff);
+    let new_eff_aliases = active_effective_aliases(&new_eff);
+    compare_destination_aliases_in_section(
+        &mut phase_b,
+        &format!("{sec}.destinations"),
+        &old_eff_aliases,
+        &new_eff_aliases,
+    );
+
+    // 3. Effective allow_binaries (empty phase allow_binaries inherits top-level allow_binaries)
+    phase_b.compare_allowlist_where_empty_means_any(
+        &sec,
+        "allow_binaries",
+        &old_eff.manifest.execution.allow_binaries,
+        &new_eff.manifest.execution.allow_binaries,
+    );
+
+    let any_loosened = phase_b
+        .changes
+        .iter()
+        .any(|c| c.kind == ChangeKind::Loosened);
+    let any_tightened = phase_b
+        .changes
+        .iter()
+        .any(|c| c.kind == ChangeKind::Tightened);
+    let summary_kind = if any_loosened {
+        ChangeKind::Loosened
+    } else if any_tightened {
+        ChangeKind::Tightened
+    } else {
+        ChangeKind::Modified
+    };
+
     match (old_phase, new_phase) {
-        (None, None) => {}
         (None, Some(np)) => {
-            let kind = if np.egress_mode == Some(EgressMode::Blocked)
-                || np.allowed_destinations.as_ref().is_some_and(Vec::is_empty)
-            {
-                ChangeKind::Tightened
-            } else {
-                ChangeKind::Modified
-            };
             builder.add(PolicyChange {
                 section: "session".to_string(),
                 field: phase_name.to_string(),
-                kind,
+                kind: summary_kind,
                 old_value: "<absent>".to_string(),
                 new_value: format!("{np:?}"),
                 summary: format!("added [session.{phase_name}] phase override"),
             });
         }
         (Some(op), None) => {
-            let kind = if op.egress_mode == Some(EgressMode::Blocked)
-                || op.allowed_destinations.as_ref().is_some_and(Vec::is_empty)
-            {
-                ChangeKind::Loosened
-            } else {
-                ChangeKind::Modified
-            };
             builder.add(PolicyChange {
                 section: "session".to_string(),
                 field: phase_name.to_string(),
-                kind,
+                kind: summary_kind,
                 old_value: format!("{op:?}"),
                 new_value: "<absent>".to_string(),
                 summary: format!("removed [session.{phase_name}] phase override"),
             });
         }
-        (Some(op), Some(np)) => {
-            let sec = format!("session.{phase_name}");
-            if op.egress_mode != np.egress_mode {
-                let kind = match (op.egress_mode, np.egress_mode) {
-                    (Some(om), Some(nm)) => {
-                        if egress_mode_rank(nm) > egress_mode_rank(om) {
-                            ChangeKind::Tightened
-                        } else {
-                            ChangeKind::Loosened
-                        }
-                    }
-                    (None, Some(EgressMode::Blocked)) => ChangeKind::Tightened,
-                    (Some(EgressMode::Blocked), None) => ChangeKind::Loosened,
-                    _ => ChangeKind::Modified,
-                };
-                builder.add(PolicyChange {
-                    section: sec.clone(),
-                    field: "egress_mode".to_string(),
-                    kind,
-                    old_value: op
-                        .egress_mode
-                        .map_or_else(|| "<inherit>".to_string(), |m| egress_mode_str(m).into()),
-                    new_value: np
-                        .egress_mode
-                        .map_or_else(|| "<inherit>".to_string(), |m| egress_mode_str(m).into()),
-                    summary: format!("changed {sec}.egress_mode"),
-                });
-            }
-            match (&op.allowed_destinations, &np.allowed_destinations) {
-                (None, None) => {}
-                (None, Some(new_list)) => {
-                    let kind = if new_list.is_empty() {
-                        ChangeKind::Tightened
-                    } else {
-                        ChangeKind::Modified
-                    };
-                    builder.add(PolicyChange {
-                        section: sec.clone(),
-                        field: "allowed_destinations".to_string(),
-                        kind,
-                        old_value: "<inherit>".to_string(),
-                        new_value: format!("{new_list:?}"),
-                        summary: format!("set explicit {sec}.allowed_destinations override"),
-                    });
-                }
-                (Some(old_list), None) => {
-                    let kind = if old_list.is_empty() {
-                        ChangeKind::Loosened
-                    } else {
-                        ChangeKind::Modified
-                    };
-                    builder.add(PolicyChange {
-                        section: sec.clone(),
-                        field: "allowed_destinations".to_string(),
-                        kind,
-                        old_value: format!("{old_list:?}"),
-                        new_value: "<inherit>".to_string(),
-                        summary: format!(
-                            "removed {sec}.allowed_destinations override (inherits top-level)"
-                        ),
-                    });
-                }
-                (Some(old_list), Some(new_list)) => {
-                    builder.compare_allow_set(&sec, "allowed_destinations", old_list, new_list);
-                }
-            }
-            builder.compare_allowlist_where_empty_means_any(
-                &sec,
-                "allow_binaries",
-                &op.allow_binaries,
-                &np.allow_binaries,
-            );
-        }
+        (Some(_), Some(_)) | (None, None) => {}
+    }
+
+    for change in phase_b.changes {
+        builder.add(change);
     }
 }
 
 fn normalize_cedar_statements(src: &str) -> BTreeSet<String> {
-    let mut stripped = String::with_capacity(src.len());
-    for line in src.lines() {
-        let code = match line.find("//") {
-            Some(idx) => &line[..idx],
-            None => line,
-        };
-        stripped.push_str(code);
-        stripped.push(' ');
+    let mut statements = BTreeSet::new();
+    let mut current = String::new();
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut in_line_comment = false;
+    let mut pending_space = false;
+
+    let mut chars = src.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_line_comment {
+            if ch == '\n' {
+                in_line_comment = false;
+                if !current.is_empty() {
+                    pending_space = true;
+                }
+            }
+            continue;
+        }
+
+        if in_string {
+            current.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+
+        if ch == '/' && chars.peek() == Some(&'/') {
+            let _ = chars.next();
+            in_line_comment = true;
+            continue;
+        }
+
+        if ch == ';' {
+            let trimmed = current.trim();
+            if !trimmed.is_empty() {
+                statements.insert(trimmed.to_string());
+            }
+            current.clear();
+            pending_space = false;
+            continue;
+        }
+
+        if ch == '"' {
+            if pending_space && !current.is_empty() {
+                current.push(' ');
+            }
+            pending_space = false;
+            in_string = true;
+            escaped = false;
+            current.push(ch);
+            continue;
+        }
+
+        if ch.is_whitespace() {
+            if !current.is_empty() {
+                pending_space = true;
+            }
+        } else {
+            if pending_space && !current.is_empty() {
+                current.push(' ');
+            }
+            pending_space = false;
+            current.push(ch);
+        }
     }
-    stripped
-        .split(';')
-        .map(|stmt| stmt.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|stmt| !stmt.is_empty())
-        .collect()
+
+    let trailing = current.trim();
+    if !trailing.is_empty() {
+        statements.insert(trailing.to_string());
+    }
+    statements
 }
 
 fn append_cedar_diff(builder: &mut DiffBuilder, old_cedar: Option<&str>, new_cedar: Option<&str>) {
@@ -864,14 +1039,82 @@ pub fn diff_policies_with_cedar(
         om.execution.cet_shadow_stack,
         nm.execution.cet_shadow_stack,
     );
+    if om.execution.l2_image_pubkey_hex != nm.execution.l2_image_pubkey_hex {
+        let (kind, summary) = match (
+            om.execution.l2_image_pubkey_hex.as_deref(),
+            nm.execution.l2_image_pubkey_hex.as_deref(),
+        ) {
+            (None, Some(new_pk)) if !new_pk.trim().is_empty() => (
+                ChangeKind::Tightened,
+                "pinned L2 microVM image signing public key trust anchor".to_string(),
+            ),
+            (Some(_), None) => (
+                ChangeKind::Loosened,
+                "removed L2 microVM image signing public key trust anchor".to_string(),
+            ),
+            (Some(old_pk), Some(new_pk)) if !old_pk.eq_ignore_ascii_case(new_pk) => (
+                ChangeKind::Loosened,
+                "changed L2 microVM image signing public key trust anchor".to_string(),
+            ),
+            _ => (
+                ChangeKind::Modified,
+                "updated execution.l2_image_pubkey_hex".to_string(),
+            ),
+        };
+        b.add(PolicyChange {
+            section: "execution".to_string(),
+            field: "l2_image_pubkey_hex".to_string(),
+            kind,
+            old_value: om
+                .execution
+                .l2_image_pubkey_hex
+                .clone()
+                .unwrap_or_else(|| "<none>".to_string()),
+            new_value: nm
+                .execution
+                .l2_image_pubkey_hex
+                .clone()
+                .unwrap_or_else(|| "<none>".to_string()),
+            summary,
+        });
+    }
+    if om.execution.l2_image_dir != nm.execution.l2_image_dir {
+        b.add(PolicyChange {
+            section: "execution".to_string(),
+            field: "l2_image_dir".to_string(),
+            kind: ChangeKind::Modified,
+            old_value: om
+                .execution
+                .l2_image_dir
+                .clone()
+                .unwrap_or_else(|| "<none>".to_string()),
+            new_value: nm
+                .execution
+                .l2_image_dir
+                .clone()
+                .unwrap_or_else(|| "<none>".to_string()),
+            summary: "changed L2 microVM image directory".to_string(),
+        });
+    }
+    if om.execution.l2_vsock_port != nm.execution.l2_vsock_port {
+        b.add(PolicyChange {
+            section: "execution".to_string(),
+            field: "l2_vsock_port".to_string(),
+            kind: ChangeKind::Modified,
+            old_value: om
+                .execution
+                .l2_vsock_port
+                .map_or_else(|| "<none>".to_string(), |p| p.to_string()),
+            new_value: nm
+                .execution
+                .l2_vsock_port
+                .map_or_else(|| "<none>".to_string(), |p| p.to_string()),
+            summary: "changed L2 microVM vsock port".to_string(),
+        });
+    }
 
     // 3. Filesystem
-    b.compare_allow_set(
-        "filesystem",
-        "workspace_read",
-        &old.read_roots,
-        &new.read_roots,
-    );
+    compare_workspace_read_roots(&mut b, &old.read_roots, &new.read_roots, &new.write_roots);
     b.compare_allow_set(
         "filesystem",
         "workspace_write",
@@ -1084,18 +1327,8 @@ pub fn diff_policies_with_cedar(
     );
 
     // 9. Session Phases
-    compare_session_phase(
-        &mut b,
-        "setup",
-        om.session.as_ref().and_then(|s| s.setup.as_ref()),
-        nm.session.as_ref().and_then(|s| s.setup.as_ref()),
-    );
-    compare_session_phase(
-        &mut b,
-        "run",
-        om.session.as_ref().and_then(|s| s.run.as_ref()),
-        nm.session.as_ref().and_then(|s| s.run.as_ref()),
-    );
+    compare_session_phase(&mut b, SessionPhase::Setup, old, new);
+    compare_session_phase(&mut b, SessionPhase::Run, old, new);
 
     // 10. Optional Cedar ABAC policies
     append_cedar_diff(&mut b, old_cedar, new_cedar);

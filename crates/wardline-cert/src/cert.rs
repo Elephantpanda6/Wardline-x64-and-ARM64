@@ -482,6 +482,7 @@ fn scope_subsumed_by(child: &CapabilityScope, parent: &CapabilityScope) -> bool 
             CapabilityScope::VaultGrant { grant_id: c },
             CapabilityScope::VaultGrant { grant_id: p },
         ) => c == p,
+        (CapabilityScope::OperatorAdmin, CapabilityScope::OperatorAdmin) => true,
         _ => false,
     }
 }
@@ -1191,5 +1192,108 @@ mod tests {
             ),
             Err(CertError::AttenuationViolation(_))
         ));
+    }
+
+    #[test]
+    fn operator_admin_scope_delegates_strictly_without_widening() {
+        let root = CertAuthority::generate();
+        let ops_lead = CertAuthority::generate();
+        let ops_delegate = CertAuthority::generate();
+        let agent = CertAuthority::generate();
+
+        // JSON serialization & alias deserialization round-trip.
+        let json_str = serde_json::to_string(&CapabilityScope::OperatorAdmin).unwrap();
+        assert_eq!(json_str, r#"{"kind":"operator_admin"}"#);
+        let parsed_snake: CapabilityScope = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(parsed_snake, CapabilityScope::OperatorAdmin);
+        let parsed_alias: CapabilityScope =
+            serde_json::from_str(r#"{"kind":"operator:admin"}"#).unwrap();
+        assert_eq!(parsed_alias, CapabilityScope::OperatorAdmin);
+
+        // Root with OperatorAdmin can delegate OperatorAdmin cleanly (including CBOR signature).
+        let ops_root_chain = root
+            .issue_root(
+                "org/ops/lead",
+                ops_lead.public_key_bytes(),
+                1000,
+                3000,
+                IsolationLevel::L1,
+                None,
+                2,
+                vec![CapabilityScope::OperatorAdmin],
+            )
+            .unwrap();
+        let ops_child_chain = ops_lead
+            .delegate(
+                &ops_root_chain,
+                "org/ops/oncall",
+                ops_delegate.public_key_bytes(),
+                1100,
+                2500,
+                IsolationLevel::L1,
+                None,
+                vec![CapabilityScope::OperatorAdmin],
+            )
+            .unwrap();
+        let verified =
+            verify_cert_chain(&root.public_key_bytes(), &ops_child_chain, None, 1500).unwrap();
+        assert_eq!(verified.subject, "org/ops/oncall");
+        assert_eq!(verified.scopes, vec![CapabilityScope::OperatorAdmin]);
+
+        // OperatorAdmin MUST NOT widen into arbitrary agent FS/Exec/Net scopes.
+        assert!(ops_lead
+            .delegate(
+                &ops_root_chain,
+                "org/ops/widened-fs",
+                ops_delegate.public_key_bytes(),
+                1100,
+                2500,
+                IsolationLevel::L1,
+                None,
+                vec![CapabilityScope::FsWrite { root: ".".into() }],
+            )
+            .is_err());
+
+        // Non-admin agent scopes (FsRead, FsWrite, FsDelete, Exec *, Net, VaultGrant)
+        // MUST NEVER widen into OperatorAdmin!
+        let broad_agent_chain = root
+            .issue_root(
+                "org/agents/broad",
+                agent.public_key_bytes(),
+                1000,
+                3000,
+                IsolationLevel::L1,
+                None,
+                2,
+                vec![
+                    CapabilityScope::FsRead { root: ".".into() },
+                    CapabilityScope::FsWrite { root: ".".into() },
+                    CapabilityScope::FsDelete { root: ".".into() },
+                    CapabilityScope::Exec { binary: "*".into() },
+                    CapabilityScope::Net {
+                        host_pattern: "*.github.com".into(),
+                        path_prefix: "/".into(),
+                        methods: vec![],
+                    },
+                    CapabilityScope::VaultGrant {
+                        grant_id: "g1".into(),
+                    },
+                ],
+            )
+            .unwrap();
+        let widened_admin = agent.delegate(
+            &broad_agent_chain,
+            "org/agents/escalated",
+            ops_delegate.public_key_bytes(),
+            1100,
+            2500,
+            IsolationLevel::L1,
+            None,
+            vec![CapabilityScope::OperatorAdmin],
+        );
+        assert!(
+            matches!(widened_admin, Err(CertError::AttenuationViolation(_))),
+            "non-admin scopes must never widen into OperatorAdmin, got {widened_admin:?}"
+        );
     }
 }

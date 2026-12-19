@@ -35,6 +35,8 @@ pub enum EgressError {
     CredentialError(String),
     #[error("response exceeded max_bytes_per_request cap of {0} bytes")]
     ByteBudgetExceeded(u64),
+    #[error("scrubbed response body exceeded maximum allowed size of {0} bytes")]
+    ResponseTooLarge(u64),
     #[error("TLS or network transport error: {0}")]
     Transport(String),
 }

@@ -2238,16 +2238,22 @@ reason = "protected config requires approval"
 
 #[test]
 fn adv_12_escrow_remaps_absolute_approval_require_for_paths() {
-    let dir = fresh_temp_dir("adv12");
+    let parent_dir = fresh_temp_dir("adv12_parent");
+    let dir = parent_dir.join("repo");
     let out_dir = dir.join("out");
     let secrets_dir = out_dir.join("secrets");
     std::fs::create_dir_all(&secrets_dir).unwrap();
-    let approvals_path = dir.join("approvals.redb");
+    let approvals_path = parent_dir.join("approvals.redb");
 
     let abs_protected = out_dir.join("abs_protected.yml");
     let abs_glob = secrets_dir.join("*.key");
+    let ancestor_glob = format!(
+        "{}/**/gated.txt",
+        parent_dir.to_string_lossy().replace('\\', "/")
+    );
     let abs_protected_toml = abs_protected.to_string_lossy().replace('\\', "\\\\");
     let abs_glob_toml = abs_glob.to_string_lossy().replace('\\', "\\\\");
+    let ancestor_glob_toml = ancestor_glob.replace('\\', "\\\\");
 
     let policy = CompiledPolicy::from_toml_str(&format!(
         r#"
@@ -2263,8 +2269,12 @@ workspace_mode = "escrow"
 require_on_write = false
 [[approvals.require_for]]
 action = "fs_write"
-paths = ["{abs_protected_toml}", "{abs_glob_toml}", "out/rel_protected.yml"]
+paths = ["{abs_protected_toml}", "{abs_glob_toml}", "{ancestor_glob_toml}", "out/rel_protected.yml"]
 reason = "protected config requires approval even inside escrow"
+[[approvals.require_for]]
+action = "http"
+paths = ["/api/v1/deploy"]
+reason = "non-filesystem http approval rule must not be remapped into shadow filesystem"
 [provenance]
 enabled = false
 "#
@@ -2363,7 +2373,56 @@ enabled = false
         .join("prod.key")
         .exists());
 
-    // 5. Relative path rules remain intact inside active escrow.
+    // 5. Ancestor-anchored glob (`<parent_of_base_dir>/**/gated.txt`) where `base_dir` is a child
+    //    directory MUST STILL trigger ApprovalRequired inside active escrow via reconstructed host path!
+    let tid_anc = match engine.handle_request(GuardRequest::BrokerFileWrite {
+        path: "out/gated.txt".into(),
+        content_b64: B64.encode(b"ancestor-glob-gated"),
+        append: false,
+        cert_chain: None,
+        approval_ticket_id: None,
+    }) {
+        GuardResponse::ApprovalRequired { ticket_id, .. } => ticket_id,
+        other => panic!(
+            "expected ApprovalRequired for ancestor-anchored glob inside active escrow, got {other:?}"
+        ),
+    };
+    assert!(!shadow_dir.join("out").join("gated.txt").exists());
+    assert!(!out_dir.join("gated.txt").exists());
+
+    let anc_abs_write = engine.handle_request(GuardRequest::BrokerFileWrite {
+        path: out_dir.join("gated.txt").to_string_lossy().into_owned(),
+        content_b64: B64.encode(b"ancestor-glob-abs"),
+        append: false,
+        cert_chain: None,
+        approval_ticket_id: None,
+    });
+    assert!(
+        matches!(anc_abs_write, GuardResponse::ApprovalRequired { .. }),
+        "expected ApprovalRequired for absolute write matching ancestor-anchored glob inside escrow, got {anc_abs_write:?}"
+    );
+
+    ApprovalStore::open(&approvals_path)
+        .unwrap()
+        .approve(tid_anc, "operator", now_secs(), None)
+        .unwrap();
+    assert!(matches!(
+        engine.handle_request(GuardRequest::BrokerFileWrite {
+            path: "out/gated.txt".into(),
+            content_b64: B64.encode(b"ancestor-glob-gated"),
+            append: false,
+            cert_chain: None,
+            approval_ticket_id: Some(tid_anc),
+        }),
+        GuardResponse::Ok { .. }
+    ));
+    assert_eq!(
+        std::fs::read(shadow_dir.join("out").join("gated.txt")).unwrap(),
+        b"ancestor-glob-gated"
+    );
+    assert!(!out_dir.join("gated.txt").exists());
+
+    // 6. Relative path rules remain intact inside active escrow.
     let rel_rule_write = engine.handle_request(GuardRequest::BrokerFileWrite {
         path: "out/rel_protected.yml".into(),
         content_b64: B64.encode(b"rel-protected"),
@@ -2376,7 +2435,7 @@ enabled = false
         "expected ApprovalRequired for relative approval path inside escrow, got {rel_rule_write:?}"
     );
 
-    // 6. Unprotected sibling file writes directly into shadow_dir without approval.
+    // 7. Unprotected sibling file writes directly into shadow_dir without approval.
     assert!(matches!(
         engine.handle_request(GuardRequest::BrokerFileWrite {
             path: "out/normal.txt".into(),
@@ -2397,8 +2456,401 @@ enabled = false
         GuardResponse::Ok { .. }
     ));
     assert!(!abs_protected.exists());
+    assert!(!out_dir.join("gated.txt").exists());
     assert!(!out_dir.join("normal.txt").exists());
 
     drop(engine);
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&parent_dir);
+}
+
+#[test]
+fn adv_13_escrow_commit_enforces_ro_precedence_and_write_approvals() {
+    // Part A: RO-over-RW specificity precedence MUST be enforced on EscrowCommit for added,
+    // modified, and deleted entries in a more-specific `workspace_read` subtree.
+    let dir_a = fresh_temp_dir("adv13_ro");
+    let state_a = fresh_temp_dir("adv13_ro_state");
+    let ro_dir = dir_a.join("readonly");
+    std::fs::create_dir_all(&ro_dir).unwrap();
+    std::fs::write(ro_dir.join("secret.txt"), b"immutable-ro").unwrap();
+    std::fs::write(dir_a.join("mutable.txt"), b"v1").unwrap();
+    let log_a = state_a.join("audit.wlog");
+
+    let policy_a = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "adv13-ro-precedence"
+[execution]
+isolation = "L0"
+[filesystem]
+workspace_write = ["."]
+workspace_read = ["./readonly"]
+workspace_mode = "escrow"
+[approvals]
+require_on_write = false
+[provenance]
+enabled = true
+require_approval_on_escrow_commit = false
+"#,
+    )
+    .unwrap();
+
+    let mut engine_a = GuardEngine::new(GuardRuntimeConfig {
+        policy: policy_a,
+        base_dir: dir_a.clone(),
+        vault: None,
+        approvals: None,
+        crl: None,
+        revocation_list: None,
+        budgets: None,
+        session_state: None,
+        wal: Some(WalWriter::new(&log_a, None, 1).unwrap()),
+        cert_root_pubkey: None,
+        require_cert: false,
+    });
+
+    // A1: Modified file inside more-specific workspace_read subtree -> EscrowCommit DENIED!
+    let shadow_a1 = match engine_a.handle_request(GuardRequest::EscrowBegin {
+        label: Some("ro-mod".into()),
+        cert_chain: None,
+    }) {
+        GuardResponse::Ok { payload } => PathBuf::from(payload["shadow_dir"].as_str().unwrap()),
+        other => panic!("expected EscrowBegin Ok, got {other:?}"),
+    };
+    std::fs::write(
+        shadow_a1.join("readonly").join("secret.txt"),
+        b"tampered-ro",
+    )
+    .unwrap();
+    let mod_resp = engine_a.handle_request(GuardRequest::EscrowCommit {
+        approval_ticket_id: None,
+        cert_chain: None,
+    });
+    assert!(
+        matches!(mod_resp, GuardResponse::Denied { ref reason, .. } if reason.contains("workspace_read")),
+        "expected RO precedence denial on modified RO file, got {mod_resp:?}"
+    );
+    assert_eq!(
+        std::fs::read(ro_dir.join("secret.txt")).unwrap(),
+        b"immutable-ro"
+    );
+    assert!(matches!(
+        engine_a.handle_request(GuardRequest::EscrowRollback { cert_chain: None }),
+        GuardResponse::Ok { .. }
+    ));
+
+    // A2: Added file inside more-specific workspace_read subtree -> EscrowCommit DENIED!
+    let shadow_a2 = match engine_a.handle_request(GuardRequest::EscrowBegin {
+        label: Some("ro-add".into()),
+        cert_chain: None,
+    }) {
+        GuardResponse::Ok { payload } => PathBuf::from(payload["shadow_dir"].as_str().unwrap()),
+        other => panic!("expected EscrowBegin Ok, got {other:?}"),
+    };
+    std::fs::write(shadow_a2.join("readonly").join("injected.txt"), b"sneak").unwrap();
+    let add_resp = engine_a.handle_request(GuardRequest::EscrowCommit {
+        approval_ticket_id: None,
+        cert_chain: None,
+    });
+    assert!(
+        matches!(add_resp, GuardResponse::Denied { ref reason, .. } if reason.contains("workspace_read")),
+        "expected RO precedence denial on added RO file, got {add_resp:?}"
+    );
+    assert!(!ro_dir.join("injected.txt").exists());
+    assert!(matches!(
+        engine_a.handle_request(GuardRequest::EscrowRollback { cert_chain: None }),
+        GuardResponse::Ok { .. }
+    ));
+
+    // A3: Deleted file inside more-specific workspace_read subtree -> EscrowCommit DENIED!
+    let shadow_a3 = match engine_a.handle_request(GuardRequest::EscrowBegin {
+        label: Some("ro-del".into()),
+        cert_chain: None,
+    }) {
+        GuardResponse::Ok { payload } => PathBuf::from(payload["shadow_dir"].as_str().unwrap()),
+        other => panic!("expected EscrowBegin Ok, got {other:?}"),
+    };
+    std::fs::remove_file(shadow_a3.join("readonly").join("secret.txt")).unwrap();
+    let del_resp = engine_a.handle_request(GuardRequest::EscrowCommit {
+        approval_ticket_id: None,
+        cert_chain: None,
+    });
+    assert!(
+        matches!(del_resp, GuardResponse::Denied { ref reason, .. } if reason.contains("workspace_read")),
+        "expected RO precedence denial on deleted RO file, got {del_resp:?}"
+    );
+    assert_eq!(
+        std::fs::read(ro_dir.join("secret.txt")).unwrap(),
+        b"immutable-ro"
+    );
+    assert!(matches!(
+        engine_a.handle_request(GuardRequest::EscrowRollback { cert_chain: None }),
+        GuardResponse::Ok { .. }
+    ));
+
+    // A4: Legitimate mutable file outside readonly subtree commits cleanly.
+    assert!(matches!(
+        engine_a.handle_request(GuardRequest::EscrowBegin {
+            label: Some("rw-ok".into()),
+            cert_chain: None,
+        }),
+        GuardResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        engine_a.handle_request(GuardRequest::BrokerFileWrite {
+            path: "mutable.txt".into(),
+            content_b64: B64.encode(b"v2-ok"),
+            append: false,
+            cert_chain: None,
+            approval_ticket_id: None,
+        }),
+        GuardResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        engine_a.handle_request(GuardRequest::EscrowCommit {
+            approval_ticket_id: None,
+            cert_chain: None,
+        }),
+        GuardResponse::Ok { .. }
+    ));
+    assert_eq!(std::fs::read(dir_a.join("mutable.txt")).unwrap(), b"v2-ok");
+    drop(engine_a);
+    let frames_a = read_log_frames(&log_a).unwrap();
+    assert!(
+        frames_a
+            .iter()
+            .filter(|f| matches!(f.event, AuditEvent::ProvenanceViolation { .. }))
+            .count()
+            >= 3,
+        "expected >= 3 ProvenanceViolation WAL frames for RO-precedence violations"
+    );
+    assert!(verify_log_file(&log_a, None).unwrap().valid);
+
+    // Part B: `[[approvals.require_for]]` (`fs_write` & `fs_delete`) gates EscrowCommit
+    // even in an untainted session with `require_approval_on_escrow_commit = false`!
+    let dir_b = fresh_temp_dir("adv13_reqfor");
+    let state_b = fresh_temp_dir("adv13_reqfor_state");
+    let out_b = dir_b.join("out");
+    std::fs::create_dir_all(&out_b).unwrap();
+    std::fs::write(out_b.join("keep.txt"), b"keep-me").unwrap();
+    let approvals_b = state_b.join("approvals.redb");
+
+    let policy_b = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "adv13-reqfor-escrow"
+[execution]
+isolation = "L0"
+[filesystem]
+workspace_read = ["."]
+workspace_write = ["./out"]
+workspace_mode = "escrow"
+[approvals]
+require_on_write = false
+[[approvals.require_for]]
+action = "fs_write"
+paths = ["out/critical.yml"]
+reason = "critical config commit requires explicit approval"
+[[approvals.require_for]]
+action = "fs_delete"
+paths = ["out/keep.txt"]
+reason = "critical file deletion requires explicit approval"
+[provenance]
+enabled = true
+require_approval_on_escrow_commit = false
+"#,
+    )
+    .unwrap();
+
+    let mut engine_b = GuardEngine::new(GuardRuntimeConfig {
+        policy: policy_b,
+        base_dir: dir_b.clone(),
+        vault: None,
+        approvals: Some(ApprovalStore::open(&approvals_b).unwrap()),
+        crl: None,
+        revocation_list: None,
+        budgets: None,
+        session_state: None,
+        wal: None,
+        cert_root_pubkey: None,
+        require_cert: false,
+    });
+    assert_eq!(engine_b.provenance().integrity, IntegrityLevel::Trusted);
+
+    // B1: Shadow edit to `out/critical.yml` triggers ApprovalRequired on EscrowCommit, bound to diff_digest_hex.
+    let shadow_b1 = match engine_b.handle_request(GuardRequest::EscrowBegin {
+        label: Some("reqfor-write".into()),
+        cert_chain: None,
+    }) {
+        GuardResponse::Ok { payload } => PathBuf::from(payload["shadow_dir"].as_str().unwrap()),
+        other => panic!("expected EscrowBegin Ok, got {other:?}"),
+    };
+    std::fs::write(shadow_b1.join("out").join("critical.yml"), b"deploy: v1").unwrap();
+    let tid_b1 = match engine_b.handle_request(GuardRequest::EscrowCommit {
+        approval_ticket_id: None,
+        cert_chain: None,
+    }) {
+        GuardResponse::ApprovalRequired { ticket_id, .. } => ticket_id,
+        other => panic!(
+            "expected ApprovalRequired for require_for fs_write escrow commit, got {other:?}"
+        ),
+    };
+    assert!(!out_b.join("critical.yml").exists());
+
+    // Approve tid_b1, then mutate shadow_b1 -> stale diff_digest ticket MUST fail closed!
+    let store_b = ApprovalStore::open(&approvals_b).unwrap();
+    store_b
+        .approve(tid_b1, "operator", now_secs(), None)
+        .unwrap();
+    std::fs::write(
+        shadow_b1.join("out").join("critical.yml"),
+        b"deploy: v2-tampered",
+    )
+    .unwrap();
+    let stale_b1 = engine_b.handle_request(GuardRequest::EscrowCommit {
+        approval_ticket_id: Some(tid_b1),
+        cert_chain: None,
+    });
+    assert!(
+        matches!(stale_b1, GuardResponse::Denied { .. }),
+        "stale diff_digest ticket must be denied, got {stale_b1:?}"
+    );
+    assert!(!out_b.join("critical.yml").exists());
+
+    // Fresh ticket bound to v2 diff succeeds and consumes the ticket.
+    let tid_b2 = match engine_b.handle_request(GuardRequest::EscrowCommit {
+        approval_ticket_id: None,
+        cert_chain: None,
+    }) {
+        GuardResponse::ApprovalRequired { ticket_id, .. } => ticket_id,
+        other => panic!("expected fresh ApprovalRequired for v2 diff, got {other:?}"),
+    };
+    store_b
+        .approve(tid_b2, "operator", now_secs(), None)
+        .unwrap();
+    assert!(matches!(
+        engine_b.handle_request(GuardRequest::EscrowCommit {
+            approval_ticket_id: Some(tid_b2),
+            cert_chain: None,
+        }),
+        GuardResponse::Ok { .. }
+    ));
+    assert_eq!(
+        std::fs::read(out_b.join("critical.yml")).unwrap(),
+        b"deploy: v2-tampered"
+    );
+
+    // B2: Deleting `out/keep.txt` in shadow triggers `fs_delete` approval gate on EscrowCommit.
+    let shadow_b2 = match engine_b.handle_request(GuardRequest::EscrowBegin {
+        label: Some("reqfor-delete".into()),
+        cert_chain: None,
+    }) {
+        GuardResponse::Ok { payload } => PathBuf::from(payload["shadow_dir"].as_str().unwrap()),
+        other => panic!("expected EscrowBegin Ok, got {other:?}"),
+    };
+    std::fs::remove_file(shadow_b2.join("out").join("keep.txt")).unwrap();
+    let tid_del = match engine_b.handle_request(GuardRequest::EscrowCommit {
+        approval_ticket_id: None,
+        cert_chain: None,
+    }) {
+        GuardResponse::ApprovalRequired { ticket_id, .. } => ticket_id,
+        other => panic!(
+            "expected ApprovalRequired for require_for fs_delete escrow commit, got {other:?}"
+        ),
+    };
+    assert!(out_b.join("keep.txt").exists());
+    store_b
+        .approve(tid_del, "operator", now_secs(), None)
+        .unwrap();
+    assert!(matches!(
+        engine_b.handle_request(GuardRequest::EscrowCommit {
+            approval_ticket_id: Some(tid_del),
+            cert_chain: None,
+        }),
+        GuardResponse::Ok { .. }
+    ));
+    assert!(!out_b.join("keep.txt").exists());
+    drop(engine_b);
+
+    // Part C: `[approvals].require_on_write = true` gates EscrowCommit in an untainted session
+    // even when `require_approval_on_escrow_commit = false`!
+    let dir_c = fresh_temp_dir("adv13_row");
+    let state_c = fresh_temp_dir("adv13_row_state");
+    let out_c = dir_c.join("out");
+    std::fs::create_dir_all(&out_c).unwrap();
+    let approvals_c = state_c.join("approvals.redb");
+
+    let policy_c = CompiledPolicy::from_toml_str(
+        r#"
+version = 1
+name = "adv13-require-on-write"
+[execution]
+isolation = "L0"
+[filesystem]
+workspace_read = ["."]
+workspace_write = ["./out"]
+workspace_mode = "escrow"
+[approvals]
+require_on_write = true
+[provenance]
+enabled = false
+require_approval_on_escrow_commit = false
+"#,
+    )
+    .unwrap();
+
+    let mut engine_c = GuardEngine::new(GuardRuntimeConfig {
+        policy: policy_c,
+        base_dir: dir_c.clone(),
+        vault: None,
+        approvals: Some(ApprovalStore::open(&approvals_c).unwrap()),
+        crl: None,
+        revocation_list: None,
+        budgets: None,
+        session_state: None,
+        wal: None,
+        cert_root_pubkey: None,
+        require_cert: false,
+    });
+
+    let shadow_c = match engine_c.handle_request(GuardRequest::EscrowBegin {
+        label: Some("row-escrow".into()),
+        cert_chain: None,
+    }) {
+        GuardResponse::Ok { payload } => PathBuf::from(payload["shadow_dir"].as_str().unwrap()),
+        other => panic!("expected EscrowBegin Ok, got {other:?}"),
+    };
+    std::fs::write(shadow_c.join("out").join("plain.txt"), b"row-payload").unwrap();
+    let tid_c = match engine_c.handle_request(GuardRequest::EscrowCommit {
+        approval_ticket_id: None,
+        cert_chain: None,
+    }) {
+        GuardResponse::ApprovalRequired { ticket_id, .. } => ticket_id,
+        other => {
+            panic!("expected ApprovalRequired for require_on_write escrow commit, got {other:?}")
+        }
+    };
+    assert!(!out_c.join("plain.txt").exists());
+    ApprovalStore::open(&approvals_c)
+        .unwrap()
+        .approve(tid_c, "operator", now_secs(), None)
+        .unwrap();
+    assert!(matches!(
+        engine_c.handle_request(GuardRequest::EscrowCommit {
+            approval_ticket_id: Some(tid_c),
+            cert_chain: None,
+        }),
+        GuardResponse::Ok { .. }
+    ));
+    assert_eq!(
+        std::fs::read(out_c.join("plain.txt")).unwrap(),
+        b"row-payload"
+    );
+    drop(engine_c);
+
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&state_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+    let _ = std::fs::remove_dir_all(&state_b);
+    let _ = std::fs::remove_dir_all(&dir_c);
+    let _ = std::fs::remove_dir_all(&state_c);
 }

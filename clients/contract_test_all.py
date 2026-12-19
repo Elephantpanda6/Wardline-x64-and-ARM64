@@ -191,6 +191,20 @@ def verify_python_sdk(client: WardlineClient, workspace: Path) -> None:
     reload_resp = client.policy_reload()
     assert reload_resp["status"] == "ok", f"unexpected policy_reload: {reload_resp}"
 
+    snap_resp = client.console_snapshot()
+    assert snap_resp["status"] == "ok", f"unexpected console_snapshot: {snap_resp}"
+    snap_payload = snap_resp.get("payload", {})
+    assert "policy_name" in snap_payload and "panic_frozen" in snap_payload, (
+        f"missing expected fields in console_snapshot payload: {snap_resp}"
+    )
+
+    crl_resp = client.cert_revoke_list()
+    assert crl_resp["status"] == "ok", f"unexpected cert_revoke_list: {crl_resp}"
+    crl_payload = crl_resp.get("payload", {})
+    assert "revoked_certs" in crl_payload and "revoked_prefixes" in crl_payload, (
+        f"missing expected fields in cert_revoke_list payload: {crl_resp}"
+    )
+
     try:
         client.http_fetch("get", "https://example.com/", timeout_ms=2000)
     except DeniedError:
@@ -236,6 +250,12 @@ const prov = await client.provenanceStatus();
 assert.equal(prov.status, "ok");
 const reloaded = await client.policyReload();
 assert.equal(reloaded.status, "ok");
+const snap = await client.consoleSnapshot();
+assert.equal(snap.status, "ok");
+assert.ok(snap.payload && typeof snap.payload === "object" && "policy_name" in snap.payload);
+const crl = await client.certRevokeList();
+assert.equal(crl.status, "ok");
+assert.ok(crl.payload && typeof crl.payload === "object" && "revoked_certs" in crl.payload);
 await assert.rejects(
   () => client.httpFetch("get", "https://example.com/", {{ timeoutMs: 2000 }}),
   (err) => err instanceof DeniedError,

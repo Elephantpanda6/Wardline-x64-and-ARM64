@@ -2,9 +2,9 @@
 set -euo pipefail
 
 # Reproducible Firecracker guest kernel fetcher for Linux x86_64 and aarch64.
-# Fetches official Firecracker CI v1.10 vmlinux (or WARDLINE_KERNEL_URL override),
+# Fetches official Firecracker CI v1.10 vmlinux (or HTTPS WARDLINE_KERNEL_URL override),
 # validates kernel binary magic (rejecting HTML/404/corrupt downloads fail-closed),
-# and optionally enforces WARDLINE_KERNEL_SHA256.
+# and enforces pinned SHA-256 verification fail-closed.
 
 usage() {
   cat <<'EOF'
@@ -15,8 +15,8 @@ Arguments:
   output_path  Destination file path (default: ./images/out-<canon_arch>/vmlinux)
 
 Environment variables:
-  WARDLINE_KERNEL_URL     Optional custom kernel download URL override
-  WARDLINE_KERNEL_SHA256  Optional expected 64-hex SHA-256 digest (fail-closed on mismatch)
+  WARDLINE_KERNEL_URL     Optional custom HTTPS kernel download URL override (requires WARDLINE_KERNEL_SHA256)
+  WARDLINE_KERNEL_SHA256  Expected 64-hex SHA-256 digest (required for custom URLs; defaults to pinned official digest)
 EOF
 }
 
@@ -45,8 +45,39 @@ OUT_PATH="${2:-./images/out-${CANON_ARCH}/vmlinux}"
 OUT_DIR="$(dirname "${OUT_PATH}")"
 mkdir -p "${OUT_DIR}"
 
-DEFAULT_URL="https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.10/${FC_ARCH}/vmlinux-5.10.225"
-KERNEL_URL="${WARDLINE_KERNEL_URL:-${DEFAULT_URL}}"
+DEFAULT_SHA256_X86_64="22847375721aceea63d934c28f2dfce4670b6f52ec904fae19f5145a970c1e65"
+DEFAULT_SHA256_AARCH64="eb5d95ac8a67f7a86acf0cb35625633713ad5170b56de8617808d0e18bb832ec"
+
+DEFAULT_URL="https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.10/${FC_ARCH}/vmlinux-5.10.223"
+if [[ "${FC_ARCH}" == "aarch64" ]]; then
+  DEFAULT_SHA256="${DEFAULT_SHA256_AARCH64}"
+else
+  DEFAULT_SHA256="${DEFAULT_SHA256_X86_64}"
+fi
+
+if [[ -n "${WARDLINE_KERNEL_URL:-}" ]]; then
+  KERNEL_URL="${WARDLINE_KERNEL_URL}"
+  if [[ -z "${WARDLINE_KERNEL_SHA256:-}" ]]; then
+    echo "[wardline-kernel] Fail-closed: WARDLINE_KERNEL_SHA256 is required when WARDLINE_KERNEL_URL is set" >&2
+    exit 1
+  fi
+  EXPECTED_SHA256="${WARDLINE_KERNEL_SHA256}"
+else
+  KERNEL_URL="${DEFAULT_URL}"
+  EXPECTED_SHA256="${WARDLINE_KERNEL_SHA256:-${DEFAULT_SHA256}}"
+fi
+
+if [[ "${KERNEL_URL}" != https://* ]]; then
+  echo "[wardline-kernel] Fail-closed: kernel URL must use https:// (got '${KERNEL_URL}')" >&2
+  exit 1
+fi
+
+EXPECTED_SHA256="$(printf '%s' "${EXPECTED_SHA256}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+SHA256_RE='^[0-9a-f]{64}$'
+if [[ ! "${EXPECTED_SHA256}" =~ ${SHA256_RE} ]]; then
+  echo "[wardline-kernel] Fail-closed: expected SHA-256 must be 64 hex characters (got '${EXPECTED_SHA256}')" >&2
+  exit 1
+fi
 
 compute_sha256() {
   local target="$1"
@@ -65,9 +96,9 @@ trap 'rm -f "${TMP_FILE}"' EXIT
 
 echo "[wardline-kernel] Downloading ${FC_ARCH} kernel from ${KERNEL_URL}..."
 if command -v curl >/dev/null 2>&1; then
-  curl -fsSL --retry 3 --retry-delay 2 "${KERNEL_URL}" -o "${TMP_FILE}"
+  curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --retry-delay 2 "${KERNEL_URL}" -o "${TMP_FILE}"
 elif command -v wget >/dev/null 2>&1; then
-  wget -q -O "${TMP_FILE}" "${KERNEL_URL}"
+  wget -q --https-only --secure-protocol=TLSv1_2 -O "${TMP_FILE}" "${KERNEL_URL}"
 else
   echo "[wardline-kernel] Neither curl nor wget is available to fetch guest kernel" >&2
   exit 1
@@ -99,16 +130,13 @@ if [[ "${VALID_MAGIC}" -ne 1 ]]; then
 fi
 
 ACTUAL_SHA256="$(compute_sha256 "${TMP_FILE}" | tr '[:upper:]' '[:lower:]')"
-if [[ -n "${WARDLINE_KERNEL_SHA256:-}" ]]; then
-  EXPECTED_SHA256="$(printf '%s' "${WARDLINE_KERNEL_SHA256}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
-  if [[ "${ACTUAL_SHA256}" != "${EXPECTED_SHA256}" ]]; then
-    echo "[wardline-kernel] Fail-closed: SHA-256 mismatch!" >&2
-    echo "  expected: ${EXPECTED_SHA256}" >&2
-    echo "  actual:   ${ACTUAL_SHA256}" >&2
-    exit 1
-  fi
-  echo "[wardline-kernel] Verified WARDLINE_KERNEL_SHA256=${ACTUAL_SHA256}"
+if [[ "${ACTUAL_SHA256}" != "${EXPECTED_SHA256}" ]]; then
+  echo "[wardline-kernel] Fail-closed: SHA-256 mismatch!" >&2
+  echo "  expected: ${EXPECTED_SHA256}" >&2
+  echo "  actual:   ${ACTUAL_SHA256}" >&2
+  exit 1
 fi
+echo "[wardline-kernel] Verified SHA-256=${ACTUAL_SHA256}"
 
 chmod 0644 "${TMP_FILE}"
 mv -f "${TMP_FILE}" "${OUT_PATH}"

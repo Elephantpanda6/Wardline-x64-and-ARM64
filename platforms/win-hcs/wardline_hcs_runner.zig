@@ -2,16 +2,24 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 // Wardline native Windows Hyper-V HCS (Host Compute Service) L2 MicroVM runner.
-// Dynamically resolves computecore.dll exports via LoadLibraryW/GetProcAddress,
-// enforces zero networking configuration fail-closed, and manages HCS compute
-// system lifecycle handles cleanly.
+// Dynamically resolves computecore.dll exports from System32 via LoadLibraryExW
+// (LOAD_LIBRARY_SEARCH_SYSTEM32), enforces strict HvSocket-only device allowlist
+// and non-reparse image paths fail-closed, and manages HCS compute system handles cleanly.
 
 const w = std.os.windows;
 const HRESULT = i32;
 const HCS_OPERATION = ?*anyopaque;
 const HCS_SYSTEM = ?*anyopaque;
+const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x00000800;
+const FILE_ATTRIBUTE_REPARSE_POINT: w.DWORD = 0x00000400;
+const INVALID_FILE_ATTRIBUTES: w.DWORD = 0xFFFFFFFF;
 
-extern "kernel32" fn LoadLibraryW(lpLibFileName: w.LPCWSTR) callconv(.winapi) ?w.HMODULE;
+extern "kernel32" fn LoadLibraryExW(
+    lpLibFileName: [*:0]const u16,
+    hFile: ?*anyopaque,
+    dwFlags: u32,
+) callconv(.winapi) ?w.HMODULE;
+extern "kernel32" fn GetFileAttributesW(lpFileName: w.LPCWSTR) callconv(.winapi) w.DWORD;
 extern "kernel32" fn GetProcAddress(hModule: w.HMODULE, lpProcName: [*:0]const u8) callconv(.winapi) ?*anyopaque;
 extern "kernel32" fn FreeLibrary(hLibModule: w.HMODULE) callconv(.winapi) w.BOOL;
 extern "kernel32" fn LocalFree(hMem: ?*anyopaque) callconv(.winapi) ?*anyopaque;
@@ -80,7 +88,7 @@ const HcsApi = struct {
             return .{};
         }
         const dll_w = std.unicode.wtf8ToWtf16LeStringLiteral("computecore.dll");
-        const mod = LoadLibraryW(dll_w) orelse return .{};
+        const mod = LoadLibraryExW(dll_w, null, LOAD_LIBRARY_SEARCH_SYSTEM32) orelse return .{};
 
         var api = HcsApi{ .module = mod };
         if (resolveFn(FnHcsCreateComputeSystem, mod, "HcsCreateComputeSystem")) |f| {
@@ -235,8 +243,66 @@ const ConfigValidationError = error{
     RootNotObject,
     MissingVirtualMachine,
     ForbiddenNetworkConfig,
+    ForbiddenDeviceConfig,
+    InvalidImagePath,
+    ReparsePointRejected,
     OutOfMemory,
 };
+
+fn rejectIfReparsePoint(allocator: std.mem.Allocator, raw_path: []const u8) ConfigValidationError!void {
+    const trimmed = std.mem.trim(u8, raw_path, " \t\r\n");
+    if (trimmed.len == 0) return error.InvalidImagePath;
+    if (std.mem.indexOfScalar(u8, trimmed, 0) != null) return error.InvalidImagePath;
+    if (comptime builtin.os.tag == .windows) {
+        const path_w = utf8ToWideZ(allocator, trimmed) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidImagePath,
+        };
+        defer allocator.free(path_w);
+        const attrs = GetFileAttributesW(path_w.ptr);
+        if (attrs != INVALID_FILE_ATTRIBUTES and (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            return error.ReparsePointRejected;
+        }
+    }
+}
+
+fn validateImagePathsInValue(allocator: std.mem.Allocator, val: std.json.Value) ConfigValidationError!void {
+    switch (val) {
+        .object => |obj| {
+            var it = obj.iterator();
+            while (it.next()) |entry| {
+                const key = entry.key_ptr.*;
+                if (std.ascii.eqlIgnoreCase(key, "KernelFilePath") or
+                    std.ascii.eqlIgnoreCase(key, "InitRdPath"))
+                {
+                    if (entry.value_ptr.* != .string) return error.InvalidImagePath;
+                    try rejectIfReparsePoint(allocator, entry.value_ptr.string);
+                } else {
+                    try validateImagePathsInValue(allocator, entry.value_ptr.*);
+                }
+            }
+        },
+        .array => |arr| {
+            for (arr.items) |item| {
+                try validateImagePathsInValue(allocator, item);
+            }
+        },
+        else => {},
+    }
+}
+
+fn validateAllowedDevices(vm_obj: std.json.ObjectMap) ConfigValidationError!void {
+    const devices_val = vm_obj.get("Devices") orelse return;
+    if (devices_val != .object) return error.ForbiddenDeviceConfig;
+    var it = devices_val.object.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        if (!std.mem.eql(u8, key, "HvSocket")) {
+            if (isForbiddenNetworkKey(key)) return error.ForbiddenNetworkConfig;
+            return error.ForbiddenDeviceConfig;
+        }
+    }
+}
 
 fn validateHcsConfigJson(allocator: std.mem.Allocator, raw: []const u8) ConfigValidationError!void {
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch |err| switch (err) {
@@ -249,6 +315,18 @@ fn validateHcsConfigJson(allocator: std.mem.Allocator, raw: []const u8) ConfigVa
     const vm_val = parsed.value.object.get("VirtualMachine") orelse return error.MissingVirtualMachine;
     if (vm_val != .object) return error.MissingVirtualMachine;
     if (hasForbiddenNetworkKey(parsed.value)) return error.ForbiddenNetworkConfig;
+    try validateAllowedDevices(vm_val.object);
+    try validateImagePathsInValue(allocator, vm_val);
+}
+
+fn validateArgsJsonArray(allocator: std.mem.Allocator, raw: []const u8) bool {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .array) return false;
+    for (parsed.value.array.items) |item| {
+        if (item != .string) return false;
+    }
+    return true;
 }
 
 fn utf8ToWideZ(allocator: std.mem.Allocator, bytes: []const u8) ![:0]u16 {
@@ -310,14 +388,20 @@ fn runHcsComputeSystem(
     allocator: std.mem.Allocator,
     config_json: []const u8,
     exec_cmd: []const u8,
+    timeout_ms: u64,
 ) u8 {
     validateHcsConfigJson(allocator, config_json) catch |err| switch (err) {
         error.InvalidJson => return emitErrorJson(io, allocator, "invalid_json", "HCS configuration is not valid JSON", null, null),
         error.RootNotObject => return emitErrorJson(io, allocator, "invalid_config", "HCS configuration root must be a JSON object", null, null),
         error.MissingVirtualMachine => return emitErrorJson(io, allocator, "missing_virtual_machine", "HCS configuration must contain a VirtualMachine object", null, null),
         error.ForbiddenNetworkConfig => return emitErrorJson(io, allocator, "network_forbidden", "HCS configuration rejected fail-closed: Networking/Nic devices are prohibited", null, null),
+        error.ForbiddenDeviceConfig => return emitErrorJson(io, allocator, "device_forbidden", "HCS configuration rejected fail-closed: only HvSocket is permitted in VirtualMachine.Devices", null, null),
+        error.InvalidImagePath => return emitErrorJson(io, allocator, "invalid_image_path", "HCS configuration rejected fail-closed: KernelFilePath/InitRdPath must be a valid non-empty path string", null, null),
+        error.ReparsePointRejected => return emitErrorJson(io, allocator, "reparse_point_rejected", "HCS configuration rejected fail-closed: KernelFilePath/InitRdPath must not be a symlink or reparse point", null, null),
         error.OutOfMemory => return emitErrorJson(io, allocator, "oom", "out of memory validating HCS configuration", null, null),
     };
+
+    const op_wait_ms: w.DWORD = @intCast(@min(@max(timeout_ms, 1_000), 3_600_000));
 
     var api = HcsApi.load();
     defer api.deinit();
@@ -371,7 +455,7 @@ fn runHcsComputeSystem(
     }
 
     var create_doc_w: ?w.LPWSTR = null;
-    const hr_create_wait = wait_op(op_create, 15_000, &create_doc_w);
+    const hr_create_wait = wait_op(op_create, op_wait_ms, &create_doc_w);
     const create_detail = wideResultToUtf8AndFree(allocator, create_doc_w);
     defer if (create_detail) |d| allocator.free(d);
 
@@ -407,7 +491,7 @@ fn runHcsComputeSystem(
     }
 
     var start_doc_w: ?w.LPWSTR = null;
-    const hr_start_wait = wait_op(op_start, 15_000, &start_doc_w);
+    const hr_start_wait = wait_op(op_start, op_wait_ms, &start_doc_w);
     const start_detail = wideResultToUtf8AndFree(allocator, start_doc_w);
     defer if (start_detail) |d| allocator.free(d);
 
@@ -447,6 +531,8 @@ pub fn main(init: std.process.Init) !u8 {
     var check_mode = false;
     var config_json: ?[]const u8 = null;
     var exec_cmd: ?[]const u8 = null;
+    var args_json: ?[]const u8 = null;
+    var timeout_ms: u64 = 15_000;
 
     while (args_it.next()) |arg| {
         if (std.mem.eql(u8, arg, "--check")) {
@@ -457,8 +543,20 @@ pub fn main(init: std.process.Init) !u8 {
         } else if (std.mem.eql(u8, arg, "--exec")) {
             exec_cmd = args_it.next() orelse
                 return emitErrorJson(io, allocator, "invalid_args", "--exec requires a command argument", null, null);
+        } else if (std.mem.eql(u8, arg, "--args-json")) {
+            args_json = args_it.next() orelse
+                return emitErrorJson(io, allocator, "invalid_args", "--args-json requires a JSON array argument", null, null);
+        } else if (std.mem.eql(u8, arg, "--timeout-ms")) {
+            const raw_timeout = args_it.next() orelse
+                return emitErrorJson(io, allocator, "invalid_args", "--timeout-ms requires a positive integer argument", null, null);
+            const parsed_timeout = std.fmt.parseInt(u64, raw_timeout, 10) catch
+                return emitErrorJson(io, allocator, "invalid_args", "--timeout-ms must be a valid unsigned integer", null, raw_timeout);
+            if (parsed_timeout == 0) {
+                return emitErrorJson(io, allocator, "invalid_args", "--timeout-ms must be > 0", null, raw_timeout);
+            }
+            timeout_ms = parsed_timeout;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            writeStdout(io, "Usage: wardline-hcs-runner.exe [--check | --hcs-config-json <json> --exec <cmd>]\n");
+            writeStdout(io, "Usage: wardline-hcs-runner.exe [--check | --hcs-config-json <json> --exec <cmd> [--args-json <json-array>] [--timeout-ms <ms>]]\n");
             return 0;
         } else {
             return emitErrorJson(io, allocator, "invalid_args", "unrecognized CLI flag", null, arg);
@@ -475,11 +573,16 @@ pub fn main(init: std.process.Init) !u8 {
     if (cfg.len == 0 or cmd.len == 0) {
         return emitErrorJson(io, allocator, "invalid_args", "--hcs-config-json and --exec must be non-empty", null, null);
     }
+    if (args_json) |aj| {
+        if (!validateArgsJsonArray(allocator, aj)) {
+            return emitErrorJson(io, allocator, "invalid_args", "--args-json must be a JSON array of strings", null, null);
+        }
+    }
 
-    return runHcsComputeSystem(io, allocator, cfg, cmd);
+    return runHcsComputeSystem(io, allocator, cfg, cmd, timeout_ms);
 }
 
-test "validateHcsConfigJson accepts HvSocket-only VirtualMachine and rejects Networking or Nic keys" {
+test "validateHcsConfigJson accepts HvSocket-only VirtualMachine and rejects non-HvSocket devices" {
     const valid_json =
         \\{"Owner":"wardline","VirtualMachine":{"Devices":{"HvSocket":{}}}}
     ;
@@ -501,6 +604,35 @@ test "validateHcsConfigJson accepts HvSocket-only VirtualMachine and rejects Net
         validateHcsConfigJson(std.testing.allocator, nic_json),
     );
 
+    const forbidden_devices = [_][]const u8{
+        \\{"Owner":"wardline","VirtualMachine":{"Devices":{"HvSocket":{},"VirtualSmb":{}}}}
+        ,
+        \\{"Owner":"wardline","VirtualMachine":{"Devices":{"Plan9":{}}}}
+        ,
+        \\{"Owner":"wardline","VirtualMachine":{"Devices":{"Scsi":{}}}}
+        ,
+        \\{"Owner":"wardline","VirtualMachine":{"Devices":{"VirtualPci":{}}}}
+        ,
+        \\{"Owner":"wardline","VirtualMachine":{"Devices":{"ComPorts":{}}}}
+        ,
+        \\{"Owner":"wardline","VirtualMachine":{"Devices":[]}}
+        ,
+    };
+    for (forbidden_devices) |bad_dev| {
+        try std.testing.expectError(
+            error.ForbiddenDeviceConfig,
+            validateHcsConfigJson(std.testing.allocator, bad_dev),
+        );
+    }
+
+    const empty_kernel_json =
+        \\{"Owner":"wardline","VirtualMachine":{"Chipset":{"LinuxKernelDirect":{"KernelFilePath":"   "}},"Devices":{"HvSocket":{}}}}
+    ;
+    try std.testing.expectError(
+        error.InvalidImagePath,
+        validateHcsConfigJson(std.testing.allocator, empty_kernel_json),
+    );
+
     const no_vm_json =
         \\{"Owner":"wardline","Container":{}}
     ;
@@ -508,4 +640,9 @@ test "validateHcsConfigJson accepts HvSocket-only VirtualMachine and rejects Net
         error.MissingVirtualMachine,
         validateHcsConfigJson(std.testing.allocator, no_vm_json),
     );
+
+    try std.testing.expect(validateArgsJsonArray(std.testing.allocator, "[]"));
+    try std.testing.expect(validateArgsJsonArray(std.testing.allocator, "[\"-c\",\"echo hi\"]"));
+    try std.testing.expect(!validateArgsJsonArray(std.testing.allocator, "{\"a\":1}"));
+    try std.testing.expect(!validateArgsJsonArray(std.testing.allocator, "[123]"));
 }

@@ -44,39 +44,164 @@ jobs:
         run: zig build all-engines
       - name: Build release binaries
         run: cargo build --release --bins --target ${{ matrix.target }}
-      - name: Generate SHA256SUMS (Linux)
+      - name: Package release archive & per-binary SHA256SUMS (Linux)
         if: runner.os == 'Linux'
         run: |
-          cd "target/${{ matrix.target }}/release"
-          sha256sum wardline wardline-guard wardline-mcp wardline-verify wardline-guest-agent > SHA256SUMS
-      - name: Generate SHA256SUMS (macOS)
+          set -euo pipefail
+          STAGE="dist/stage-${{ matrix.artifact }}"
+          mkdir -p dist "${STAGE}"
+          for bin in wardline wardline-guard wardline-mcp wardline-verify wardline-guest-agent; do
+            cp "target/${{ matrix.target }}/release/${bin}" "${STAGE}/${bin}"
+            chmod 0755 "${STAGE}/${bin}"
+          done
+          (cd "${STAGE}" && LC_ALL=C sha256sum wardline wardline-guard wardline-mcp wardline-verify wardline-guest-agent > SHA256SUMS)
+          tar -czf "dist/${{ matrix.artifact }}.tar.gz" -C "${STAGE}" \
+            wardline wardline-guard wardline-mcp wardline-verify wardline-guest-agent SHA256SUMS
+      - name: Package release archive & per-binary SHA256SUMS (macOS)
         if: runner.os == 'macOS'
         run: |
-          cd "target/${{ matrix.target }}/release"
-          shasum -a 256 wardline wardline-guard wardline-mcp wardline-verify wardline-guest-agent > SHA256SUMS
-      - name: Generate SHA256SUMS (Windows)
+          set -euo pipefail
+          STAGE="dist/stage-${{ matrix.artifact }}"
+          mkdir -p dist "${STAGE}"
+          for bin in wardline wardline-guard wardline-mcp wardline-verify wardline-guest-agent; do
+            cp "target/${{ matrix.target }}/release/${bin}" "${STAGE}/${bin}"
+            chmod 0755 "${STAGE}/${bin}"
+          done
+          (cd "${STAGE}" && LC_ALL=C shasum -a 256 wardline wardline-guard wardline-mcp wardline-verify wardline-guest-agent > SHA256SUMS)
+          tar -czf "dist/${{ matrix.artifact }}.tar.gz" -C "${STAGE}" \
+            wardline wardline-guard wardline-mcp wardline-verify wardline-guest-agent SHA256SUMS
+      - name: Package release archive & per-binary SHA256SUMS (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $releaseDir = "target/${{ matrix.target }}/release"
+          $stageDir = "dist/stage-${{ matrix.artifact }}"
+          New-Item -ItemType Directory -Path "dist", $stageDir -Force | Out-Null
           $bins = @("wardline.exe", "wardline-guard.exe", "wardline-mcp.exe", "wardline-verify.exe", "wardline-guest-agent.exe")
           $lines = foreach ($bin in $bins) {
             $full = Join-Path $releaseDir $bin
             if (-not (Test-Path $full)) { throw "Missing release binary: $full" }
+            Copy-Item -Path $full -Destination (Join-Path $stageDir $bin) -Force
             $hash = (Get-FileHash -Algorithm SHA256 -Path $full).Hash.ToLowerInvariant()
             "$hash  $bin"
           }
           [System.IO.File]::WriteAllText(
-            (Join-Path $releaseDir "SHA256SUMS"),
+            (Join-Path $stageDir "SHA256SUMS"),
             (($lines -join "`n") + "`n"),
             [System.Text.UTF8Encoding]::new($false)
           )
-      - name: Upload artifacts
+          $archivePath = "dist/${{ matrix.artifact }}.zip"
+          if (Test-Path $archivePath) { Remove-Item -Path $archivePath -Force }
+          Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $archivePath -Force
+      - name: Upload target archive artifact
         uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
           path: |
-            target/${{ matrix.target }}/release/wardline*
-            target/${{ matrix.target }}/release/SHA256SUMS
-            !target/${{ matrix.target }}/release/*.d
-            !target/${{ matrix.target }}/release/*.pdb
+            dist/${{ matrix.artifact }}.tar.gz
+            dist/${{ matrix.artifact }}.zip
+
+  publish-release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download all release archives
+        uses: actions/download-artifact@v7
+        with:
+          pattern: wardline-*
+          path: release-assets
+          merge-multiple: true
+      - name: Generate CycloneDX 1.5 JSON SBOM from Cargo.lock
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import datetime
+          import json
+          import os
+          import pathlib
+          import tomllib
+          import uuid
+
+          lock_data = tomllib.loads(pathlib.Path("Cargo.lock").read_text(encoding="utf-8"))
+          tag = os.environ.get("GITHUB_REF_NAME", "0.0.0").lstrip("v") or "0.0.0"
+          now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+          components = []
+          for pkg in sorted(lock_data.get("package", []), key=lambda p: (p["name"], p["version"])):
+              name = pkg["name"]
+              version = pkg["version"]
+              source = pkg.get("source", "")
+              purl = f"pkg:cargo/{name}@{version}"
+              comp = {
+                  "type": "library",
+                  "bom-ref": purl,
+                  "name": name,
+                  "version": version,
+                  "purl": purl,
+              }
+              if "checksum" in pkg:
+                  comp["hashes"] = [{"alg": "SHA-256", "content": pkg["checksum"]}]
+              if source:
+                  comp["externalReferences"] = [{"type": "distribution", "url": source}]
+              components.append(comp)
+
+          sbom = {
+              "bomFormat": "CycloneDX",
+              "specVersion": "1.5",
+              "serialNumber": f"urn:uuid:{uuid.uuid4()}",
+              "version": 1,
+              "metadata": {
+                  "timestamp": now,
+                  "tools": [
+                      {
+                          "vendor": "Wardline",
+                          "name": "cargo-lock-sbom-generator",
+                          "version": "1.0.0",
+                      }
+                  ],
+                  "component": {
+                      "type": "application",
+                      "bom-ref": f"pkg:cargo/wardline@{tag}",
+                      "name": "wardline",
+                      "version": tag,
+                      "licenses": [
+                          {"license": {"id": "MIT"}},
+                          {"license": {"id": "Apache-2.0"}},
+                      ],
+                  },
+              },
+              "components": components,
+          }
+
+          out_path = pathlib.Path("release-assets/wardline-sbom.cdx.json")
+          out_path.write_text(json.dumps(sbom, indent=2) + "\n", encoding="utf-8")
+          print(f"Generated {out_path} with {len(components)} CycloneDX components")
+          PY
+      - name: Generate release SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd release-assets
+          mapfile -t files < <(LC_ALL=C ls -1 wardline-*.tar.gz wardline-*.zip wardline-sbom.cdx.json)
+          if [[ "${#files[@]}" -lt 7 ]]; then
+            echo "Expected 6 archives + SBOM, found ${#files[@]} files" >&2
+            exit 1
+          fi
+          sha256sum "${files[@]}" > SHA256SUMS
+          cat SHA256SUMS
+      - name: Upload combined release bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: wardline-release-bundle
+          path: release-assets/*
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "${GITHUB_REF_NAME}" release-assets/* \
+            --title "Wardline ${GITHUB_REF_NAME}" \
+            --generate-notes

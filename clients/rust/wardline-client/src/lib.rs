@@ -229,6 +229,48 @@ pub(crate) fn build_policy_reload_request() -> Value {
     serde_json::json!({ "op": "policy_reload" })
 }
 
+pub(crate) fn build_console_snapshot_request(cert_chain: Option<&Value>) -> Value {
+    with_cert_chain(serde_json::json!({ "op": "console_snapshot" }), cert_chain)
+}
+
+pub(crate) fn build_approval_decide_request(
+    ticket_id: Uuid,
+    approve: bool,
+    approver: Option<&str>,
+    cert_chain: Option<&Value>,
+) -> Value {
+    let mut req = serde_json::json!({
+        "op": "approval_decide",
+        "ticket_id": ticket_id.to_string(),
+        "approve": approve,
+    });
+    if let Some(who) = approver {
+        req["approver"] = Value::String(who.to_string());
+    }
+    with_cert_chain(req, cert_chain)
+}
+
+pub(crate) fn build_cert_revoke_list_request(cert_chain: Option<&Value>) -> Value {
+    with_cert_chain(serde_json::json!({ "op": "cert_revoke_list" }), cert_chain)
+}
+
+pub(crate) fn build_authenticated_request(
+    inner_request: Value,
+    cert_proof: &Value,
+) -> Result<Value, ClientError> {
+    if inner_request.get("op").and_then(Value::as_str) == Some("authenticated") {
+        return Err(ClientError::GuardError {
+            code: "invalid_request".to_string(),
+            message: "nested Authenticated request wrapper is not allowed".to_string(),
+        });
+    }
+    Ok(serde_json::json!({
+        "op": "authenticated",
+        "request": inner_request,
+        "cert_proof": cert_proof,
+    }))
+}
+
 pub(crate) fn build_fs_read_request(path: &str, max_bytes: Option<usize>) -> Value {
     let mut req = serde_json::json!({
         "op": "broker_file_read",
@@ -567,6 +609,35 @@ impl WardlineClient {
     pub fn policy_reload(&self) -> Result<Value, ClientError> {
         unwrap_checked(self.pipe_request(&build_policy_reload_request())?)
     }
+
+    pub fn console_snapshot(&self, cert_chain: Option<&Value>) -> Result<Value, ClientError> {
+        unwrap_checked(self.pipe_request(&build_console_snapshot_request(cert_chain))?)
+    }
+
+    pub fn approval_decide(
+        &self,
+        ticket_id: Uuid,
+        approve: bool,
+        approver: Option<&str>,
+        cert_chain: Option<&Value>,
+    ) -> Result<Value, ClientError> {
+        unwrap_checked(self.pipe_request(&build_approval_decide_request(
+            ticket_id, approve, approver, cert_chain,
+        ))?)
+    }
+
+    pub fn cert_revoke_list(&self, cert_chain: Option<&Value>) -> Result<Value, ClientError> {
+        unwrap_checked(self.pipe_request(&build_cert_revoke_list_request(cert_chain))?)
+    }
+
+    pub fn send_authenticated(
+        &self,
+        inner_request: Value,
+        cert_proof: &Value,
+    ) -> Result<Value, ClientError> {
+        let wrapped = build_authenticated_request(inner_request, cert_proof)?;
+        unwrap_checked(self.pipe_request(&wrapped)?)
+    }
 }
 
 #[cfg(test)]
@@ -750,6 +821,61 @@ mod tests {
             serde_json::json!({"op": "policy_reload"})
         );
         assert_eq!(
+            build_console_snapshot_request(None),
+            serde_json::json!({"op": "console_snapshot"})
+        );
+        assert_eq!(
+            build_console_snapshot_request(Some(&cert)),
+            serde_json::json!({"op": "console_snapshot", "cert_chain": {"nodes": []}})
+        );
+        assert_eq!(
+            build_approval_decide_request(tid, true, None, None),
+            serde_json::json!({
+                "op": "approval_decide",
+                "ticket_id": "11111111-1111-1111-1111-111111111111",
+                "approve": true
+            })
+        );
+        assert_eq!(
+            build_approval_decide_request(tid, false, Some("secops"), Some(&cert)),
+            serde_json::json!({
+                "op": "approval_decide",
+                "ticket_id": "11111111-1111-1111-1111-111111111111",
+                "approve": false,
+                "approver": "secops",
+                "cert_chain": {"nodes": []}
+            })
+        );
+        assert_eq!(
+            build_cert_revoke_list_request(None),
+            serde_json::json!({"op": "cert_revoke_list"})
+        );
+        assert_eq!(
+            build_cert_revoke_list_request(Some(&cert)),
+            serde_json::json!({"op": "cert_revoke_list", "cert_chain": {"nodes": []}})
+        );
+
+        let proof = serde_json::json!({
+            "nonce": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+            "timestamp_unix": 1_750_000_000u64,
+            "signature": [9, 8, 7, 6]
+        });
+        let wrapped =
+            build_authenticated_request(build_console_snapshot_request(Some(&cert)), &proof)
+                .expect("build_authenticated_request failed");
+        assert_eq!(
+            wrapped,
+            serde_json::json!({
+                "op": "authenticated",
+                "request": {"op": "console_snapshot", "cert_chain": {"nodes": []}},
+                "cert_proof": proof
+            })
+        );
+        assert!(matches!(
+            build_authenticated_request(wrapped, &proof),
+            Err(ClientError::GuardError { .. })
+        ));
+        assert_eq!(
             with_cert_chain(build_escrow_begin_request(Some("tx-2")), None),
             serde_json::json!({"op": "escrow_begin", "label": "tx-2"})
         );
@@ -824,6 +950,22 @@ mod tests {
         assert!(
             reloaded.get("outcome").is_some(),
             "unexpected policy_reload payload: {reloaded}"
+        );
+
+        let snap = client
+            .console_snapshot(None)
+            .expect("console_snapshot failed");
+        assert!(
+            snap.get("policy_name").is_some() && snap.get("panic_frozen").is_some(),
+            "unexpected console_snapshot payload: {snap}"
+        );
+
+        let crl = client
+            .cert_revoke_list(None)
+            .expect("cert_revoke_list failed");
+        assert!(
+            crl.get("revoked_certs").is_some() && crl.get("revoked_prefixes").is_some(),
+            "unexpected cert_revoke_list payload: {crl}"
         );
 
         let fetch_err = client

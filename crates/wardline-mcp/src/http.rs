@@ -6,8 +6,8 @@
 //! - Always requires Bearer authentication on `/mcp`; if `auth_token` is omitted on a loopback
 //!   bind address, a 32-byte CSPRNG hex token is automatically minted.
 //! - Refuses non-loopback `bind_addr` unless `auth_token` is explicitly configured.
-//! - Enforces strict `Origin` header validation (loopback or explicit `allowed_origins`) on
-//!   every request to defend against DNS rebinding and cross-origin browser requests.
+//! - Enforces loopback `Host` header validation (anti-DNS-rebinding), strict `Sec-Fetch-Site`
+//!   enforcement, and authoritative `Origin` validation against `allowed_origins` on every request.
 //! - Uses constant-time Bearer token comparison and rejects ambiguous/smuggled framing
 //!   (`Content-Length` + `Transfer-Encoding`, duplicate `Content-Length`, oversize headers/bodies).
 //! - Supports optional pure-Rust `rustls` TLS/mTLS when compiled with `--features tls`.
@@ -64,8 +64,10 @@ impl Default for McpHttpConfig {
             allowed_origins: vec![
                 "http://localhost".to_string(),
                 "http://127.0.0.1".to_string(),
+                "http://[::1]".to_string(),
                 "https://localhost".to_string(),
                 "https://127.0.0.1".to_string(),
+                "https://[::1]".to_string(),
             ],
             max_body_bytes: 2 * 1024 * 1024,
             io_timeout_ms: 15_000,
@@ -164,6 +166,7 @@ struct HttpRuntimeState {
     auth_token: String,
     allowed_origins: Vec<String>,
     max_body_bytes: usize,
+    enforce_loopback_host: bool,
     #[cfg(feature = "tls")]
     tls_config: Option<Arc<rustls::ServerConfig>>,
 }
@@ -234,21 +237,62 @@ fn parse_origin(raw: &str) -> Option<(String, String, Option<u16>)> {
     Some((scheme, host_raw.to_ascii_lowercase(), port))
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]"
+}
+
+fn check_loopback_host_header(headers: &[(String, String)]) -> Result<(), String> {
+    let Some(host_val) = find_unique_header(headers, "host")? else {
+        return Err("missing Host header rejected on loopback listener".into());
+    };
+    let trimmed = host_val.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7F || matches!(b, b'/' | b'@' | b'\\' | b'?' | b'#'))
+    {
+        return Err("invalid Host header".into());
+    }
+    let host_only = if let Some(after) = trimmed.strip_prefix('[') {
+        let Some((v6, tail)) = after.split_once(']') else {
+            return Err("invalid IPv6 Host header".into());
+        };
+        if !tail.is_empty() {
+            let Some(p) = tail.strip_prefix(':') else {
+                return Err("invalid IPv6 Host port".into());
+            };
+            if p.is_empty() || p.parse::<u16>().is_err() {
+                return Err("invalid Host port".into());
+            }
+        }
+        let ip: Ipv6Addr = v6
+            .parse()
+            .map_err(|_| "invalid IPv6 Host address".to_string())?;
+        format!("[{ip}]")
+    } else if let Some((h, p)) = trimmed.rsplit_once(':') {
+        if h.is_empty() || h.contains(':') || p.is_empty() || p.parse::<u16>().is_err() {
+            return Err("invalid Host header".into());
+        }
+        h.to_ascii_lowercase()
+    } else {
+        trimmed.to_ascii_lowercase()
+    };
+
+    if !is_loopback_host(&host_only) {
+        return Err("non-loopback Host header rejected".into());
+    }
+    Ok(())
+}
+
 fn is_origin_allowed(origin_raw: &str, allowed_origins: &[String]) -> bool {
     let Some((scheme, host, port)) = parse_origin(origin_raw) else {
         return false;
     };
-    if host == "localhost" || host == "127.0.0.1" || host == "[::1]" {
-        return true;
-    }
-    for entry in allowed_origins {
-        if let Some((a_scheme, a_host, a_port)) = parse_origin(entry) {
-            if scheme == a_scheme && host == a_host && (a_port.is_none() || a_port == port) {
-                return true;
-            }
-        }
-    }
-    false
+    allowed_origins.iter().any(|entry| {
+        parse_origin(entry).is_some_and(|(a_scheme, a_host, a_port)| {
+            scheme == a_scheme && host == a_host && (a_port.is_none() || a_port == port)
+        })
+    })
 }
 
 /// Starts an MCP Streamable HTTP (`2025-03-26`) server backed by `server` on a background thread.
@@ -338,6 +382,7 @@ pub fn start_mcp_http_server<T: GuardTransport + Send + 'static>(
         auth_token: auth_token.clone(),
         allowed_origins: config.allowed_origins,
         max_body_bytes: config.max_body_bytes,
+        enforce_loopback_host: bind_addr.ip().is_loopback(),
         #[cfg(feature = "tls")]
         tls_config,
     });
@@ -824,7 +869,30 @@ fn handle_http_stream<S, T>(
         }
     };
 
-    // Security check #1: Strict Origin validation (anti-DNS-rebinding) on every request.
+    // Security check #1: Loopback Host header validation (anti-DNS-rebinding) on ALL routes.
+    if state.enforce_loopback_host {
+        if let Err(msg) = check_loopback_host_header(&req.headers) {
+            let _ = write_json_error(stream, 403, "Forbidden", &msg);
+            return;
+        }
+    }
+
+    // Security check #2: Strict Sec-Fetch-Site validation on every request.
+    match find_unique_header(&req.headers, "sec-fetch-site") {
+        Ok(Some(sfs)) => {
+            if !sfs.eq_ignore_ascii_case("same-origin") && !sfs.eq_ignore_ascii_case("none") {
+                let _ = write_json_error(stream, 403, "Forbidden", "Sec-Fetch-Site not allowed");
+                return;
+            }
+        }
+        Ok(None) => {}
+        Err(msg) => {
+            let _ = write_json_error(stream, 403, "Forbidden", &msg);
+            return;
+        }
+    }
+
+    // Security check #3: Authoritative Origin validation against config.allowed_origins.
     match find_unique_header(&req.headers, "origin") {
         Ok(Some(origin)) => {
             if !is_origin_allowed(origin, &state.allowed_origins) {

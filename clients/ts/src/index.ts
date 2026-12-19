@@ -31,6 +31,12 @@ export interface GuardResponse {
   message?: string;
 }
 
+export interface CertProof {
+  nonce: number[];
+  timestamp_unix: number;
+  signature: number[];
+}
+
 export class WardlineError extends Error {
   constructor(message: string) {
     super(message);
@@ -275,6 +281,56 @@ export class WardlineClient {
 
   async policyReload(): Promise<GuardResponse> {
     return unwrapCheckedResponse(await this.pipeRequest({ op: "policy_reload" }));
+  }
+
+  async consoleSnapshot(certChain?: Record<string, unknown>): Promise<GuardResponse> {
+    const req: Record<string, unknown> = { op: "console_snapshot" };
+    if (certChain !== undefined) {
+      req.cert_chain = certChain;
+    }
+    return unwrapCheckedResponse(await this.pipeRequest(req));
+  }
+
+  async approvalDecide(
+    ticketId: string,
+    approve: boolean,
+    options: { approver?: string; certChain?: Record<string, unknown> } = {},
+  ): Promise<GuardResponse> {
+    const req: Record<string, unknown> = {
+      op: "approval_decide",
+      ticket_id: ticketId,
+      approve,
+    };
+    if (options.approver !== undefined) {
+      req.approver = options.approver;
+    }
+    if (options.certChain !== undefined) {
+      req.cert_chain = options.certChain;
+    }
+    return unwrapCheckedResponse(await this.pipeRequest(req));
+  }
+
+  async certRevokeList(certChain?: Record<string, unknown>): Promise<GuardResponse> {
+    const req: Record<string, unknown> = { op: "cert_revoke_list" };
+    if (certChain !== undefined) {
+      req.cert_chain = certChain;
+    }
+    return unwrapCheckedResponse(await this.pipeRequest(req));
+  }
+
+  async sendAuthenticated(
+    innerRequest: Record<string, unknown>,
+    certProof: CertProof | Record<string, unknown>,
+  ): Promise<GuardResponse> {
+    if (innerRequest.op === "authenticated") {
+      throw new WardlineError("nested Authenticated request wrapper is not allowed");
+    }
+    const req: Record<string, unknown> = {
+      op: "authenticated",
+      request: innerRequest,
+      cert_proof: certProof,
+    };
+    return unwrapCheckedResponse(await this.pipeRequest(req));
   }
 
   async fsRead(
@@ -527,4 +583,208 @@ export class WardlineClient {
 
     return sendOnce(0);
   }
+}
+
+export interface GuardedToolContext {
+  approvalTicketId?: string;
+}
+
+export interface GuardedToolOptions<TArgs = unknown> {
+  name: string;
+  description?: string;
+  certChain?: Record<string, unknown>;
+  checkGuardState?: boolean;
+  preflight?: (
+    client: WardlineClient,
+    args: TArgs,
+    ctx: GuardedToolContext,
+  ) => Promise<GuardResponse | void> | GuardResponse | void;
+  onApprovalRequired?: (
+    err: ApprovalRequiredError,
+    args: TArgs,
+  ) => Promise<string | null | undefined> | string | null | undefined;
+}
+
+export interface GuardedTool<TArgs = unknown, TResult = unknown> {
+  readonly name: string;
+  readonly description: string;
+  readonly wardlineGuarded: true;
+  execute(args: TArgs): Promise<TResult>;
+}
+
+async function enforceWithOptionalApproval<TArgs, TResult>(
+  args: TArgs,
+  invoke: (approvalTicketId?: string) => Promise<TResult>,
+  onApprovalRequired?: (
+    err: ApprovalRequiredError,
+    args: TArgs,
+  ) => Promise<string | null | undefined> | string | null | undefined,
+): Promise<TResult> {
+  try {
+    return await invoke(undefined);
+  } catch (err: unknown) {
+    if (err instanceof ApprovalRequiredError && onApprovalRequired) {
+      const ticket = await onApprovalRequired(err, args);
+      if (typeof ticket === "string" && ticket.trim().length > 0) {
+        return await invoke(ticket.trim());
+      }
+    }
+    throw err;
+  }
+}
+
+/**
+ * Wrap any tool handler with fail-closed Wardline enforcement (directly compatible
+ * with Vercel AI SDK, OpenAI Agents JS, and Anthropic JS tool definitions).
+ */
+export function wrapGuardedTool<TArgs, TResult>(
+  client: WardlineClient,
+  options: GuardedToolOptions<TArgs>,
+  handler: (args: TArgs, ctx: GuardedToolContext) => Promise<TResult> | TResult,
+): GuardedTool<TArgs, TResult> {
+  const description = options.description ?? `Wardline-guarded tool '${options.name}'.`;
+  const checkGuardState = options.checkGuardState ?? true;
+
+  return {
+    name: options.name,
+    description,
+    wardlineGuarded: true,
+    async execute(args: TArgs): Promise<TResult> {
+      return enforceWithOptionalApproval(
+        args,
+        async (approvalTicketId) => {
+          const ctx: GuardedToolContext = { approvalTicketId };
+          if (options.preflight) {
+            const resp = await options.preflight(client, args, ctx);
+            if (resp && typeof resp === "object" && "status" in resp) {
+              unwrapCheckedResponse(resp);
+            }
+          } else if (checkGuardState) {
+            const snap = await client.consoleSnapshot(options.certChain);
+            const payload = snap.payload as Record<string, unknown> | undefined;
+            if (payload && payload.panic_frozen === true) {
+              throw new DeniedError(
+                `guard panic_frozen: tool '${options.name}' blocked`,
+                "Resolve panic freeze before resuming agent tool execution.",
+              );
+            }
+          }
+          return await handler(args, ctx);
+        },
+        options.onApprovalRequired,
+      );
+    },
+  };
+}
+
+export interface WardlineToolMiddlewareDefaults {
+  workingDir?: string;
+  certChain?: Record<string, unknown>;
+  onApprovalRequired?: (
+    err: ApprovalRequiredError,
+    args: unknown,
+  ) => Promise<string | null | undefined> | string | null | undefined;
+}
+
+/**
+ * Create a reusable zero-dependency Wardline tool middleware factory for
+ * Vercel AI SDK / OpenAI / Anthropic JS tool handlers.
+ */
+export function createWardlineToolMiddleware(
+  client: WardlineClient,
+  defaults: WardlineToolMiddlewareDefaults = {},
+) {
+  return {
+    wrapTool<TArgs, TResult>(
+      options: GuardedToolOptions<TArgs>,
+      handler: (args: TArgs, ctx: GuardedToolContext) => Promise<TResult> | TResult,
+    ): GuardedTool<TArgs, TResult> {
+      return wrapGuardedTool(
+        client,
+        {
+          ...options,
+          certChain: options.certChain ?? defaults.certChain,
+          onApprovalRequired:
+            options.onApprovalRequired ??
+            (defaults.onApprovalRequired as GuardedToolOptions<TArgs>["onApprovalRequired"]),
+        },
+        handler,
+      );
+    },
+
+    wrapExec(
+      executable: string,
+      options: {
+        name?: string;
+        description?: string;
+        defaultArgs?: string[];
+        workingDir?: string;
+        envOverrides?: [string, string][];
+        certChain?: Record<string, unknown>;
+      } = {},
+    ): GuardedTool<string[] | undefined, GuardResponse> {
+      const name = options.name ?? `wardline_exec_${executable}`;
+      const description =
+        options.description ?? `Run '${executable}' inside Wardline kernel containment.`;
+      const baseArgs = options.defaultArgs ?? [];
+
+      return {
+        name,
+        description,
+        wardlineGuarded: true,
+        async execute(extraArgs: string[] = []): Promise<GuardResponse> {
+          return enforceWithOptionalApproval(
+            extraArgs,
+            (approvalTicketId) =>
+              client.runToolIpc(executable, [...baseArgs, ...extraArgs], {
+                workingDir: options.workingDir ?? defaults.workingDir,
+                envOverrides: options.envOverrides,
+                approvalTicketId,
+                certChain: options.certChain ?? defaults.certChain,
+              }),
+            defaults.onApprovalRequired,
+          );
+        },
+      };
+    },
+
+    wrapFetch(
+      method: string,
+      url: string,
+      options: {
+        name?: string;
+        description?: string;
+        headers?: [string, string][];
+        grantId?: string;
+        timeoutMs?: number;
+        certChain?: Record<string, unknown>;
+      } = {},
+    ): GuardedTool<string | Uint8Array | undefined, GuardResponse> {
+      const upperMethod = method.trim().toUpperCase();
+      const name = options.name ?? `wardline_fetch_${upperMethod.toLowerCase()}`;
+      const description =
+        options.description ?? `Perform a Wardline-brokered ${upperMethod} request to ${url}.`;
+
+      return {
+        name,
+        description,
+        wardlineGuarded: true,
+        async execute(body?: string | Uint8Array): Promise<GuardResponse> {
+          return enforceWithOptionalApproval(
+            body,
+            (approvalTicketId) =>
+              client.httpFetch(upperMethod, url, {
+                headers: options.headers,
+                body,
+                grantId: options.grantId,
+                timeoutMs: options.timeoutMs,
+                approvalTicketId,
+                certChain: options.certChain ?? defaults.certChain,
+              }),
+            defaults.onApprovalRequired,
+          );
+        },
+      };
+    },
+  };
 }

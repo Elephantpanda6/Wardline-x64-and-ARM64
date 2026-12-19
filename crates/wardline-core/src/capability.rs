@@ -30,6 +30,35 @@ impl NetMethod {
     pub const fn is_mutating(self) -> bool {
         !matches!(self, Self::Get | Self::Head)
     }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Head => "HEAD",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Patch => "PATCH",
+            Self::Delete => "DELETE",
+        }
+    }
+}
+
+impl std::str::FromStr for NetMethod {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "GET" => Ok(Self::Get),
+            "HEAD" => Ok(Self::Head),
+            "POST" => Ok(Self::Post),
+            "PUT" => Ok(Self::Put),
+            "PATCH" => Ok(Self::Patch),
+            "DELETE" => Ok(Self::Delete),
+            other => Err(CoreError::InvalidCapability(format!(
+                "unsupported HTTP method '{other}'"
+            ))),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -56,6 +85,138 @@ pub enum CapabilityScope {
     VaultGrant {
         grant_id: String,
     },
+    #[serde(alias = "operator:admin")]
+    OperatorAdmin,
+}
+
+impl std::fmt::Display for CapabilityScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::FsRead { root } => write!(f, "fs-read:{root}"),
+            Self::FsWrite { root } => write!(f, "fs-write:{root}"),
+            Self::FsDelete { root } => write!(f, "fs-delete:{root}"),
+            Self::Exec { binary } => write!(f, "exec:{binary}"),
+            Self::Net {
+                host_pattern,
+                path_prefix,
+                methods,
+            } => {
+                if methods.is_empty() {
+                    write!(f, "net:{host_pattern}:{path_prefix}")
+                } else {
+                    let joined = methods
+                        .iter()
+                        .copied()
+                        .map(NetMethod::as_str)
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    write!(f, "net:{joined}:{host_pattern}:{path_prefix}")
+                }
+            }
+            Self::VaultGrant { grant_id } => write!(f, "vault:{grant_id}"),
+            Self::OperatorAdmin => f.write_str("operator:admin"),
+        }
+    }
+}
+
+impl std::str::FromStr for CapabilityScope {
+    type Err = CoreError;
+
+    fn from_str(spec: &str) -> Result<Self, Self::Err> {
+        let trimmed = spec.trim();
+        if trimmed.eq_ignore_ascii_case("operator:admin")
+            || trimmed.eq_ignore_ascii_case("operator-admin")
+            || trimmed.eq_ignore_ascii_case("operator_admin")
+        {
+            return Ok(Self::OperatorAdmin);
+        }
+        if let Some(root) = trimmed.strip_prefix("fs-read:") {
+            if root.is_empty() {
+                return Err(CoreError::InvalidCapability("empty fs-read root".into()));
+            }
+            return Ok(Self::FsRead {
+                root: root.to_string(),
+            });
+        }
+        if let Some(root) = trimmed.strip_prefix("fs-write:") {
+            if root.is_empty() {
+                return Err(CoreError::InvalidCapability("empty fs-write root".into()));
+            }
+            return Ok(Self::FsWrite {
+                root: root.to_string(),
+            });
+        }
+        if let Some(root) = trimmed.strip_prefix("fs-delete:") {
+            if root.is_empty() {
+                return Err(CoreError::InvalidCapability("empty fs-delete root".into()));
+            }
+            return Ok(Self::FsDelete {
+                root: root.to_string(),
+            });
+        }
+        if let Some(binary) = trimmed.strip_prefix("exec:") {
+            if binary.is_empty() {
+                return Err(CoreError::InvalidCapability("empty exec binary".into()));
+            }
+            return Ok(Self::Exec {
+                binary: binary.to_string(),
+            });
+        }
+        if let Some(grant_id) = trimmed.strip_prefix("vault:") {
+            if grant_id.is_empty() {
+                return Err(CoreError::InvalidCapability("empty vault grant_id".into()));
+            }
+            return Ok(Self::VaultGrant {
+                grant_id: grant_id.to_string(),
+            });
+        }
+        if let Some(rest) = trimmed.strip_prefix("net:") {
+            if rest.is_empty() {
+                return Err(CoreError::InvalidCapability("empty net scope".into()));
+            }
+            if let Some((first, after)) = rest.split_once(':') {
+                if !first.contains('.')
+                    && !after.starts_with('/')
+                    && first
+                        .split(',')
+                        .all(|p| !p.trim().is_empty() && p.parse::<NetMethod>().is_ok())
+                {
+                    let methods = first
+                        .split(',')
+                        .map(str::parse::<NetMethod>)
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let (host_pattern, path_prefix) = match after.split_once(':') {
+                        Some((h, p)) => (h.to_string(), p.to_string()),
+                        None => (after.to_string(), "/".to_string()),
+                    };
+                    if host_pattern.is_empty() {
+                        return Err(CoreError::InvalidCapability("empty net host".into()));
+                    }
+                    return Ok(Self::Net {
+                        host_pattern,
+                        path_prefix,
+                        methods,
+                    });
+                }
+                if first.is_empty() {
+                    return Err(CoreError::InvalidCapability("empty net host".into()));
+                }
+                return Ok(Self::Net {
+                    host_pattern: first.to_string(),
+                    path_prefix: after.to_string(),
+                    methods: Vec::new(),
+                });
+            }
+            return Ok(Self::Net {
+                host_pattern: rest.to_string(),
+                path_prefix: "/".to_string(),
+                methods: Vec::new(),
+            });
+        }
+        Err(CoreError::InvalidCapability(format!(
+            "invalid capability scope '{trimmed}'; expected fs-read:..., fs-write:..., fs-delete:..., exec:..., net:..., vault:..., or operator:admin"
+        )))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,5 +390,27 @@ mod tests {
         assert!(parse_canonical_destination("https://api.github.com/repos/%2e%2e/admin").is_err());
         assert!(parse_canonical_destination("https://api.github.com/repos/\t.\t.\t/user").is_err());
         assert!(parse_canonical_destination("https://api.github.com:0/repos").is_err());
+    }
+
+    #[test]
+    fn operator_admin_scope_display_and_parse() {
+        assert_eq!(CapabilityScope::OperatorAdmin.to_string(), "operator:admin");
+        assert_eq!(
+            "operator:admin".parse::<CapabilityScope>().unwrap(),
+            CapabilityScope::OperatorAdmin
+        );
+        assert_eq!(
+            "operator_admin".parse::<CapabilityScope>().unwrap(),
+            CapabilityScope::OperatorAdmin
+        );
+        assert_eq!(
+            "operator-admin".parse::<CapabilityScope>().unwrap(),
+            CapabilityScope::OperatorAdmin
+        );
+        assert_eq!(
+            "fs-read:.".parse::<CapabilityScope>().unwrap(),
+            CapabilityScope::FsRead { root: ".".into() }
+        );
+        assert!("unknown:scope".parse::<CapabilityScope>().is_err());
     }
 }

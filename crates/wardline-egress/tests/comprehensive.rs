@@ -327,6 +327,9 @@ fn decode_chunked_body_rejects_malformed_hex_and_sign_prefixes() {
     for bad in [
         &b"+4\r\ntest\r\n0\r\n\r\n"[..],
         &b"-4\r\ntest\r\n0\r\n\r\n"[..],
+        &b" 4\r\ntest\r\n0\r\n\r\n"[..],
+        &b"4\rfoo\r\n0\r\n\r\n"[..],
+        &b"4\r\ntest\r\n0\r\n\r\nsmuggled"[..],
         &b"ZZ\r\ntest\r\n0\r\n\r\n"[..],
         &b"\r\ntest\r\n0\r\n\r\n"[..],
         &b"FFFFFFFFFFFFFFFFFFFFFFFF\r\n\r\n"[..],
@@ -364,6 +367,9 @@ fn validate_response_encoding_rejects_compressed_and_stacked_or_duplicate_encodi
         &b"HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\nContent-Length: 2\r\n\r\n"[..],
         &b"HTTP/1.1 200 OK\r\nContent-Encoding: identity, gzip\r\nContent-Length: 2\r\n\r\n"[..],
         &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n"[..],
+        &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: identity, chunked\r\n\r\n"[..],
+        &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, identity\r\n\r\n"[..],
+        &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: identity\r\n\r\n"[..],
         &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\n\r\n"[..],
         &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: \r\n\r\n"[..],
     ] {
@@ -385,10 +391,6 @@ fn validate_response_encoding_accepts_identity_and_single_chunked() {
         parse_and_validate_headers(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
             .expect("single chunked")
     );
-    assert!(parse_and_validate_headers(
-        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: identity, chunked\r\n\r\n"
-    )
-    .expect("identity then chunked"));
 }
 
 // =========================================================================

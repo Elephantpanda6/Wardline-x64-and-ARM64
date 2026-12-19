@@ -360,6 +360,163 @@ fn canonicalize_path_or_ancestor_for_rule(path: &Path) -> Option<PathBuf> {
     }
 }
 
+fn strip_path_prefix_components(target_norm: &str, base_norm: &str) -> Option<PathBuf> {
+    if !is_host_prefix_match(target_norm, base_norm) {
+        return None;
+    }
+    let target_segs: Vec<&str> = target_norm
+        .split(['\\', '/'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    let base_segs: Vec<&str> = base_norm
+        .split(['\\', '/'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    if target_segs.len() < base_segs.len() {
+        return None;
+    }
+    let case_insensitive = cfg!(any(windows, target_os = "macos"));
+    for (t, b) in target_segs.iter().zip(base_segs.iter()) {
+        let eq = if case_insensitive {
+            t.eq_ignore_ascii_case(b)
+        } else {
+            t == b
+        };
+        if !eq {
+            return None;
+        }
+    }
+    let mut rel = PathBuf::new();
+    for seg in &target_segs[base_segs.len()..] {
+        rel.push(seg);
+    }
+    Some(rel)
+}
+
+fn normalized_dir_variants(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(lex) = normalize_host_lexical_path(&dir.to_string_lossy()) {
+        out.push(lex);
+    }
+    if let Ok(final_p) = os_broker::resolve_existing_final_path(dir) {
+        if let Ok(norm) = normalize_host_lexical_path(&final_p) {
+            if !out.contains(&norm) {
+                out.push(norm);
+            }
+        }
+    }
+    if let Ok(canon_p) = canonicalize_existing_path_no_follow(dir) {
+        if let Ok(norm) = normalize_host_lexical_path(&canon_p.to_string_lossy()) {
+            if !out.contains(&norm) {
+                out.push(norm);
+            }
+        }
+    }
+    out
+}
+
+fn reconstruct_host_targets(
+    canonical_target: &str,
+    shadow_base_dir: &Path,
+    orig_host_base_dir: &Path,
+) -> Vec<String> {
+    let Ok(target_norm) = normalize_host_lexical_path(canonical_target) else {
+        return Vec::new();
+    };
+    let shadow_variants = normalized_dir_variants(shadow_base_dir);
+    let Some(rel) = shadow_variants
+        .iter()
+        .find_map(|s_base| strip_path_prefix_components(&target_norm, s_base))
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for orig_base in normalized_dir_variants(orig_host_base_dir) {
+        let joined = if rel.as_os_str().is_empty() {
+            PathBuf::from(&orig_base)
+        } else {
+            Path::new(&orig_base).join(&rel)
+        };
+        if let Ok(norm) = normalize_host_lexical_path(&joined.to_string_lossy()) {
+            if !out.contains(&norm) {
+                out.push(norm);
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn find_matching_fs_approval_rule<'a>(
+    policy: &'a CompiledPolicy,
+    anchor_bases: &[&Path],
+    candidate_targets: &[String],
+    include_delete: bool,
+) -> Option<&'a wardline_policy::ApprovalRule> {
+    let action_matches = |action: &str| -> bool {
+        let a = action.trim();
+        a == "*"
+            || a.eq_ignore_ascii_case("fs_write")
+            || a.eq_ignore_ascii_case("fs.write")
+            || (include_delete
+                && (a.eq_ignore_ascii_case("fs_delete") || a.eq_ignore_ascii_case("fs.delete")))
+    };
+
+    policy.manifest.approvals.require_for.iter().find(|r| {
+        if !action_matches(&r.action) {
+            return false;
+        }
+        if r.paths.is_empty() {
+            return true;
+        }
+        r.paths.iter().any(|p| {
+            let norm_p = normalize_host_lexical_path(p).unwrap_or_else(|_| p.clone());
+            let mut anchored_patterns = Vec::new();
+            if Path::new(p).is_absolute() {
+                if let Some(cp) = canonicalize_path_or_ancestor_for_rule(Path::new(p)) {
+                    if let Ok(norm_cp) = normalize_host_lexical_path(&cp.to_string_lossy()) {
+                        anchored_patterns.push(norm_cp);
+                    }
+                }
+            } else {
+                for &anchor_base in anchor_bases {
+                    if let Ok(a) =
+                        normalize_host_lexical_path(&anchor_base.join(p).to_string_lossy())
+                    {
+                        if !anchored_patterns.contains(&a) {
+                            anchored_patterns.push(a);
+                        }
+                    }
+                    if let Ok(fb) = os_broker::resolve_existing_final_path(anchor_base) {
+                        if let Ok(a) =
+                            normalize_host_lexical_path(&Path::new(&fb).join(p).to_string_lossy())
+                        {
+                            if !anchored_patterns.contains(&a) {
+                                anchored_patterns.push(a);
+                            }
+                        }
+                    }
+                    if let Ok(cb) = canonicalize_existing_path_no_follow(anchor_base) {
+                        if let Ok(a) = normalize_host_lexical_path(&cb.join(p).to_string_lossy()) {
+                            if !anchored_patterns.contains(&a) {
+                                anchored_patterns.push(a);
+                            }
+                        }
+                    }
+                }
+            }
+
+            candidate_targets.iter().any(|target| {
+                path_matches_glob(target, p)
+                    || is_host_prefix_match(target, &norm_p)
+                    || path_matches_glob(target, &norm_p)
+                    || anchored_patterns
+                        .iter()
+                        .any(|a| is_host_prefix_match(target, a) || path_matches_glob(target, a))
+            })
+        })
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn broker_write(
     policy: &CompiledPolicy,
@@ -371,9 +528,10 @@ pub fn broker_write(
     append: bool,
     now_unix: u64,
 ) -> Result<BrokerWriteResult, BrokerError> {
-    broker_write_with_provenance(
+    broker_write_with_host_base(
         policy,
         base_dir,
+        None,
         approvals,
         approval_ticket_id,
         raw_path,
@@ -389,6 +547,35 @@ pub fn broker_write(
 pub fn broker_write_with_provenance(
     policy: &CompiledPolicy,
     base_dir: &Path,
+    approvals: Option<&ApprovalStore>,
+    approval_ticket_id: Option<Uuid>,
+    raw_path: &str,
+    content: &[u8],
+    append: bool,
+    now_unix: u64,
+    provenance_digest_bytes: Option<&[u8]>,
+    require_approval_for_taint: bool,
+) -> Result<BrokerWriteResult, BrokerError> {
+    broker_write_with_host_base(
+        policy,
+        base_dir,
+        None,
+        approvals,
+        approval_ticket_id,
+        raw_path,
+        content,
+        append,
+        now_unix,
+        provenance_digest_bytes,
+        require_approval_for_taint,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn broker_write_with_host_base(
+    policy: &CompiledPolicy,
+    base_dir: &Path,
+    original_host_base_dir: Option<&Path>,
     approvals: Option<&ApprovalStore>,
     approval_ticket_id: Option<Uuid>,
     raw_path: &str,
@@ -474,6 +661,16 @@ pub fn broker_write_with_provenance(
     let synthetic_action = ActionRequest::FsWrite {
         path: canonical_target.clone(),
     };
+    let mut approval_candidate_targets = vec![canonical_target.clone()];
+    let mut approval_anchor_bases: Vec<&Path> = vec![base_dir];
+    if let Some(orig_base) = original_host_base_dir {
+        approval_anchor_bases.push(orig_base);
+        for host_target in reconstruct_host_targets(&canonical_target, base_dir, orig_base) {
+            if !approval_candidate_targets.contains(&host_target) {
+                approval_candidate_targets.push(host_target);
+            }
+        }
+    }
     let decision = if require_approval_for_taint {
         Decision::RequireApproval {
             reason: "session tainted by untrusted provenance; explicit approval required for write"
@@ -485,58 +682,12 @@ pub fn broker_write_with_provenance(
             reason: "manifest requires explicit approval for filesystem writes".into(),
             scope_key: format!("fs_write:{}", canonical_target.to_ascii_lowercase()),
         }
-    } else if let Some(rule) = policy.manifest.approvals.require_for.iter().find(|r| {
-        (r.action.eq_ignore_ascii_case("fs_write") || r.action.eq_ignore_ascii_case("fs.write"))
-            && (r.paths.is_empty()
-                || r.paths.iter().any(|p| {
-                    if path_matches_glob(&canonical_target, p) {
-                        return true;
-                    }
-                    let norm_p = normalize_host_lexical_path(p).unwrap_or_else(|_| p.clone());
-                    let matches_direct = is_host_prefix_match(&canonical_target, &norm_p);
-                    let matches_rel =
-                        normalize_host_lexical_path(&base_dir.join(p).to_string_lossy())
-                            .map(|a| {
-                                is_host_prefix_match(&canonical_target, &a)
-                                    || path_matches_glob(&canonical_target, &a)
-                            })
-                            .unwrap_or(false);
-                    let matches_final_base = os_broker::resolve_existing_final_path(base_dir)
-                        .ok()
-                        .and_then(|fb| {
-                            normalize_host_lexical_path(&Path::new(&fb).join(p).to_string_lossy())
-                                .ok()
-                        })
-                        .map(|a| {
-                            is_host_prefix_match(&canonical_target, &a)
-                                || path_matches_glob(&canonical_target, &a)
-                        })
-                        .unwrap_or(false);
-                    let matches_canon_base = canonicalize_existing_path_no_follow(base_dir)
-                        .ok()
-                        .and_then(|cb| {
-                            normalize_host_lexical_path(&cb.join(p).to_string_lossy()).ok()
-                        })
-                        .map(|a| {
-                            is_host_prefix_match(&canonical_target, &a)
-                                || path_matches_glob(&canonical_target, &a)
-                        })
-                        .unwrap_or(false);
-                    let matches_canon_abs = Path::new(p).is_absolute()
-                        && canonicalize_path_or_ancestor_for_rule(Path::new(p))
-                            .and_then(|cp| normalize_host_lexical_path(&cp.to_string_lossy()).ok())
-                            .map(|a| {
-                                is_host_prefix_match(&canonical_target, &a)
-                                    || path_matches_glob(&canonical_target, &a)
-                            })
-                            .unwrap_or(false);
-                    matches_direct
-                        || matches_rel
-                        || matches_final_base
-                        || matches_canon_base
-                        || matches_canon_abs
-                }))
-    }) {
+    } else if let Some(rule) = find_matching_fs_approval_rule(
+        policy,
+        &approval_anchor_bases,
+        &approval_candidate_targets,
+        false,
+    ) {
         Decision::RequireApproval {
             reason: rule.reason.clone().unwrap_or_else(|| {
                 "policy approval rule requires approval for filesystem write".into()

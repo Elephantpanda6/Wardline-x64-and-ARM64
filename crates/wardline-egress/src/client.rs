@@ -17,8 +17,9 @@ use wardline_policy::{
 use wardline_vault::{SecretBytes, StreamingScrubber, VaultStore};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::budgets::{BudgetStore, GLOBAL_BUDGET_KEY};
+use crate::budgets::{BudgetStore, InFlightBudgetGuard, GLOBAL_BUDGET_KEY};
 use crate::ssrf::{resolve_and_pin_addresses, validate_ip_addr};
+use crate::stream::IncrementalChunkedDecoder;
 use crate::EgressError;
 
 #[derive(Debug, Clone)]
@@ -77,9 +78,6 @@ impl Write for TransportStream {
         }
     }
 }
-
-trait ReadWrite: Read + Write {}
-impl<T: Read + Write> ReadWrite for T {}
 
 fn unix_now_secs() -> u64 {
     SystemTime::now()
@@ -156,6 +154,29 @@ fn validate_grant_scope(
             "credential secret must not be empty".into(),
         ));
     }
+    if !is_valid_http_header_name(&grant.header_name) {
+        return Err(EgressError::CredentialError(
+            "credential grant header_name is not a valid HTTP header token".into(),
+        ));
+    }
+    if grant
+        .value_prefix
+        .bytes()
+        .any(|b| matches!(b, b'\0' | b'\r' | b'\n'))
+    {
+        return Err(EgressError::CredentialError(
+            "credential grant value_prefix contains forbidden control or CRLF bytes".into(),
+        ));
+    }
+    if secret
+        .as_bytes()
+        .iter()
+        .any(|&b| matches!(b, b'\0' | b'\r' | b'\n'))
+    {
+        return Err(EgressError::CredentialError(
+            "credential secret contains forbidden control or CRLF bytes".into(),
+        ));
+    }
     if let Some(exp) = grant.expires_at_unix {
         if now_unix > exp {
             return Err(EgressError::CredentialError(format!(
@@ -203,7 +224,7 @@ pub(crate) fn is_valid_http_header_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 
-fn is_explicit_loopback_host(host: &str) -> bool {
+pub(crate) fn is_explicit_loopback_host(host: &str) -> bool {
     let clean = host
         .trim()
         .trim_start_matches('[')
@@ -238,6 +259,10 @@ pub(crate) fn resolve_and_pin_with_test_loopback(
     Ok(addrs)
 }
 
+pub(crate) fn trim_http_ows(s: &str) -> &str {
+    s.trim_matches([' ', '\t'])
+}
+
 pub(crate) fn parse_content_length_strict(
     headers: &[httparse::Header<'_>],
 ) -> Result<Option<u64>, EgressError> {
@@ -249,14 +274,14 @@ pub(crate) fn parse_content_length_strict(
         let raw = std::str::from_utf8(h.value).map_err(|_| {
             EgressError::Transport("non-UTF8 Content-Length header rejected".into())
         })?;
-        for part in raw.split(',').map(str::trim) {
+        for part in raw.split(',').map(trim_http_ows) {
             if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(EgressError::Transport(format!(
-                    "invalid Content-Length value '{part}' rejected"
-                )));
+                return Err(EgressError::Transport(
+                    "invalid upstream Content-Length header".into(),
+                ));
             }
             let len = part.parse::<u64>().map_err(|_| {
-                EgressError::Transport(format!("Content-Length overflow '{part}' rejected"))
+                EgressError::Transport("upstream Content-Length header overflow".into())
             })?;
             if let Some(prev) = parsed_len {
                 if prev != len {
@@ -273,58 +298,14 @@ pub(crate) fn parse_content_length_strict(
 }
 
 pub fn decode_chunked_body(raw: &[u8]) -> Result<Zeroizing<Vec<u8>>, EgressError> {
-    let mut out = Zeroizing::new(Vec::with_capacity(raw.len()));
-    let mut pos = 0usize;
-    loop {
-        let rest = &raw[pos..];
-        let Some(rel_crlf) = rest.windows(2).position(|w| w == b"\r\n") else {
-            return Err(EgressError::Transport(
-                "malformed chunked HTTP body: missing chunk size CRLF".into(),
-            ));
-        };
-        let size_line = std::str::from_utf8(&rest[..rel_crlf])
-            .map_err(|_| EgressError::Transport("non-UTF8 chunked size line".into()))?;
-        let size_hex = size_line.split(';').next().unwrap_or("").trim();
-        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(EgressError::Transport(format!(
-                "invalid HTTP chunk size '{size_hex}'"
-            )));
-        }
-        let chunk_len = usize::from_str_radix(size_hex, 16)
-            .map_err(|_| EgressError::Transport(format!("invalid HTTP chunk size '{size_hex}'")))?;
-        pos += rel_crlf + 2;
-        if chunk_len == 0 {
-            // Verify clean trailer termination (empty trailers => immediate `\r\n`,
-            // or non-empty trailer lines terminated by `\r\n\r\n`).
-            let trailer = &raw[pos..];
-            if trailer == b"\r\n" {
-                break;
-            }
-            if trailer.ends_with(b"\r\n\r\n") {
-                break;
-            }
-            return Err(EgressError::Transport(
-                "malformed chunked HTTP body: missing terminating CRLF after final chunk".into(),
-            ));
-        }
-        let data_end = pos
-            .checked_add(chunk_len)
-            .ok_or_else(|| EgressError::Transport("HTTP chunk size overflow".into()))?;
-        if data_end > raw.len() {
-            return Err(EgressError::Transport(
-                "truncated HTTP chunked response body".into(),
-            ));
-        }
-        out.extend_from_slice(&raw[pos..data_end]);
-        pos = data_end;
-        if raw.get(pos..pos + 2) != Some(b"\r\n") {
-            return Err(EgressError::Transport(
-                "malformed chunked HTTP body: missing CRLF after chunk".into(),
-            ));
-        }
-        pos += 2;
+    let mut decoder = IncrementalChunkedDecoder::new();
+    let decoded = Zeroizing::new(decoder.push(raw)?);
+    if !decoder.is_done() {
+        return Err(EgressError::Transport(
+            "truncated HTTP chunked response body".into(),
+        ));
     }
-    Ok(out)
+    Ok(decoded)
 }
 
 pub fn validate_response_encoding_headers(
@@ -343,7 +324,7 @@ pub fn validate_response_encoding_headers(
                     "compressed upstream Content-Encoding rejected by zero-trust scrubber".into(),
                 )
             })?;
-            for token in val.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+            for token in val.split(',').map(trim_http_ows).filter(|t| !t.is_empty()) {
                 if !token.eq_ignore_ascii_case("identity") {
                     return Err(EgressError::Transport(
                         "compressed upstream Content-Encoding rejected by zero-trust scrubber"
@@ -358,7 +339,7 @@ pub fn validate_response_encoding_headers(
             })?;
             let tokens: Vec<&str> = val
                 .split(',')
-                .map(str::trim)
+                .map(trim_http_ows)
                 .filter(|t| !t.is_empty())
                 .collect();
             if tokens.is_empty() {
@@ -369,10 +350,10 @@ pub fn validate_response_encoding_headers(
             for token in tokens {
                 if token.eq_ignore_ascii_case("chunked") {
                     chunked_count += 1;
-                } else if !token.eq_ignore_ascii_case("identity") {
-                    return Err(EgressError::Transport(format!(
-                        "unsupported or stacked Transfer-Encoding '{token}' rejected"
-                    )));
+                } else {
+                    return Err(EgressError::Transport(
+                        "unsupported upstream Transfer-Encoding".into(),
+                    ));
                 }
             }
         }
@@ -388,8 +369,50 @@ pub fn validate_response_encoding_headers(
             "duplicate chunked Transfer-Encoding rejected".into(),
         ));
     }
+    if has_transfer_encoding && chunked_count != 1 {
+        return Err(EgressError::Transport(
+            "unsupported upstream Transfer-Encoding".into(),
+        ));
+    }
 
     Ok(chunked_count == 1)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_cert_request_bytes(
+    budgets: Option<&BudgetStore>,
+    budget_key: &str,
+    host_max_bytes: Option<u64>,
+    global_max_bytes: Option<u64>,
+    cert_budgets: &[(String, u64)],
+    total_read: u64,
+    budget_tripped: bool,
+    live_cap: u64,
+) -> Result<(), EgressError> {
+    if let Some(b_store) = budgets {
+        let host_rec = b_store.record_received_bytes(budget_key, total_read, host_max_bytes);
+        let global_rec = if global_max_bytes.is_some() {
+            b_store.record_received_bytes(GLOBAL_BUDGET_KEY, total_read, global_max_bytes)
+        } else {
+            Ok(())
+        };
+        let mut cert_rec: Result<(), EgressError> = Ok(());
+        for (ckey, cmax) in cert_budgets {
+            let r = b_store.record_received_bytes(ckey, total_read, Some(*cmax));
+            if cert_rec.is_ok() && r.is_err() {
+                cert_rec = r;
+            }
+        }
+        if budget_tripped {
+            return Err(EgressError::ByteBudgetExceeded(live_cap));
+        }
+        host_rec?;
+        global_rec?;
+        cert_rec?;
+    } else if budget_tripped {
+        return Err(EgressError::ByteBudgetExceeded(live_cap));
+    }
+    Ok(())
 }
 
 pub fn execute_egress_request(
@@ -613,6 +636,16 @@ pub fn execute_egress_with_cert_budgets(
             b_store.check_and_reserve_request(ckey, outgoing_bytes, Some(*cmax), None)?;
         }
     } else {
+        if let Some(hmax) = host_max_bytes {
+            if outgoing_bytes > hmax {
+                return Err(EgressError::ByteBudgetExceeded(hmax));
+            }
+        }
+        if let Some(gmax) = global_max_bytes {
+            if outgoing_bytes > gmax {
+                return Err(EgressError::ByteBudgetExceeded(gmax));
+            }
+        }
         for (_, cmax) in cert_budgets {
             if outgoing_bytes > *cmax {
                 return Err(EgressError::ByteBudgetExceeded(*cmax));
@@ -649,6 +682,7 @@ pub fn execute_egress_with_cert_budgets(
         req.timeout_ms.clamp(500, max_ms)
     };
     let timeout = Duration::from_millis(eff_ms);
+    let deadline = Instant::now() + timeout;
     let connect_ms = policy
         .manifest
         .network
@@ -657,16 +691,16 @@ pub fn execute_egress_with_cert_budgets(
         .min(eff_ms);
     let connect_timeout = Duration::from_millis(connect_ms);
     let tcp = connect_pinned(&addrs, connect_timeout, timeout)?;
-    let mut stream: Box<dyn ReadWrite> = if scheme == "https" {
+    let mut stream = if scheme == "https" {
         let tls_cfg = shared_tls_client_config()?;
         let server_name = ServerName::try_from(host.clone()).map_err(|_| {
             EgressError::BlockedDestination(format!("invalid TLS ServerName '{host}'"))
         })?;
         let conn = ClientConnection::new(tls_cfg, server_name)
             .map_err(|e| EgressError::Transport(format!("TLS client init failed: {e}")))?;
-        Box::new(StreamOwned::new(conn, tcp))
+        TransportStream::Tls(Box::new(StreamOwned::new(conn, tcp)))
     } else {
-        Box::new(tcp)
+        TransportStream::Plain(tcp)
     };
 
     let mut wire = Zeroizing::new(Vec::with_capacity(512 + req.body.len()));
@@ -713,7 +747,8 @@ pub fn execute_egress_with_cert_budgets(
 
     // Clamp live socket read budget to the tightest active cap so over-budget responses abort
     // mid-stream rather than buffering unbounded memory.
-    let mut live_cap = policy.manifest.credentials.max_bytes_per_request.max(4096);
+    let max_scrubbed_bytes = policy.manifest.credentials.max_bytes_per_request.max(4096);
+    let mut live_cap = max_scrubbed_bytes;
     if let Some(cap) = cert_budget_bytes {
         let rem_cert = cap.saturating_sub(outgoing_bytes);
         live_cap = live_cap.min(rem_cert);
@@ -731,25 +766,83 @@ pub fn execute_egress_with_cert_budgets(
             }
         }
     } else {
+        if let Some(hmax) = host_max_bytes {
+            live_cap = live_cap.min(hmax.saturating_sub(outgoing_bytes));
+        }
+        if let Some(gmax) = global_max_bytes {
+            live_cap = live_cap.min(gmax.saturating_sub(outgoing_bytes));
+        }
         for (_, cmax) in cert_budgets {
             let rem_c = cmax.saturating_sub(outgoing_bytes);
             live_cap = live_cap.min(rem_c);
         }
     }
 
+    let mut budget_candidates: Vec<(&str, Option<u64>)> =
+        Vec::with_capacity(2 + cert_budgets.len());
+    budget_candidates.push((budget_key.as_str(), host_max_bytes));
+    budget_candidates.push((GLOBAL_BUDGET_KEY, global_max_bytes));
+    for (ckey, cmax) in cert_budgets {
+        budget_candidates.push((ckey.as_str(), Some(*cmax)));
+    }
+    let mut in_flight = InFlightBudgetGuard::new(budgets, &budget_candidates);
+
     let mut raw_resp = Zeroizing::new(Vec::new());
     let mut chunk = Zeroizing::new([0u8; 8192]);
     let mut total_read: u64 = 0;
     let mut budget_tripped = false;
     loop {
-        let n = stream
-            .read(&mut chunk[..])
-            .map_err(|e| EgressError::Transport(e.to_string()))?;
+        let now = Instant::now();
+        if now >= deadline {
+            chunk.zeroize();
+            if total_read > 0 {
+                let _ = record_cert_request_bytes(
+                    budgets,
+                    &budget_key,
+                    host_max_bytes,
+                    global_max_bytes,
+                    cert_budgets,
+                    total_read,
+                    false,
+                    live_cap,
+                );
+            }
+            in_flight.release_all();
+            return Err(EgressError::Transport(
+                "upstream HTTP response timed out".into(),
+            ));
+        }
+        let _ = stream.set_read_timeout(Some(
+            deadline
+                .saturating_duration_since(now)
+                .max(Duration::from_millis(1)),
+        ));
+        let n = match stream.read(&mut chunk[..]) {
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => {
+                chunk.zeroize();
+                if total_read > 0 {
+                    let _ = record_cert_request_bytes(
+                        budgets,
+                        &budget_key,
+                        host_max_bytes,
+                        global_max_bytes,
+                        cert_budgets,
+                        total_read,
+                        false,
+                        live_cap,
+                    );
+                }
+                in_flight.release_all();
+                return Err(EgressError::Transport(e.to_string()));
+            }
+        };
         if n == 0 {
             break;
         }
         total_read = total_read.saturating_add(n as u64);
-        if total_read > live_cap {
+        if total_read > live_cap || in_flight.consume(n as u64).is_err() {
             budget_tripped = true;
             break;
         }
@@ -757,29 +850,18 @@ pub fn execute_egress_with_cert_budgets(
     }
     chunk.zeroize();
 
-    if let Some(b_store) = budgets {
-        let host_rec = b_store.record_received_bytes(&budget_key, total_read, host_max_bytes);
-        let global_rec = if global_max_bytes.is_some() {
-            b_store.record_received_bytes(GLOBAL_BUDGET_KEY, total_read, global_max_bytes)
-        } else {
-            Ok(())
-        };
-        let mut cert_rec: Result<(), EgressError> = Ok(());
-        for (ckey, cmax) in cert_budgets {
-            let r = b_store.record_received_bytes(ckey, total_read, Some(*cmax));
-            if cert_rec.is_ok() && r.is_err() {
-                cert_rec = r;
-            }
-        }
-        if budget_tripped {
-            return Err(EgressError::ByteBudgetExceeded(live_cap));
-        }
-        host_rec?;
-        global_rec?;
-        cert_rec?;
-    } else if budget_tripped {
-        return Err(EgressError::ByteBudgetExceeded(live_cap));
-    }
+    let rec_res = record_cert_request_bytes(
+        budgets,
+        &budget_key,
+        host_max_bytes,
+        global_max_bytes,
+        cert_budgets,
+        total_read,
+        budget_tripped,
+        live_cap,
+    );
+    in_flight.release_all();
+    rec_res?;
 
     let mut hdr_buf = [httparse::EMPTY_HEADER; 256];
     let mut parsed_resp = httparse::Response::new(&mut hdr_buf);
@@ -796,6 +878,7 @@ pub fn execute_egress_with_cert_budgets(
     };
     let status_code = parsed_resp.code.unwrap_or(502);
     let is_chunked = validate_response_encoding_headers(parsed_resp.headers)?;
+    let content_length = parse_content_length_strict(parsed_resp.headers)?;
 
     let mut scrubber = StreamingScrubber::from_secret_bytes(scrub_pairs);
     let mut clean_headers = Vec::new();
@@ -815,20 +898,48 @@ pub fn execute_egress_with_cert_budgets(
     let expect_body =
         req.method != NetMethod::Head && !matches!(status_code, 100..=199 | 204 | 304);
     let decoded_body: Zeroizing<Vec<u8>>;
-    let body_slice: &[u8] = if is_chunked && expect_body && !body_raw.is_empty() {
+    let body_slice: &[u8] = if !expect_body {
+        if !body_raw.is_empty() {
+            return Err(EgressError::Transport(
+                "unexpected response body on bodyless HTTP response".into(),
+            ));
+        }
+        &[]
+    } else if is_chunked {
         decoded_body = decode_chunked_body(body_raw)?;
         decoded_body.as_slice()
     } else {
+        if let Some(cl) = content_length {
+            let actual = body_raw.len() as u64;
+            if actual < cl {
+                return Err(EgressError::Transport(
+                    "truncated upstream HTTP response body before Content-Length".into(),
+                ));
+            }
+            if actual > cl {
+                return Err(EgressError::Transport(
+                    "unexpected trailing bytes after upstream Content-Length".into(),
+                ));
+            }
+        }
         body_raw
     };
     let body_len = body_slice.len() as u64;
-    let mut scrubbed_body = Zeroizing::new(Vec::with_capacity(body_slice.len()));
+    let mut scrubbed_body = Zeroizing::new(Vec::with_capacity(body_slice.len().min(64 * 1024)));
     for slice in body_slice.chunks(4096) {
         let mut out_chunk = scrubber.push_chunk(slice);
+        if (scrubbed_body.len().saturating_add(out_chunk.len()) as u64) > max_scrubbed_bytes {
+            out_chunk.zeroize();
+            return Err(EgressError::ResponseTooLarge(max_scrubbed_bytes));
+        }
         scrubbed_body.extend_from_slice(&out_chunk);
         out_chunk.zeroize();
     }
     let mut tail_chunk = scrubber.finish();
+    if (scrubbed_body.len().saturating_add(tail_chunk.len()) as u64) > max_scrubbed_bytes {
+        tail_chunk.zeroize();
+        return Err(EgressError::ResponseTooLarge(max_scrubbed_bytes));
+    }
     scrubbed_body.extend_from_slice(&tail_chunk);
     tail_chunk.zeroize();
 
@@ -1081,6 +1192,17 @@ impl EgressClient {
                     global_max_reqs,
                 )?;
             }
+        } else {
+            if let Some(hmax) = host_max_bytes {
+                if outgoing_bytes > hmax {
+                    return Err(EgressError::ByteBudgetExceeded(hmax));
+                }
+            }
+            if let Some(gmax) = global_max_bytes {
+                if outgoing_bytes > gmax {
+                    return Err(EgressError::ByteBudgetExceeded(gmax));
+                }
+            }
         }
 
         let mut injected_header: Option<(String, SecretBytes)> = None;
@@ -1204,6 +1326,13 @@ impl EgressClient {
             if let Some(rem_g) = b_store.remaining_bytes(GLOBAL_BUDGET_KEY, global_max_bytes)? {
                 live_cap = live_cap.min(rem_g);
             }
+        } else {
+            if let Some(hmax) = host_max_bytes {
+                live_cap = live_cap.min(hmax.saturating_sub(outgoing_bytes));
+            }
+            if let Some(gmax) = global_max_bytes {
+                live_cap = live_cap.min(gmax.saturating_sub(outgoing_bytes));
+            }
         }
 
         Ok(OpenedUpstream {
@@ -1250,6 +1379,13 @@ impl EgressClient {
     /// vault secret injection, and response secret scrubbing.
     pub fn execute(&self, req: &EgressRequest) -> Result<EgressResponse, EgressError> {
         let mut opened = self.open_upstream(req, false)?;
+        let mut in_flight = InFlightBudgetGuard::new(
+            self.budgets(),
+            &[
+                (opened.budget_key.as_str(), opened.host_max_bytes),
+                (GLOBAL_BUDGET_KEY, opened.global_max_bytes),
+            ],
+        );
 
         let mut raw_resp = Zeroizing::new(Vec::new());
         let mut chunk = Zeroizing::new([0u8; 8192]);
@@ -1259,6 +1395,17 @@ impl EgressClient {
             let now = Instant::now();
             if now >= opened.deadline {
                 chunk.zeroize();
+                if total_read > 0 {
+                    let _ = self.record_stream_bytes(
+                        &opened.budget_key,
+                        opened.host_max_bytes,
+                        opened.global_max_bytes,
+                        total_read,
+                        false,
+                        opened.live_cap,
+                    );
+                }
+                in_flight.release_all();
                 return Err(EgressError::Transport(
                     "upstream HTTP response timed out".into(),
                 ));
@@ -1271,6 +1418,17 @@ impl EgressClient {
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) => {
                     chunk.zeroize();
+                    if total_read > 0 {
+                        let _ = self.record_stream_bytes(
+                            &opened.budget_key,
+                            opened.host_max_bytes,
+                            opened.global_max_bytes,
+                            total_read,
+                            false,
+                            opened.live_cap,
+                        );
+                    }
+                    in_flight.release_all();
                     return Err(EgressError::Transport(e.to_string()));
                 }
             };
@@ -1278,7 +1436,7 @@ impl EgressClient {
                 break;
             }
             total_read = total_read.saturating_add(n as u64);
-            if total_read > opened.live_cap {
+            if total_read > opened.live_cap || in_flight.consume(n as u64).is_err() {
                 budget_tripped = true;
                 break;
             }
@@ -1286,14 +1444,16 @@ impl EgressClient {
         }
         chunk.zeroize();
 
-        self.record_stream_bytes(
+        let rec_res = self.record_stream_bytes(
             &opened.budget_key,
             opened.host_max_bytes,
             opened.global_max_bytes,
             total_read,
             budget_tripped,
             opened.live_cap,
-        )?;
+        );
+        in_flight.release_all();
+        rec_res?;
 
         let mut hdr_buf = [httparse::EMPTY_HEADER; 256];
         let mut parsed_resp = httparse::Response::new(&mut hdr_buf);
@@ -1310,7 +1470,7 @@ impl EgressClient {
         };
         let status_code = parsed_resp.code.unwrap_or(502);
         let is_chunked = validate_response_encoding_headers(parsed_resp.headers)?;
-        let _ = parse_content_length_strict(parsed_resp.headers)?;
+        let content_length = parse_content_length_strict(parsed_resp.headers)?;
 
         let mut scrubber = StreamingScrubber::from_secret_bytes(opened.scrub_secrets);
         let mut clean_headers = Vec::new();
@@ -1330,20 +1490,59 @@ impl EgressClient {
         let expect_body =
             req.method != NetMethod::Head && !matches!(status_code, 100..=199 | 204 | 304);
         let decoded_body: Zeroizing<Vec<u8>>;
-        let body_slice: &[u8] = if is_chunked && expect_body && !body_raw.is_empty() {
+        let body_slice: &[u8] = if !expect_body {
+            if !body_raw.is_empty() {
+                return Err(EgressError::Transport(
+                    "unexpected response body on bodyless HTTP response".into(),
+                ));
+            }
+            &[]
+        } else if is_chunked {
             decoded_body = decode_chunked_body(body_raw)?;
             decoded_body.as_slice()
         } else {
+            if let Some(cl) = content_length {
+                let actual = body_raw.len() as u64;
+                if actual < cl {
+                    return Err(EgressError::Transport(
+                        "truncated upstream HTTP response body before Content-Length".into(),
+                    ));
+                }
+                if actual > cl {
+                    return Err(EgressError::Transport(
+                        "unexpected trailing bytes after upstream Content-Length".into(),
+                    ));
+                }
+            }
             body_raw
         };
+
+        let policy_cap = self
+            .policy
+            .manifest
+            .credentials
+            .max_bytes_per_request
+            .max(4096);
+        let max_scrubbed_bytes = match self.max_response_bytes_override {
+            Some(ov) => policy_cap.min(ov),
+            None => policy_cap,
+        };
         let body_len = body_slice.len() as u64;
-        let mut scrubbed_body = Zeroizing::new(Vec::with_capacity(body_slice.len()));
+        let mut scrubbed_body = Zeroizing::new(Vec::with_capacity(body_slice.len().min(64 * 1024)));
         for slice in body_slice.chunks(4096) {
             let mut out_chunk = scrubber.push_chunk(slice);
+            if (scrubbed_body.len().saturating_add(out_chunk.len()) as u64) > max_scrubbed_bytes {
+                out_chunk.zeroize();
+                return Err(EgressError::ResponseTooLarge(max_scrubbed_bytes));
+            }
             scrubbed_body.extend_from_slice(&out_chunk);
             out_chunk.zeroize();
         }
         let mut tail_chunk = scrubber.finish();
+        if (scrubbed_body.len().saturating_add(tail_chunk.len()) as u64) > max_scrubbed_bytes {
+            tail_chunk.zeroize();
+            return Err(EgressError::ResponseTooLarge(max_scrubbed_bytes));
+        }
         scrubbed_body.extend_from_slice(&tail_chunk);
         tail_chunk.zeroize();
 

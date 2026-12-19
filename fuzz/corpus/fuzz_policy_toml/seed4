@@ -1,0 +1,4 @@
+version = 1
+[filesystem]
+workspace_read = ["\\?\C:\Windows\**", "../../../etc/**"]
+workspace_write = ["."]

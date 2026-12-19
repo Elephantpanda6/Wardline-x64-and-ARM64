@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":"x","method":"tools/call","params":{"name":"wardline_fs_write","arguments":{"path":"../../.wardline/policy.toml","content":"wl://cap/0123456789abcdef0123456789abcdef","cert_chain":{"nodes":[]}}}}

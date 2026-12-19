@@ -179,6 +179,11 @@ pub fn build(b: *std.Build) void {
     );
     hcs_runner_step.dependOn(&hcs_runner_install.step);
 
+    const test_hcs_runner = b.addTest(.{
+        .name = "hcs-runner-tests",
+        .root_module = hcs_runner_mod,
+    });
+
     const test_win_x64 = b.addTest(.{ .name = "win-x64-tests", .root_module = win_x64_mod });
     const test_win_arm64 = b.addTest(.{ .name = "win-arm64-tests", .root_module = win_arm64_mod });
     const test_linux_x64 = b.addTest(.{ .name = "linux-x64-tests", .root_module = linux_x64_mod });
@@ -194,6 +199,7 @@ pub fn build(b: *std.Build) void {
 
     if (builtin.os.tag == .windows and builtin.cpu.arch == .x86_64) {
         test_step.dependOn(&b.addRunArtifact(test_win_x64).step);
+        test_step.dependOn(&b.addRunArtifact(test_hcs_runner).step);
         test_step.dependOn(&b.addInstallArtifact(test_win_arm64, .{}).step);
         test_step.dependOn(&b.addInstallArtifact(test_linux_x64, .{}).step);
         test_step.dependOn(&b.addInstallArtifact(test_linux_arm64, .{}).step);
@@ -201,6 +207,7 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addInstallArtifact(test_macos_arm64, .{}).step);
     } else if (builtin.os.tag == .windows and builtin.cpu.arch == .aarch64) {
         test_step.dependOn(&b.addRunArtifact(test_win_arm64).step);
+        test_step.dependOn(&b.addRunArtifact(test_hcs_runner).step);
         test_step.dependOn(&b.addInstallArtifact(test_win_x64, .{}).step);
         test_step.dependOn(&b.addInstallArtifact(test_linux_x64, .{}).step);
         test_step.dependOn(&b.addInstallArtifact(test_linux_arm64, .{}).step);

@@ -36,7 +36,7 @@
 Wardline separates execution into three hard privilege zones:
 
 1. **Zone 1 — Untrusted Caller & Hardened IPC Boundary**:
-   `wardline-mcp` (stateless MCP stdio JSON-RPC `2024-11-05` bridge + sandboxed streaming third-party `wrap` proxy + optional pure-Rust `rustls` TLS/mTLS via `--features tls`, `#![forbid(unsafe_code)]`), `wardline` CLI (`#![forbid(unsafe_code)]`, semantic exit codes `0`/`1`/`2`/`3`/`124`/`137`), and live contract-tested Python, TypeScript, Go, and Rust SDKs talk to `wardline-guard` over a mutually authenticated local pipe:
+   `wardline-mcp` (stateless MCP stdio `2024-11-05` + Streamable HTTP `2025-03-26` server with strict `Origin` anti-DNS-rebinding and constant-time Bearer/PoP auth, sandboxed streaming third-party `wrap` proxy, and optional pure-Rust `rustls` TLS/mTLS via `--features tls`, `#![forbid(unsafe_code)]`), `wardline proxy` (transparent HTTP/HTTPS/`CONNECT` + `/proxy/<alias>/` SSE egress proxy with cross-chunk secret scrubbing), `wardline console` (loopback-only SOC web + `--tui` operator dashboard with live SSE WAL tailing, one-click HITL approvals, PE-OCH escrow commit/rollback, and panic freeze), `wardline` CLI (`#![forbid(unsafe_code)]`, semantic exit codes `0`/`1`/`2`/`3`/`124`/`137`, plus `init`, `integrate`, `policy diff --semantic --fail-on-loosened`, and `policy replay`), and live contract-tested Python, TypeScript, Go, and Rust SDKs (with `Authenticated` Holder PoP / Console / Approval parity and zero-dependency Python & TypeScript agent adapters) talk to `wardline-guard` over a mutually authenticated local pipe:
    - **Windows (`x64` & `ARM64`)**: `\\.\pipe\wardline_guard` (`FILE_FLAG_FIRST_PIPE_INSTANCE | PIPE_REJECT_REMOTE_CLIENTS`, user + SYSTEM SDDL).
    - **Linux / macOS / FreeBSD (`x64` & `ARM64`)**: `0600` Unix Domain Socket verifying `SO_PEERCRED` / `LOCAL_PEERCRED` peer UID equality.
 2. **Zone 2 — Trusted Computing Base (`wardline-guard`)**:
@@ -55,12 +55,12 @@ Wardline separates execution into three hard privilege zones:
 
 | Target (`zig build all-engines`) | Static Zig Engine (`C-ABI v4`) | L1 Default Kernel Containment | L1.5 Hardened Profile | L2 Hypervisor Readiness (Fail-Closed) |
 |---|---|---|---|---|
-| **Windows x64** (`win-x64`) | `wardline_engine_x64.lib` | Zero-network `AppContainer` + optional `LPAC` + Hardened `JobObject` + IOCP + `HANDLE_LIST` + ACG/CET (`PE 0x8664`) | Adds `Win32kSystemCallDisable` + `BlockNonMicrosoftBinaries` | Hyper-V HCS (`computecore.dll`) / signed golden image (`l2_hcs`) |
-| **Windows ARM64** (`win-arm64`) | `wardline_engine_arm64.lib` | Zero-network `AppContainer` + optional `LPAC` + Hardened `JobObject` + IOCP + `HANDLE_LIST` + ACG + Prism x86-on-ARM64 firewall (`PE 0xAA64`) | Adds `Win32kSystemCallDisable` + `BlockNonMicrosoftBinaries` | Hyper-V HCS (`computecore.dll`) / signed golden image (`l2_hcs`) |
-| **Linux x64** (`linux-x64`) | `libwardline_engine_x64.a` | Fail-closed `require_userns = true`: `clone3` PID+User+Net+Mount+IPC+UTS namespaces + RO system bind-remounts + `cgroup v2` `go_pipe` barrier + Landlock ABI 1–6 + full socket/`AF_UNIX` `seccomp-bpf` block | Rootless zero-NIC `gVisor` `runsc` (`l15_gvisor`) | KVM + Firecracker REST/vsock zero-NIC pool (`l2_firecracker`, requires operator-supplied signed kernel+rootfs) |
-| **Linux ARM64** (`linux-arm64`) | `libwardline_engine_arm64.a` | Same Linux L1 stack + hardware `PAC`/`BTI`/`MTE` posture probe + QEMU user-mode emulation firewall | Rootless zero-NIC `gVisor` `runsc` (`l15_gvisor`) | KVM + Firecracker REST/vsock zero-NIC pool (`l2_firecracker`, requires operator-supplied signed kernel+rootfs) |
-| **macOS x64** (`macos-x64`) | `libwardline_engine_x64.a` | Hardened Seatbelt (`sandbox_init` SBPL) default-deny + network disabled + `rlimit` | Seatbelt + `(deny process-fork)` | Apple `Virtualization.framework` virtio-vsock (`l2_vz`) |
-| **macOS ARM64** (`macos-arm64`) | `libwardline_engine_arm64.a` | Same macOS L1 stack + Apple Silicon `PAC` + Rosetta 2 firewall | Seatbelt + `(deny process-fork)` | Apple `Virtualization.framework` virtio-vsock (`l2_vz`) |
+| **Windows x64** (`win-x64`) | `wardline_engine_x64.lib` | Zero-network `AppContainer` + optional `LPAC` + Hardened `JobObject` + IOCP + `HANDLE_LIST` + ACG/CET (`PE 0x8664`) | Adds `Win32kSystemCallDisable` + `BlockNonMicrosoftBinaries` | Native Hyper-V HCS runner (`wardline-hcs-runner.exe` via `zig build hcs-runner`) + signed golden image (`l2_hcs`) |
+| **Windows ARM64** (`win-arm64`) | `wardline_engine_arm64.lib` | Zero-network `AppContainer` + optional `LPAC` + Hardened `JobObject` + IOCP + `HANDLE_LIST` + ACG + Prism x86-on-ARM64 firewall (`PE 0xAA64`) | Adds `Win32kSystemCallDisable` + `BlockNonMicrosoftBinaries` | Native Hyper-V HCS runner (`wardline-hcs-runner.exe` via `zig build hcs-runner`) + signed golden image (`l2_hcs`) |
+| **Linux x64** (`linux-x64`) | `libwardline_engine_x64.a` | Fail-closed `require_userns = true`: `clone3` PID+User+Net+Mount+IPC+UTS namespaces + RO system bind-remounts + `cgroup v2` `go_pipe` barrier + Landlock ABI 1–6 + full socket/`AF_UNIX` `seccomp-bpf` block | Rootless zero-NIC `gVisor` `runsc` (`l15_gvisor`) | KVM + Firecracker REST/vsock zero-NIC pool (`l2_firecracker`) + reproducible ext4 golden image pipeline (`images/build.sh`, `images/fetch-kernel.sh`) |
+| **Linux ARM64** (`linux-arm64`) | `libwardline_engine_arm64.a` | Same Linux L1 stack + hardware `PAC`/`BTI`/`MTE` posture probe + QEMU user-mode emulation firewall | Rootless zero-NIC `gVisor` `runsc` (`l15_gvisor`) | KVM + Firecracker REST/vsock zero-NIC pool (`l2_firecracker`) + reproducible ext4 golden image pipeline (`images/build.sh`, `images/fetch-kernel.sh`) |
+| **macOS x64** (`macos-x64`) | `libwardline_engine_x64.a` | Hardened Seatbelt (`sandbox_init` SBPL) default-deny + network disabled + `rlimit` | Seatbelt + `(deny process-fork)` | Native Apple `Virtualization.framework` runner (`platforms/macos/wardline-vz-runner.swift`, virtio-vsock `l2_vz`) |
+| **macOS ARM64** (`macos-arm64`) | `libwardline_engine_arm64.a` | Same macOS L1 stack + Apple Silicon `PAC` + Rosetta 2 firewall | Seatbelt + `(deny process-fork)` | Native Apple `Virtualization.framework` runner (`platforms/macos/wardline-vz-runner.swift`, virtio-vsock `l2_vz`) |
 | **FreeBSD x64 & ARM64** (`freebsd-x64`, `freebsd-arm64`) | `libwardline_engine_{x64,arm64}.a` | `rlimit` + closed FDs + Capsicum `cap_enter()` capability mode | Strict syscall/process lockdown | FreeBSD `bhyve` adapter (`l2_bhyve`) |
 
 ---
@@ -93,7 +93,33 @@ Wardline reduces blast radius through defense-in-depth, not magic invulnerabilit
 
 ## Quick Start
 
-### Windows (`x64` & `ARM64` — PowerShell)
+### One-Line Prebuilt Release Installers (Fail-Closed SHA-256 Verified)
+Release tags publish 6 OS × Arch archives, `SHA256SUMS`, and a CycloneDX 1.5 JSON SBOM (`wardline-sbom.cdx.json`) via [`.github/workflows/release.yml`](.github/workflows/release.yml), alongside Homebrew ([`packaging/homebrew/wardline.rb`](packaging/homebrew/wardline.rb)) and WinGet ([`packaging/winget/Elephantpanda6.Wardline.yaml`](packaging/winget/Elephantpanda6.Wardline.yaml)) manifests:
+
+```bash
+# Linux & macOS (x64 & ARM64) — verifies SHA256SUMS fail-closed into ~/.local/bin
+curl -fsSL https://raw.githubusercontent.com/Elephantpanda6/Wardline-x64-and-ARM64/main/scripts/install.sh | bash
+```
+
+```powershell
+# Windows (x64 & ARM64, PowerShell 5.1+) — verifies SHA256SUMS fail-closed into $env:LOCALAPPDATA\Wardline\bin
+.\scripts\install.ps1 -Version latest
+```
+
+### Bootstrap Workspace & Connect Your Coding Agent
+```bash
+# 1. Profile workspace ecosystems & generate least-privilege policy outside writable workspace root
+wardline init --workspace . --profile balanced
+
+# 2. Generate MCP/hook config for Claude Code, Cursor, Codex, VS Code, or Windsurf
+wardline integrate claude-code --policy ../wardline.v1.toml
+
+# 3. Launch live loopback SOC console (web + SSE or ANSI --tui) & transparent egress proxy
+wardline console --tui
+wardline proxy --policy ../wardline.v1.toml --bind 127.0.0.1:8787
+```
+
+### Build from Source — Windows (`x64` & `ARM64` — PowerShell)
 ```powershell
 # 1. Build all 8 (OS x Arch) Zig C-ABI v4 containment engines and run Zig tests
 zig build all-engines

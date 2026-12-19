@@ -227,6 +227,56 @@ class WardlineClient:
     def policy_reload(self) -> dict[str, Any]:
         return _unwrap_checked_response(self.pipe_request({"op": "policy_reload"}))
 
+    def console_snapshot(
+        self,
+        cert_chain: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        req: dict[str, Any] = {"op": "console_snapshot"}
+        if cert_chain is not None:
+            req["cert_chain"] = cert_chain
+        return _unwrap_checked_response(self.pipe_request(req))
+
+    def approval_decide(
+        self,
+        ticket_id: str,
+        approve: bool,
+        approver: str | None = None,
+        cert_chain: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        req: dict[str, Any] = {
+            "op": "approval_decide",
+            "ticket_id": ticket_id,
+            "approve": bool(approve),
+        }
+        if approver is not None:
+            req["approver"] = approver
+        if cert_chain is not None:
+            req["cert_chain"] = cert_chain
+        return _unwrap_checked_response(self.pipe_request(req))
+
+    def cert_revoke_list(
+        self,
+        cert_chain: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        req: dict[str, Any] = {"op": "cert_revoke_list"}
+        if cert_chain is not None:
+            req["cert_chain"] = cert_chain
+        return _unwrap_checked_response(self.pipe_request(req))
+
+    def send_authenticated(
+        self,
+        inner_request: dict[str, Any],
+        cert_proof: dict[str, Any],
+    ) -> dict[str, Any]:
+        if inner_request.get("op") == "authenticated":
+            raise ValueError("nested Authenticated request wrapper is not allowed")
+        req: dict[str, Any] = {
+            "op": "authenticated",
+            "request": inner_request,
+            "cert_proof": cert_proof,
+        }
+        return _unwrap_checked_response(self.pipe_request(req))
+
     def fs_read(
         self,
         path: str,
@@ -517,3 +567,19 @@ def _recv_exact_socket(sock: socket.socket, n: int) -> bytes:
             raise EOFError("short read on Wardline Unix socket frame")
         chunks.extend(chunk)
     return bytes(chunks)
+
+
+from .adapters import WardlineToolWrapper  # noqa: E402
+
+__all__ = [
+    "ApprovalRequiredError",
+    "DEFAULT_PIPE_NAME",
+    "DeniedError",
+    "EXIT_APPROVAL_REQUIRED",
+    "MAX_IPC_FRAME_BYTES",
+    "WardlineClient",
+    "WardlineError",
+    "WardlineToolWrapper",
+    "decode_ipc_frame",
+    "encode_ipc_frame",
+]

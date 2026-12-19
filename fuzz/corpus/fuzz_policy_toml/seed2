@@ -1,0 +1,17 @@
+version = 1
+name = "adversarial-cedar"
+[operator_forbid]
+deny_binaries = ["powershell.exe", "bash"]
+deny_destinations = ["http://169.254.169.254/**"]
+[execution]
+isolation = "L1"
+allow_binaries = ["git", "cargo"]
+[filesystem]
+workspace_read = ["src/**", "README.md"]
+workspace_write = ["src/**"]
+[session.setup]
+egress_mode = "proxy_only"
+allowed_destinations = ["https://crates.io/**"]
+[session.run]
+egress_mode = "blocked"
+cedar_policies = ['forbid(principal, action == Action::"exec", resource);']

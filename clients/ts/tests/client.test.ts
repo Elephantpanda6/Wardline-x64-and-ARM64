@@ -2,19 +2,32 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   ApprovalRequiredError,
+  createWardlineToolMiddleware,
   DeniedError,
   encodeIpcFrame,
   type GuardResponse,
   unwrapCheckedResponse,
   WardlineClient,
+  WardlineError,
+  wrapGuardedTool,
 } from "../src/index.ts";
 
 class RecordingClient extends WardlineClient {
   readonly recorded: Array<Record<string, unknown>> = [];
   readonly cliRecorded: Array<string[]> = [];
+  private readonly responses: GuardResponse[];
+
+  constructor(responses: GuardResponse[] = []) {
+    super();
+    this.responses = [...responses];
+  }
 
   override pipeRequest(req: Record<string, unknown>): Promise<GuardResponse> {
     this.recorded.push(req);
+    const next = this.responses.shift();
+    if (next) {
+      return Promise.resolve(next);
+    }
     return Promise.resolve({ status: "ok", payload: req });
   }
 
@@ -139,4 +152,155 @@ test("wire protocol ops, content_b64, PE-OCH methods, and approveTicket CLI args
       "custom.json",
     ],
   ]);
+});
+
+test("consoleSnapshot, approvalDecide, certRevokeList, and sendAuthenticated wire ops", async () => {
+  const client = new RecordingClient();
+  const cert = { nodes: [] };
+  const proof = {
+    nonce: Array.from({ length: 16 }, () => 1),
+    timestamp_unix: 1750000000,
+    signature: Array.from({ length: 64 }, () => 2),
+  };
+
+  await client.consoleSnapshot();
+  await client.consoleSnapshot(cert);
+  await client.approvalDecide("11111111-1111-1111-1111-111111111111", true);
+  await client.approvalDecide("22222222-2222-2222-2222-222222222222", false, {
+    approver: "secops",
+    certChain: cert,
+  });
+  await client.certRevokeList();
+  await client.certRevokeList(cert);
+  await client.sendAuthenticated({ op: "console_snapshot", cert_chain: cert }, proof);
+
+  assert.deepEqual(client.recorded, [
+    { op: "console_snapshot" },
+    { op: "console_snapshot", cert_chain: cert },
+    {
+      op: "approval_decide",
+      ticket_id: "11111111-1111-1111-1111-111111111111",
+      approve: true,
+    },
+    {
+      op: "approval_decide",
+      ticket_id: "22222222-2222-2222-2222-222222222222",
+      approve: false,
+      approver: "secops",
+      cert_chain: cert,
+    },
+    { op: "cert_revoke_list" },
+    { op: "cert_revoke_list", cert_chain: cert },
+    {
+      op: "authenticated",
+      request: { op: "console_snapshot", cert_chain: cert },
+      cert_proof: proof,
+    },
+  ]);
+
+  await assert.rejects(
+    () =>
+      client.sendAuthenticated(
+        { op: "authenticated", request: { op: "health" }, cert_proof: proof },
+        proof,
+      ),
+    WardlineError,
+  );
+});
+
+test("wrapGuardedTool and createWardlineToolMiddleware enforce fail-closed behavior", async () => {
+  const client = new RecordingClient();
+  const mw = createWardlineToolMiddleware(client, { workingDir: "." });
+
+  const gitTool = mw.wrapExec("git", { name: "git_status", defaultArgs: ["status"] });
+  assert.equal(gitTool.name, "git_status");
+  const execRes = await gitTool.execute(["--short"]);
+  assert.equal(execRes.status, "ok");
+
+  const fetchTool = mw.wrapFetch("post", "https://api.github.com/issues", {
+    grantId: "gh",
+    timeoutMs: 2500,
+  });
+  const fetchRes = await fetchTool.execute("hello");
+  assert.equal(fetchRes.status, "ok");
+
+  assert.deepEqual(client.recorded, [
+    {
+      op: "run_tool",
+      executable: "git",
+      args: ["status", "--short"],
+      env_overrides: [],
+      working_dir: ".",
+    },
+    {
+      op: "http_fetch",
+      method: "POST",
+      url: "https://api.github.com/issues",
+      headers: [],
+      body_b64: Buffer.from("hello", "utf8").toString("base64"),
+      grant_id: "gh",
+      timeout_ms: 2500,
+    },
+  ]);
+
+  // Panic-frozen snapshot fails closed and never invokes handler
+  let invoked = false;
+  const frozenClient = new RecordingClient([
+    { status: "ok", payload: { policy_name: "p", panic_frozen: true } },
+  ]);
+  const frozenTool = wrapGuardedTool(
+    frozenClient,
+    { name: "calc" },
+    (n: number) => {
+      invoked = true;
+      return n + 1;
+    },
+  );
+  await assert.rejects(() => frozenTool.execute(41), DeniedError);
+  assert.equal(invoked, false);
+
+  // ApprovalRequired fails closed by default
+  const hitlClient = new RecordingClient([
+    {
+      status: "approval_required",
+      ticket_id: "33333333-3333-3333-3333-333333333333",
+      action_digest_hex: "deadbeef",
+      scope_key: "exec:cargo",
+      reason: "requires approval",
+    },
+  ]);
+  const blockedExec = createWardlineToolMiddleware(hitlClient).wrapExec("cargo");
+  await assert.rejects(() => blockedExec.execute(["build"]), ApprovalRequiredError);
+
+  // Approval callback retries once with approved ticket
+  const retryClient = new RecordingClient([
+    {
+      status: "approval_required",
+      ticket_id: "44444444-4444-4444-4444-444444444444",
+      action_digest_hex: "cafebabe",
+      scope_key: "exec:cargo",
+      reason: "requires approval",
+    },
+    { status: "ok", payload: { exit_code: 0 } },
+  ]);
+  const retryMw = createWardlineToolMiddleware(retryClient, {
+    onApprovalRequired: (err) => err.ticketId,
+  });
+  const okExec = await retryMw.wrapExec("cargo").execute(["test"]);
+  assert.equal(okExec.status, "ok");
+  assert.equal(
+    retryClient.recorded[1]?.approval_ticket_id,
+    "44444444-4444-4444-4444-444444444444",
+  );
+
+  // Healthy guard permits wrapped handler
+  const okClient = new RecordingClient([
+    { status: "ok", payload: { policy_name: "p", panic_frozen: false } },
+  ]);
+  const okTool = wrapGuardedTool(okClient, { name: "calc" }, (n: number) => {
+    invoked = true;
+    return n + 1;
+  });
+  assert.equal(await okTool.execute(41), 42);
+  assert.equal(invoked, true);
 });

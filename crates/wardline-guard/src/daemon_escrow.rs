@@ -24,7 +24,7 @@ use wardline_sandbox::engine_identity;
 use crate::daemon::{
     canonicalize_if_exists, unix_now_ms, unix_now_secs, GuardEngine, VerifiedCertInfo,
 };
-use crate::file_broker::check_denied_prefixes;
+use crate::file_broker::{check_denied_prefixes, find_matching_fs_approval_rule};
 use crate::pe_och::ActiveEscrow;
 use crate::protocol::{
     ApprovalDecidePayload, CertRevokeListPayload, ConsoleSnapshotPayload, EscrowBeginPayload,
@@ -42,6 +42,35 @@ fn approval_status_str(status: ApprovalStatus) -> &'static str {
         ApprovalStatus::Consumed => "consumed",
         ApprovalStatus::Expired => "expired",
     }
+}
+
+fn is_filesystem_approval_action(action: &str) -> bool {
+    let a = action.trim();
+    a == "*"
+        || a.eq_ignore_ascii_case("fs_write")
+        || a.eq_ignore_ascii_case("fs.write")
+        || a.eq_ignore_ascii_case("fs_read")
+        || a.eq_ignore_ascii_case("fs.read")
+        || a.eq_ignore_ascii_case("fs_delete")
+        || a.eq_ignore_ascii_case("fs.delete")
+}
+
+fn resolve_host_root_pair(raw: &str, base_dir: &Path) -> Option<(String, String)> {
+    let p = Path::new(raw);
+    let joined = if p.is_absolute() {
+        p.to_path_buf()
+    } else if raw == "." {
+        base_dir.to_path_buf()
+    } else {
+        base_dir.join(p)
+    };
+    let lex = normalize_host_lexical_path(&joined.to_string_lossy()).ok()?;
+    let canon_pb = canonicalize_path_or_ancestor(&joined)
+        .or_else(|| canonicalize_if_exists(joined).ok())
+        .unwrap_or_else(|| PathBuf::from(&lex));
+    let canon =
+        normalize_host_lexical_path(&canon_pb.to_string_lossy()).unwrap_or_else(|_| lex.clone());
+    Some((lex, canon))
 }
 
 fn canonicalize_path_or_ancestor(path: &Path) -> Option<PathBuf> {
@@ -260,8 +289,12 @@ impl GuardEngine {
         }
         out.denied_prefixes_raw_lc.extend(extra_denied);
         // Remap absolute `[approvals.require_for]` paths under `base_dir` into `shadow_dir`
-        // while keeping relative paths intact (they resolve relative to `shadow_dir`).
+        // strictly for filesystem actions (never remap HTTP/exec rule paths) while keeping
+        // relative paths intact (they resolve relative to `shadow_dir`).
         for rule in &mut out.manifest.approvals.require_for {
+            if !is_filesystem_approval_action(&rule.action) {
+                continue;
+            }
             let mut extra_paths = Vec::new();
             for path in &rule.paths {
                 let remapped = self.remap_path_into_escrow(path, shadow_dir);
@@ -683,33 +716,19 @@ impl GuardEngine {
             }
         };
 
-        // Re-validate every diff path against host policy, denied prefixes, operator_forbid, and reparse points.
-        let write_roots: Vec<String> = policy
+        // Re-validate every diff path against host policy, denied prefixes, operator_forbid,
+        // RO-over-RW specificity precedence, write approval gates, and reparse points.
+        let write_root_pairs: Vec<(String, String)> = policy
             .write_roots
             .iter()
-            .flat_map(|raw| {
-                let p = Path::new(raw);
-                let joined = if p.is_absolute() {
-                    p.to_path_buf()
-                } else if raw == "." {
-                    self.cfg.base_dir.clone()
-                } else {
-                    self.cfg.base_dir.join(p)
-                };
-                let mut out = Vec::new();
-                if let Ok(lex) = normalize_host_lexical_path(&joined.to_string_lossy()) {
-                    out.push(lex);
-                }
-                if let Ok(canon) = canonicalize_if_exists(joined) {
-                    if let Ok(cn) = normalize_host_lexical_path(&canon.to_string_lossy()) {
-                        if !out.contains(&cn) {
-                            out.push(cn);
-                        }
-                    }
-                }
-                out
-            })
+            .filter_map(|raw| resolve_host_root_pair(raw, &self.cfg.base_dir))
             .collect();
+        let read_root_pairs: Vec<(String, String)> = policy
+            .read_roots
+            .iter()
+            .filter_map(|raw| resolve_host_root_pair(raw, &self.cfg.base_dir))
+            .collect();
+        let canon_base_dir = canonicalize_if_exists(self.cfg.base_dir.clone()).ok();
 
         let shadow_root = self
             .active_escrow
@@ -719,11 +738,14 @@ impl GuardEngine {
             .shadow_dir()
             .to_path_buf();
 
-        for entry in diff
+        let mut write_approval_trigger: Option<(String, String)> = None;
+
+        for (entry, is_delete) in diff
             .added
             .iter()
-            .chain(diff.modified.iter())
-            .chain(diff.deleted.iter())
+            .map(|e| (e, false))
+            .chain(diff.modified.iter().map(|e| (e, false)))
+            .chain(diff.deleted.iter().map(|e| (e, true)))
         {
             if let Err(e) = validate_safe_host_path(&entry.rel_path) {
                 let msg = e.to_string();
@@ -755,10 +777,23 @@ impl GuardEngine {
                     return GuardResponse::denied(msg, None);
                 }
             };
+            let mut host_targets = vec![host_norm.clone()];
+            if let Some(ref cb) = canon_base_dir {
+                if let Ok(cn) =
+                    normalize_host_lexical_path(&cb.join(&entry.rel_path).to_string_lossy())
+                {
+                    if !host_targets.contains(&cn) {
+                        host_targets.push(cn);
+                    }
+                }
+            }
             for forbidden in &policy.manifest.operator_forbid.paths {
                 let f_norm =
                     normalize_host_lexical_path(forbidden).unwrap_or_else(|_| forbidden.clone());
-                if is_host_prefix_match(&host_norm, &f_norm) {
+                if host_targets
+                    .iter()
+                    .any(|ht| is_host_prefix_match(ht, &f_norm))
+                {
                     let msg = format!(
                         "escrow commit blocked by operator_forbid path '{forbidden}' on '{}'",
                         entry.rel_path
@@ -775,23 +810,32 @@ impl GuardEngine {
                     return GuardResponse::denied(msg, None);
                 }
             }
-            if let Err(e) = check_denied_prefixes(&policy, &self.cfg.base_dir, &host_norm) {
-                let msg = e.to_string();
-                self.record_outcome(
-                    action_id,
-                    &act,
-                    "deny",
-                    &msg,
-                    None,
-                    Some("filesystem.denied_prefixes"),
-                    verified_cert,
-                );
-                return GuardResponse::denied(msg, None);
+            for ht in &host_targets {
+                if let Err(e) = check_denied_prefixes(&policy, &self.cfg.base_dir, ht) {
+                    let msg = e.to_string();
+                    self.record_outcome(
+                        action_id,
+                        &act,
+                        "deny",
+                        &msg,
+                        None,
+                        Some("filesystem.denied_prefixes"),
+                        verified_cert,
+                    );
+                    return GuardResponse::denied(msg, None);
+                }
             }
-            if !write_roots
+            let longest_write = write_root_pairs
                 .iter()
-                .any(|root| is_host_prefix_match(&host_norm, root))
-            {
+                .filter(|(lex, canon)| {
+                    host_targets
+                        .iter()
+                        .any(|ht| is_host_prefix_match(ht, canon) || is_host_prefix_match(ht, lex))
+                })
+                .map(|(_, canon)| canon.trim_end_matches(['\\', '/']).len())
+                .max()
+                .unwrap_or(0);
+            if longest_write == 0 {
                 let msg = format!(
                     "escrow diff entry '{}' falls outside authorized [filesystem].workspace_write",
                     entry.rel_path
@@ -803,6 +847,38 @@ impl GuardEngine {
                     &msg,
                     None,
                     Some("filesystem.write_deny"),
+                    verified_cert,
+                );
+                return GuardResponse::denied(msg, None);
+            }
+            // Most-specific RO-over-RW precedence check (matching file_broker.rs).
+            let longest_read = read_root_pairs
+                .iter()
+                .filter(|(lex, canon)| {
+                    host_targets
+                        .iter()
+                        .any(|ht| is_host_prefix_match(ht, canon) || is_host_prefix_match(ht, lex))
+                })
+                .map(|(_, canon)| canon.trim_end_matches(['\\', '/']).len())
+                .max()
+                .unwrap_or(0);
+            if longest_read > longest_write {
+                let msg = format!(
+                    "escrow commit denied: modified read-only subtree under workspace_read precedence ('{}')",
+                    entry.rel_path
+                );
+                self.log_event(AuditEvent::ProvenanceViolation {
+                    session_id: self.session_id.clone(),
+                    action: act.clone(),
+                    reason: msg.clone(),
+                });
+                self.record_outcome(
+                    action_id,
+                    &act,
+                    "deny",
+                    &msg,
+                    None,
+                    Some("filesystem.ro_precedence_deny"),
                     verified_cert,
                 );
                 return GuardResponse::denied(msg, None);
@@ -844,16 +920,60 @@ impl GuardEngine {
                 );
                 return GuardResponse::denied(msg, None);
             }
+            if write_approval_trigger.is_none() {
+                if policy.manifest.approvals.require_on_write {
+                    write_approval_trigger = Some((
+                        format!(
+                            "escrow commit modifies '{}' while [approvals].require_on_write is enabled",
+                            entry.rel_path
+                        ),
+                        "approvals.require_on_write".to_string(),
+                    ));
+                } else if let Some(rule) = find_matching_fs_approval_rule(
+                    &policy,
+                    &[self.cfg.base_dir.as_path()],
+                    &host_targets,
+                    is_delete,
+                ) {
+                    let reason = rule.reason.clone().unwrap_or_else(|| {
+                        format!(
+                            "escrow commit modifies '{}' matching [approvals.require_for] rule",
+                            entry.rel_path
+                        )
+                    });
+                    let rule_id = if is_delete
+                        && (rule.action.eq_ignore_ascii_case("fs_delete")
+                            || rule.action.eq_ignore_ascii_case("fs.delete"))
+                    {
+                        "approvals.require_for.fs_delete"
+                    } else {
+                        "approvals.require_for.fs_write"
+                    };
+                    write_approval_trigger = Some((reason, rule_id.to_string()));
+                }
+            }
         }
 
         let tainted_approval =
             self.is_tainted(&policy) && policy.manifest.provenance.require_approval_when_tainted;
         let commit_approval = policy.manifest.provenance.require_approval_on_escrow_commit;
-        if tainted_approval || commit_approval {
-            let approval_rule = if tainted_approval {
-                "provenance.tainted"
+        if tainted_approval || commit_approval || write_approval_trigger.is_some() {
+            let (approval_rule, scope_key, reason) = if tainted_approval {
+                (
+                    "provenance.tainted".to_string(),
+                    format!("taint:escrow_commit:{tx_id}"),
+                    "session tainted by untrusted provenance; explicit approval required to commit escrow".to_string(),
+                )
+            } else if commit_approval {
+                (
+                    "approvals.escrow_commit".to_string(),
+                    format!("escrow_commit:{tx_id}"),
+                    "policy requires explicit approval on escrow commit".to_string(),
+                )
             } else {
-                "approvals.escrow_commit"
+                let (trig_reason, trig_rule) =
+                    write_approval_trigger.expect("write_approval_trigger present");
+                (trig_rule, format!("escrow_commit:{tx_id}"), trig_reason)
             };
             let Some(ref store) = self.cfg.approvals else {
                 let msg =
@@ -864,20 +984,10 @@ impl GuardEngine {
                     "deny",
                     &msg,
                     None,
-                    Some(approval_rule),
+                    Some(&approval_rule),
                     verified_cert,
                 );
                 return GuardResponse::denied(msg, None);
-            };
-            let scope_key = if tainted_approval {
-                format!("taint:escrow_commit:{tx_id}")
-            } else {
-                format!("escrow_commit:{tx_id}")
-            };
-            let reason = if tainted_approval {
-                "session tainted by untrusted provenance; explicit approval required to commit escrow".to_string()
-            } else {
-                "policy requires explicit approval on escrow commit".to_string()
             };
             let synthetic_action = ActionRequest::FsWrite {
                 path: format!("escrow://{tx_id}"),
@@ -931,14 +1041,14 @@ impl GuardEngine {
                             "require_approval",
                             &reason,
                             None,
-                            Some(approval_rule),
+                            Some(&approval_rule),
                             verified_cert,
                         );
                         self.log_event(AuditEvent::PolicyDecision {
                             action: act,
                             decision: "require_approval".into(),
                             reason: reason.clone(),
-                            rule_id: Some(approval_rule.to_string()),
+                            rule_id: Some(approval_rule),
                             cert_id,
                         });
                         return GuardResponse::ApprovalRequired {
@@ -1170,17 +1280,91 @@ impl GuardEngine {
         approver: Option<String>,
         verified_cert: Option<&VerifiedCertInfo>,
     ) -> GuardResponse {
-        let resolved_approver = approver
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .or_else(|| verified_cert.map(|c| c.subject.clone()))
-            .unwrap_or_else(|| "operator".to_string());
+        let act = format!("approval_decide:{ticket_id}");
+        let policy = self.effective_policy();
 
-        if approve && self.is_panic_frozen() {
+        let resolved_approver = match verified_cert {
+            Some(cert) => {
+                if !cert.is_operator_admin {
+                    let reason =
+                        "WardCert lacks required operator:admin scope for operator control operation";
+                    self.log_event(AuditEvent::PolicyDecision {
+                        action: act,
+                        decision: "deny".into(),
+                        reason: reason.to_string(),
+                        rule_id: Some("cert.scope_denied".into()),
+                        cert_id: Some(cert.leaf_cert_id.to_string()),
+                    });
+                    return GuardResponse::denied(
+                        reason,
+                        Some("Present a WardCert carrying the operator:admin scope.".into()),
+                    );
+                }
+                // Unconditionally bind approver identity to the verified OperatorAdmin cert subject;
+                // never allow caller-supplied `approver` to spoof another operator identity.
+                cert.subject.clone()
+            }
+            None => {
+                if !self.allow_unauthenticated_ipc_approval_decide {
+                    let reason = if approve {
+                        "approval_decide(approve=true) requires an operator:admin WardCert over IPC (or use `wardline approve` CLI out-of-band)"
+                    } else {
+                        "approval_decide(approve=false) requires an operator:admin WardCert over IPC (or use `wardline approve` CLI out-of-band)"
+                    };
+                    self.log_event(AuditEvent::PolicyDecision {
+                        action: act,
+                        decision: "deny".into(),
+                        reason: reason.to_string(),
+                        rule_id: Some("approvals.operator_auth_required".into()),
+                        cert_id: None,
+                    });
+                    return GuardResponse::denied(
+                        reason,
+                        Some(
+                            "Authenticate with an operator:admin WardCert or approve out-of-band via `wardline approve`."
+                                .into(),
+                        ),
+                    );
+                }
+                if approve && self.is_tainted(&policy) {
+                    let reason = "unauthenticated IPC approval_decide(approve=true) denied while session provenance is tainted";
+                    self.log_event(AuditEvent::ProvenanceViolation {
+                        session_id: self.session_id.clone(),
+                        action: act.clone(),
+                        reason: reason.to_string(),
+                    });
+                    self.log_event(AuditEvent::PolicyDecision {
+                        action: act,
+                        decision: "deny".into(),
+                        reason: reason.to_string(),
+                        rule_id: Some("provenance.tainted".into()),
+                        cert_id: None,
+                    });
+                    return GuardResponse::denied(
+                        reason,
+                        Some(
+                            "Authenticate with an operator:admin WardCert or approve out-of-band via `wardline approve`."
+                                .into(),
+                        ),
+                    );
+                }
+                approver
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| "operator".to_string())
+            }
+        };
+
+        if self.is_panic_frozen() {
+            let reason = if approve {
+                "audit log is panic-frozen; refusing to approve ticket"
+            } else {
+                "audit log is panic-frozen; refusing to modify approval ticket"
+            };
             return GuardResponse::denied(
-                "audit log is panic-frozen; refusing to approve ticket",
+                reason,
                 Some(
                     "Inspect the '.tainted' killswitch marker and run 'wardline audit verify'."
                         .into(),
@@ -1195,6 +1379,21 @@ impl GuardEngine {
             };
         };
 
+        // Intent-before-approve WAL: write & fsync ActionIntent (and verify WAL is not frozen)
+        // BEFORE mutating ApprovalStore to eliminate approve-before-WAL TOCTOU.
+        let decision_verb = if approve { "approve" } else { "deny" };
+        let intent_args = [
+            ticket_id.to_string(),
+            decision_verb.to_string(),
+            resolved_approver.clone(),
+        ];
+        let intent_digest = compute_argv_digest_hex("approval_decide", &intent_args);
+        let action_id =
+            match self.record_intent(&act, &intent_digest, "operator_control", verified_cert) {
+                Ok(id) => id,
+                Err(resp) => return resp,
+            };
+
         let now = unix_now_secs();
         let outcome = if approve {
             store.approve(ticket_id, &resolved_approver, now, None)
@@ -1205,27 +1404,64 @@ impl GuardEngine {
         let ticket = match outcome {
             Ok(t) => t,
             Err(ApprovalError::NotFound(_)) => {
+                let msg = format!("approval ticket not found: {ticket_id}");
+                self.record_outcome(
+                    action_id,
+                    &act,
+                    "error",
+                    &msg,
+                    None,
+                    Some("approvals.not_found"),
+                    verified_cert,
+                );
                 return GuardResponse::Error {
                     code: "approval_not_found".into(),
-                    message: format!("approval ticket not found: {ticket_id}"),
+                    message: msg,
                 };
             }
             Err(ApprovalError::Expired(_)) => {
+                let msg = format!("approval ticket {ticket_id} has expired");
+                self.record_outcome(
+                    action_id,
+                    &act,
+                    "deny",
+                    &msg,
+                    None,
+                    Some("approvals.expired"),
+                    verified_cert,
+                );
                 return GuardResponse::denied(
-                    format!("approval ticket {ticket_id} has expired"),
+                    msg,
                     Some("Request a new approval ticket; this ticket has expired.".into()),
                 );
             }
             Err(ApprovalError::InvalidState(_, state)) => {
-                return GuardResponse::denied(
-                    format!("approval ticket {ticket_id} is in invalid state {state:?}"),
+                let msg = format!("approval ticket {ticket_id} is in invalid state {state:?}");
+                self.record_outcome(
+                    action_id,
+                    &act,
+                    "deny",
+                    &msg,
                     None,
+                    Some("approvals.invalid_state"),
+                    verified_cert,
                 );
+                return GuardResponse::denied(msg, None);
             }
             Err(e) => {
+                let msg = e.to_string();
+                self.record_outcome(
+                    action_id,
+                    &act,
+                    "error",
+                    &msg,
+                    None,
+                    Some("approvals.store_error"),
+                    verified_cert,
+                );
                 return GuardResponse::Error {
                     code: "approval_store_error".into(),
-                    message: e.to_string(),
+                    message: msg,
                 };
             }
         };
@@ -1236,13 +1472,14 @@ impl GuardEngine {
         } else {
             "approvals.operator_denied"
         };
+        let reason = format!(
+            "operator '{resolved_approver}' {decision_str} ticket {ticket_id} (scope={})",
+            ticket.scope_key
+        );
         let wal_event = AuditEvent::PolicyDecision {
-            action: format!("approval_decide:{ticket_id}"),
+            action: act.clone(),
             decision: decision_str.to_string(),
-            reason: format!(
-                "operator '{resolved_approver}' {decision_str} ticket {ticket_id} (scope={})",
-                ticket.scope_key
-            ),
+            reason: reason.clone(),
             rule_id: Some(rule_id.to_string()),
             cert_id: verified_cert.map(|c| c.leaf_cert_id.to_string()),
         };
@@ -1263,6 +1500,15 @@ impl GuardEngine {
         } else {
             self.log_event(wal_event);
         }
+        self.record_outcome(
+            action_id,
+            &act,
+            decision_str,
+            &reason,
+            Some(0),
+            Some(rule_id),
+            verified_cert,
+        );
 
         let payload = ApprovalDecidePayload {
             ticket_id,

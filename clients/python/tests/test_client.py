@@ -13,19 +13,24 @@ from wardline_client import (
     ApprovalRequiredError,
     DeniedError,
     WardlineClient,
+    WardlineToolWrapper,
     decode_ipc_frame,
     encode_ipc_frame,
     _unwrap_checked_response,
 )
+from wardline_client.adapters import WardlineToolWrapper as AdapterToolWrapper
 
 
 class _RecordingClient(WardlineClient):
-    def __init__(self) -> None:
+    def __init__(self, responses: list[dict] | None = None) -> None:
         super().__init__()
         self.recorded: list[dict] = []
+        self._responses = list(responses or [])
 
     def pipe_request(self, payload: dict) -> dict:
         self.recorded.append(payload)
+        if self._responses:
+            return self._responses.pop(0)
         return {"status": "ok", "payload": payload}
 
 
@@ -164,6 +169,176 @@ class ClientTests(unittest.TestCase):
                 capture_output=True,
                 text=True,
             )
+
+    def test_console_approval_crl_and_authenticated_ops(self) -> None:
+        c = _RecordingClient()
+        cert = {"nodes": []}
+        proof = {
+            "nonce": [1] * 16,
+            "timestamp_unix": 1750000000,
+            "signature": [2] * 64,
+        }
+
+        c.console_snapshot()
+        c.console_snapshot(cert_chain=cert)
+        c.approval_decide("11111111-1111-1111-1111-111111111111", True)
+        c.approval_decide(
+            "22222222-2222-2222-2222-222222222222",
+            False,
+            approver="secops",
+            cert_chain=cert,
+        )
+        c.cert_revoke_list()
+        c.cert_revoke_list(cert_chain=cert)
+        c.send_authenticated({"op": "console_snapshot", "cert_chain": cert}, proof)
+
+        self.assertEqual(
+            c.recorded,
+            [
+                {"op": "console_snapshot"},
+                {"op": "console_snapshot", "cert_chain": cert},
+                {
+                    "op": "approval_decide",
+                    "ticket_id": "11111111-1111-1111-1111-111111111111",
+                    "approve": True,
+                },
+                {
+                    "op": "approval_decide",
+                    "ticket_id": "22222222-2222-2222-2222-222222222222",
+                    "approve": False,
+                    "approver": "secops",
+                    "cert_chain": cert,
+                },
+                {"op": "cert_revoke_list"},
+                {"op": "cert_revoke_list", "cert_chain": cert},
+                {
+                    "op": "authenticated",
+                    "request": {"op": "console_snapshot", "cert_chain": cert},
+                    "cert_proof": proof,
+                },
+            ],
+        )
+
+        with self.assertRaises(ValueError):
+            c.send_authenticated(
+                {"op": "authenticated", "request": {"op": "health"}, "cert_proof": proof},
+                proof,
+            )
+
+    def test_tool_wrapper_adapters_and_fail_closed_enforcement(self) -> None:
+        self.assertIs(WardlineToolWrapper, AdapterToolWrapper)
+
+        client = _RecordingClient()
+        wrapper = WardlineToolWrapper(client, default_working_dir=".")
+
+        git_tool = wrapper.wrap_exec("git", default_args=["status"], name="git_status")
+        self.assertEqual(git_tool.name, "git_status")
+        res_exec = git_tool("--short")
+        self.assertEqual(res_exec["status"], "ok")
+
+        fetch_tool = wrapper.wrap_fetch(
+            "post",
+            "https://api.github.com/issues",
+            grant_id="gh",
+            timeout_ms=3000,
+        )
+        res_fetch = fetch_tool("hello")
+        self.assertEqual(res_fetch["status"], "ok")
+
+        self.assertEqual(
+            client.recorded,
+            [
+                {
+                    "op": "run_tool",
+                    "executable": "git",
+                    "args": ["status", "--short"],
+                    "env_overrides": [],
+                    "working_dir": ".",
+                },
+                {
+                    "op": "http_fetch",
+                    "method": "POST",
+                    "url": "https://api.github.com/issues",
+                    "headers": [],
+                    "body_b64": base64.b64encode(b"hello").decode("ascii"),
+                    "grant_id": "gh",
+                    "timeout_ms": 3000,
+                },
+            ],
+        )
+
+        # Denied fails closed without running wrapped callable
+        called = False
+
+        def side_effect(x: int) -> int:
+            nonlocal called
+            called = True
+            return x + 1
+
+        denied_client = _RecordingClient(
+            [{"status": "denied", "reason": "policy forbid", "remediation": "remove rule"}]
+        )
+        denied_wrapper = WardlineToolWrapper(denied_client)
+        guarded_fn = denied_wrapper.wrap_callable("calc", side_effect)
+        with self.assertRaises(DeniedError):
+            guarded_fn(41)
+        self.assertFalse(called)
+
+        # Panic-frozen guard snapshot fails closed without running wrapped callable
+        frozen_client = _RecordingClient(
+            [{"status": "ok", "payload": {"policy_name": "p", "panic_frozen": True}}]
+        )
+        frozen_fn = WardlineToolWrapper(frozen_client).wrap_callable("calc", side_effect)
+        with self.assertRaises(DeniedError):
+            frozen_fn(41)
+        self.assertFalse(called)
+
+        # ApprovalRequired fails closed by default
+        approval_client = _RecordingClient(
+            [
+                {
+                    "status": "approval_required",
+                    "ticket_id": "33333333-3333-3333-3333-333333333333",
+                    "action_digest_hex": "deadbeef",
+                    "scope_key": "exec:cargo",
+                    "reason": "needs HITL",
+                }
+            ]
+        )
+        tool_no_cb = WardlineToolWrapper(approval_client).wrap_exec("cargo")
+        with self.assertRaises(ApprovalRequiredError):
+            tool_no_cb("build")
+
+        # Approval callback returning a ticket retries once with approval_ticket_id
+        retry_client = _RecordingClient(
+            [
+                {
+                    "status": "approval_required",
+                    "ticket_id": "44444444-4444-4444-4444-444444444444",
+                    "action_digest_hex": "cafebabe",
+                    "scope_key": "exec:cargo",
+                    "reason": "needs HITL",
+                },
+                {"status": "ok", "payload": {"exit_code": 0}},
+            ]
+        )
+        retry_wrapper = WardlineToolWrapper(
+            retry_client, on_approval_required=lambda err: err.ticket_id
+        )
+        res_retry = retry_wrapper.wrap_exec("cargo")("test")
+        self.assertEqual(res_retry["status"], "ok")
+        self.assertEqual(
+            retry_client.recorded[1]["approval_ticket_id"],
+            "44444444-4444-4444-4444-444444444444",
+        )
+
+        # Healthy guard allows wrapped callable to execute
+        ok_client = _RecordingClient(
+            [{"status": "ok", "payload": {"policy_name": "p", "panic_frozen": False}}]
+        )
+        ok_fn = WardlineToolWrapper(ok_client).wrap_callable("calc", side_effect)
+        self.assertEqual(ok_fn(41), 42)
+        self.assertTrue(called)
 
 
 if __name__ == "__main__":

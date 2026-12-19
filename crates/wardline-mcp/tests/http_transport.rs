@@ -465,3 +465,200 @@ fn streamable_http_session_lifecycle_json_sse_notifications_batch_and_delete() {
     handle.shutdown();
     handle.join();
 }
+
+fn send_raw_http(addr: SocketAddr, wire: &[u8]) -> HttpReply {
+    let mut stream = TcpStream::connect(addr).expect("connect to MCP HTTP server");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .expect("set write timeout");
+    stream.write_all(wire).expect("write raw HTTP request");
+    stream.flush().expect("flush raw HTTP request");
+
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+                ) && !raw.is_empty() =>
+            {
+                break;
+            }
+            Err(e) => panic!("HTTP response read error: {e}"),
+        }
+    }
+
+    let split_pos = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP response header terminator");
+    let header_str = std::str::from_utf8(&raw[..split_pos]).expect("UTF-8 HTTP headers");
+    let body_str = String::from_utf8(raw[split_pos + 4..].to_vec()).expect("UTF-8 HTTP body");
+
+    let mut lines = header_str.split("\r\n");
+    let status_line = lines.next().expect("HTTP status line");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .expect("HTTP status code")
+        .parse()
+        .expect("numeric status code");
+
+    let mut parsed_headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            parsed_headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    HttpReply {
+        status,
+        headers: parsed_headers,
+        body: body_str,
+    }
+}
+
+#[test]
+fn f7_loopback_host_rebinding_sec_fetch_site_and_authoritative_allowed_origins() {
+    let handle = spawn_test_server(McpHttpConfig::default(), vec![]);
+    let addr = handle.bind_addr();
+    let auth_hdr = format!("Bearer {}", handle.auth_token());
+    let init_body = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+
+    // 1. DNS rebinding Host header on GET /healthz -> 403 Forbidden.
+    let rebind_healthz = send_raw_http(
+        addr,
+        b"GET /healthz HTTP/1.1\r\nHost: rebind.attacker.example:8788\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(rebind_healthz.status, 403);
+
+    // Missing Host header on loopback listener -> 403 Forbidden.
+    let missing_host = send_raw_http(addr, b"GET /healthz HTTP/1.1\r\nConnection: close\r\n\r\n");
+    assert_eq!(missing_host.status, 403);
+
+    // Duplicate Host header on loopback listener -> 403 Forbidden.
+    let dup_host = send_raw_http(
+        addr,
+        b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: rebind.attacker.example\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(dup_host.status, 403);
+
+    // DNS rebinding Host header on POST /mcp -> 403 Forbidden even with valid Bearer token.
+    let rebind_mcp = send_raw_http(
+        addr,
+        format!(
+            "POST /mcp HTTP/1.1\r\nHost: rebind.attacker.example:8788\r\nAuthorization: {auth_hdr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            init_body.len(),
+            std::str::from_utf8(init_body).unwrap()
+        )
+        .as_bytes(),
+    );
+    assert_eq!(rebind_mcp.status, 403);
+
+    // Valid IPv6 loopback Host header -> 200 OK.
+    let v6_host = send_raw_http(
+        addr,
+        b"GET /healthz HTTP/1.1\r\nHost: [::1]:8788\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(v6_host.status, 200);
+
+    // 2. Sec-Fetch-Site outside same-origin/none -> 403 Forbidden on all routes.
+    for bad_sfs in ["cross-site", "same-site"] {
+        let sfs_health = send_http(addr, "GET", "/healthz", &[("Sec-Fetch-Site", bad_sfs)], b"");
+        assert_eq!(
+            sfs_health.status, 403,
+            "expected 403 on /healthz for Sec-Fetch-Site: {bad_sfs}"
+        );
+
+        let sfs_mcp = send_http(
+            addr,
+            "POST",
+            "/mcp",
+            &[("Authorization", &auth_hdr), ("Sec-Fetch-Site", bad_sfs)],
+            init_body,
+        );
+        assert_eq!(
+            sfs_mcp.status, 403,
+            "expected 403 on /mcp for Sec-Fetch-Site: {bad_sfs}"
+        );
+    }
+
+    for ok_sfs in ["same-origin", "none"] {
+        let sfs_ok = send_http(
+            addr,
+            "POST",
+            "/mcp",
+            &[("Authorization", &auth_hdr), ("Sec-Fetch-Site", ok_sfs)],
+            init_body,
+        );
+        assert_eq!(
+            sfs_ok.status, 200,
+            "expected 200 on /mcp for Sec-Fetch-Site: {ok_sfs}"
+        );
+    }
+
+    // Default allowed_origins includes http://[::1] and https://[::1].
+    for ipv6_origin in ["http://[::1]:3000", "https://[::1]:8443"] {
+        let ok_v6 = send_http(
+            addr,
+            "POST",
+            "/mcp",
+            &[("Authorization", &auth_hdr), ("Origin", ipv6_origin)],
+            init_body,
+        );
+        assert_eq!(
+            ok_v6.status, 200,
+            "expected 200 for default IPv6 loopback origin {ipv6_origin}"
+        );
+    }
+
+    handle.shutdown();
+    handle.join();
+
+    // 3. Empty allowed_origins must reject even loopback Origin headers (no hardcoded bypass).
+    let strict_cfg = McpHttpConfig {
+        allowed_origins: vec![],
+        ..McpHttpConfig::default()
+    };
+    let strict_handle = spawn_test_server(strict_cfg, vec![]);
+    let strict_addr = strict_handle.bind_addr();
+    let strict_auth = format!("Bearer {}", strict_handle.auth_token());
+
+    for loopback_origin in [
+        "http://localhost:9999",
+        "http://127.0.0.1:9999",
+        "http://[::1]:9999",
+    ] {
+        let rejected = send_http(
+            strict_addr,
+            "POST",
+            "/mcp",
+            &[("Authorization", &strict_auth), ("Origin", loopback_origin)],
+            init_body,
+        );
+        assert_eq!(
+            rejected.status, 403,
+            "empty allowed_origins must reject Origin '{loopback_origin}'"
+        );
+    }
+
+    // Non-browser client without Origin header still succeeds.
+    let no_origin = send_http(
+        strict_addr,
+        "POST",
+        "/mcp",
+        &[("Authorization", &strict_auth)],
+        init_body,
+    );
+    assert_eq!(no_origin.status, 200);
+
+    strict_handle.shutdown();
+    strict_handle.join();
+}

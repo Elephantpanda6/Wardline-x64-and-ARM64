@@ -4,7 +4,7 @@ use std::hint::black_box;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -15,13 +15,14 @@ use serde_json::json;
 use wardline_core::capability::host_matches_pattern;
 use wardline_core::NetMethod;
 use wardline_policy::{method_is_token, CompiledPolicy, DestinationRule, EgressMode};
-use wardline_vault::VaultStore;
+use wardline_vault::{SecretBytes, VaultStore};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::budgets::{BudgetStore, GLOBAL_BUDGET_KEY};
+use crate::budgets::{BudgetStore, InFlightBudgetGuard, GLOBAL_BUDGET_KEY};
 use crate::client::{
-    connect_pinned, is_valid_http_header_name, parse_content_length_strict,
-    resolve_and_pin_with_test_loopback, EgressClient, EgressRequest,
+    connect_pinned, is_explicit_loopback_host, is_valid_http_header_name,
+    parse_content_length_strict, resolve_and_pin_with_test_loopback, trim_http_ows, EgressClient,
+    EgressRequest,
 };
 use crate::stream::{
     read_response_head_streaming, scrub_headers, HeadReadFailure, IncrementalChunkedDecoder,
@@ -35,7 +36,7 @@ const ACCEPT_POLL_MS: u64 = 10;
 const TUNNEL_POLL_MS: u64 = 100;
 
 /// Configuration for the transparent Wardline HTTP/HTTPS/SSE egress proxy.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ProxyConfig {
     pub bind_addr: String,
     pub auth_token: Option<String>,
@@ -45,6 +46,27 @@ pub struct ProxyConfig {
     pub max_response_bytes: usize,
     pub connect_timeout_ms: u64,
     pub io_timeout_ms: u64,
+}
+
+impl std::fmt::Debug for ProxyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyConfig")
+            .field("bind_addr", &self.bind_addr)
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("allow_connect_tunnel", &self.allow_connect_tunnel)
+            .field(
+                "allow_loopback_upstream_for_tests",
+                &self.allow_loopback_upstream_for_tests,
+            )
+            .field("max_request_bytes", &self.max_request_bytes)
+            .field("max_response_bytes", &self.max_response_bytes)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .field("io_timeout_ms", &self.io_timeout_ms)
+            .finish()
+    }
 }
 
 impl Default for ProxyConfig {
@@ -223,21 +245,22 @@ pub fn start_egress_proxy(
     policy: Arc<CompiledPolicy>,
     vault: Option<Arc<VaultStore>>,
     budgets: Option<Arc<BudgetStore>>,
-    config: ProxyConfig,
+    mut config: ProxyConfig,
 ) -> Result<EgressProxyHandle, EgressError> {
     if config.max_request_bytes == 0 || config.max_response_bytes == 0 {
         return Err(EgressError::PolicyDenied(
             "proxy max_request_bytes and max_response_bytes must be greater than zero".into(),
         ));
     }
-    let auth_token = match &config.auth_token {
-        Some(tok) => {
+    let auth_token = match config.auth_token.take() {
+        Some(mut tok) => {
             if tok.trim().is_empty() {
+                tok.zeroize();
                 return Err(EgressError::PolicyDenied(
                     "proxy auth_token cannot be empty or whitespace-only".into(),
                 ));
             }
-            Some(Zeroizing::new(tok.clone()))
+            Some(Zeroizing::new(tok))
         }
         None => None,
     };
@@ -302,6 +325,7 @@ pub fn start_egress_proxy(
                             }
                         };
                         if !reserved {
+                            let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
                             let _ = write_json_error(
                                 &mut stream,
                                 503,
@@ -430,6 +454,33 @@ fn http_reason_phrase(status: u16) -> &'static str {
     }
 }
 
+fn scrub_error_reason(
+    reason: &str,
+    secrets: Option<&[(String, SecretBytes)]>,
+    vault: Option<&VaultStore>,
+) -> String {
+    if let Some(pairs) = secrets {
+        if pairs.is_empty() {
+            return reason.to_string();
+        }
+        let mut scrubber = StreamScrubber::from_labeled_secrets(pairs);
+        let mut out = scrubber.push(reason.as_bytes());
+        out.extend_from_slice(&scrubber.finish());
+        return String::from_utf8_lossy(&out).into_owned();
+    }
+    if let Some(v) = vault {
+        if let Ok(pairs) = v.all_secrets_for_scrubbing() {
+            if !pairs.is_empty() {
+                let mut scrubber = StreamScrubber::from_labeled_secrets(&pairs);
+                let mut out = scrubber.push(reason.as_bytes());
+                out.extend_from_slice(&scrubber.finish());
+                return String::from_utf8_lossy(&out).into_owned();
+            }
+        }
+    }
+    reason.to_string()
+}
+
 fn write_json_error(
     stream: &mut TcpStream,
     status: u16,
@@ -472,6 +523,7 @@ struct ParsedClientRequestHead {
 
 enum ClientReadError {
     EmptyEof,
+    TimedOut,
     BadRequest(String),
     PayloadTooLarge(String),
     Io,
@@ -493,7 +545,7 @@ fn validate_request_transfer_encoding(
             })?;
             let tokens: Vec<&str> = raw
                 .split(',')
-                .map(str::trim)
+                .map(trim_http_ows)
                 .filter(|t| !t.is_empty())
                 .collect();
             if tokens.is_empty() {
@@ -504,10 +556,10 @@ fn validate_request_transfer_encoding(
             for tok in tokens {
                 if tok.eq_ignore_ascii_case("chunked") {
                     chunked_count += 1;
-                } else if !tok.eq_ignore_ascii_case("identity") {
-                    return Err(ClientReadError::BadRequest(format!(
-                        "unsupported request Transfer-Encoding '{tok}'"
-                    )));
+                } else {
+                    return Err(ClientReadError::BadRequest(
+                        "unsupported request Transfer-Encoding".into(),
+                    ));
                 }
             }
         }
@@ -522,18 +574,42 @@ fn validate_request_transfer_encoding(
             "duplicate chunked Transfer-Encoding header".into(),
         ));
     }
+    if has_te && chunked_count != 1 {
+        return Err(ClientReadError::BadRequest(
+            "unsupported request Transfer-Encoding".into(),
+        ));
+    }
     Ok(chunked_count == 1)
 }
 
 fn read_client_request_head(
     client: &mut TcpStream,
     max_request_bytes: usize,
+    deadline: Instant,
+    shutdown: &AtomicBool,
 ) -> Result<ParsedClientRequestHead, ClientReadError> {
     let header_cap = max_request_bytes.min(MAX_REQUEST_HEADER_BYTES);
     let mut buf = Zeroizing::new(Vec::with_capacity(1024));
     let mut chunk = Zeroizing::new([0u8; 4096]);
 
     loop {
+        if shutdown.load(Ordering::Acquire) {
+            chunk.zeroize();
+            return Err(ClientReadError::Io);
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            chunk.zeroize();
+            return if buf.is_empty() {
+                Err(ClientReadError::EmptyEof)
+            } else {
+                Err(ClientReadError::TimedOut)
+            };
+        }
+        let _ = client.set_read_timeout(Some(
+            rem.clamp(Duration::from_millis(1), Duration::from_millis(500)),
+        ));
+
         let n = match client.read(&mut chunk[..]) {
             Ok(0) => {
                 chunk.zeroize();
@@ -546,6 +622,17 @@ fn read_client_request_head(
             }
             Ok(n) => n,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                if Instant::now() >= deadline {
+                    chunk.zeroize();
+                    return if buf.is_empty() {
+                        Err(ClientReadError::EmptyEof)
+                    } else {
+                        Err(ClientReadError::TimedOut)
+                    };
+                }
+                continue;
+            }
             Err(_) => {
                 chunk.zeroize();
                 return Err(ClientReadError::Io);
@@ -648,6 +735,8 @@ fn read_client_request_body(
     client: &mut TcpStream,
     head: &ParsedClientRequestHead,
     max_request_bytes: usize,
+    deadline: Instant,
+    shutdown: &AtomicBool,
 ) -> Result<Vec<u8>, ClientReadError> {
     let max_body = max_request_bytes.saturating_sub(head.header_bytes);
     if head.is_chunked {
@@ -672,6 +761,18 @@ fn read_client_request_body(
         }
         let mut scratch = Zeroizing::new([0u8; 4096]);
         while !decoder.is_done() {
+            if shutdown.load(Ordering::Acquire) {
+                scratch.zeroize();
+                return Err(ClientReadError::Io);
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                scratch.zeroize();
+                return Err(ClientReadError::TimedOut);
+            }
+            let _ = client.set_read_timeout(Some(
+                rem.clamp(Duration::from_millis(1), Duration::from_millis(500)),
+            ));
             let n = match client.read(&mut scratch[..]) {
                 Ok(0) => {
                     scratch.zeroize();
@@ -681,6 +782,13 @@ fn read_client_request_body(
                 }
                 Ok(n) => n,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    if Instant::now() >= deadline {
+                        scratch.zeroize();
+                        return Err(ClientReadError::TimedOut);
+                    }
+                    continue;
+                }
                 Err(_) => {
                     scratch.zeroize();
                     return Err(ClientReadError::Io);
@@ -719,11 +827,23 @@ fn read_client_request_body(
             "request body of {cl} bytes exceeded max_request_bytes limit"
         )));
     }
-    let mut body = Vec::with_capacity(cl);
+    let mut body = Vec::with_capacity(cl.min(64 * 1024));
     let initial_take = cl.min(head.excess.len());
     body.extend_from_slice(&head.excess[..initial_take]);
     let mut scratch = Zeroizing::new([0u8; 4096]);
     while body.len() < cl {
+        if shutdown.load(Ordering::Acquire) {
+            scratch.zeroize();
+            return Err(ClientReadError::Io);
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            scratch.zeroize();
+            return Err(ClientReadError::TimedOut);
+        }
+        let _ = client.set_read_timeout(Some(
+            rem.clamp(Duration::from_millis(1), Duration::from_millis(500)),
+        ));
         let want = (cl - body.len()).min(scratch.len());
         let n = match client.read(&mut scratch[..want]) {
             Ok(0) => {
@@ -734,6 +854,13 @@ fn read_client_request_body(
             }
             Ok(n) => n,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                if Instant::now() >= deadline {
+                    scratch.zeroize();
+                    return Err(ClientReadError::TimedOut);
+                }
+                continue;
+            }
             Err(_) => {
                 scratch.zeroize();
                 return Err(ClientReadError::Io);
@@ -969,14 +1096,67 @@ fn parse_connect_authority(target: &str) -> Result<(String, u16), String> {
     Ok((host, port))
 }
 
+fn extract_host_from_spec_local(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let without_scheme = if trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        &trimmed[8..]
+    } else if trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
+        &trimmed[7..]
+    } else {
+        trimmed
+    };
+    let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if let Some(rest_v6) = authority.strip_prefix('[') {
+        rest_v6.split(']').next().unwrap_or(authority)
+    } else if let Some((h, port_part)) = authority.rsplit_once(':') {
+        if !port_part.is_empty() && port_part.bytes().all(|b| b.is_ascii_digit()) {
+            h
+        } else {
+            authority
+        }
+    } else {
+        authority
+    }
+}
+
+fn connect_requires_http_approval(policy: &CompiledPolicy, host: &str) -> bool {
+    if policy.manifest.approvals.require_on_network_post {
+        return true;
+    }
+    policy.manifest.approvals.require_for.iter().any(|rule| {
+        if !rule.action.eq_ignore_ascii_case("http") {
+            return false;
+        }
+        rule.hosts.is_empty()
+            || rule.hosts.iter().any(|h| {
+                let resolved = policy
+                    .resolve_destination_alias(h)
+                    .map(|d| extract_host_from_spec_local(&d.host))
+                    .unwrap_or(h.as_str());
+                host_matches_pattern(host, resolved)
+            })
+    })
+}
+
 fn find_connect_rule<'a>(
     policy: &'a CompiledPolicy,
     host: &str,
     port: u16,
+    allow_loopback_for_tests: bool,
 ) -> Option<&'a DestinationRule> {
+    let loopback_http_ok = allow_loopback_for_tests && is_explicit_loopback_host(host);
     let mut best: Option<(&'a DestinationRule, (bool, bool))> = None;
     for rule in &policy.destination_rules {
         if rule.port != port || !host_matches_pattern(host, &rule.host_pattern) {
+            continue;
+        }
+        if rule.scheme != "https" && !(loopback_http_ok && rule.scheme == "http") {
             continue;
         }
         let score = (rule.alias.is_some(), !rule.host_pattern.starts_with("*."));
@@ -993,12 +1173,31 @@ fn find_connect_rule<'a>(
 
 fn handle_client_connection(mut client: TcpStream, ctx: Arc<ProxyContext>) {
     let io_timeout = Duration::from_millis(ctx.config.io_timeout_ms.max(200));
+    let request_deadline = Instant::now() + io_timeout;
     let _ = client.set_read_timeout(Some(io_timeout));
     let _ = client.set_write_timeout(Some(io_timeout));
 
-    let head = match read_client_request_head(&mut client, ctx.config.max_request_bytes) {
+    let mut head = match read_client_request_head(
+        &mut client,
+        ctx.config.max_request_bytes,
+        request_deadline,
+        &ctx.shutdown,
+    ) {
         Ok(h) => h,
         Err(ClientReadError::EmptyEof) | Err(ClientReadError::Io) => return,
+        Err(ClientReadError::TimedOut) => {
+            ctx.stats.requests_total.fetch_add(1, Ordering::AcqRel);
+            ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
+            let _ = client.set_write_timeout(Some(Duration::from_millis(250)));
+            let _ = write_json_error(
+                &mut client,
+                408,
+                "request_timeout",
+                "client request timed out",
+                None,
+            );
+            return;
+        }
         Err(ClientReadError::PayloadTooLarge(msg)) => {
             ctx.stats.requests_total.fetch_add(1, Ordering::AcqRel);
             ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
@@ -1015,7 +1214,15 @@ fn handle_client_connection(mut client: TcpStream, ctx: Arc<ProxyContext>) {
 
     ctx.stats.requests_total.fetch_add(1, Ordering::AcqRel);
 
-    if !verify_proxy_auth(&head.headers, ctx.auth_token.as_deref().map(String::as_str)) {
+    let auth_ok = verify_proxy_auth(&head.headers, ctx.auth_token.as_deref().map(String::as_str));
+    for (name, value) in &mut head.headers {
+        if name.eq_ignore_ascii_case("proxy-authorization")
+            || name.eq_ignore_ascii_case("x-wardline-proxy-token")
+        {
+            value.zeroize();
+        }
+    }
+    if !auth_ok {
         ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
         let _ = write_json_error(
             &mut client,
@@ -1028,6 +1235,17 @@ fn handle_client_connection(mut client: TcpStream, ctx: Arc<ProxyContext>) {
     }
 
     if head.method == "CONNECT" {
+        if head.content_length.is_some() || head.is_chunked {
+            ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
+            let _ = write_json_error(
+                &mut client,
+                400,
+                "bad_request",
+                "CONNECT request must not include Content-Length or Transfer-Encoding",
+                None,
+            );
+            return;
+        }
         handle_connect_tunnel(client, &head.target, &head.excess, &ctx);
         return;
     }
@@ -1047,8 +1265,26 @@ fn handle_client_connection(mut client: TcpStream, ctx: Arc<ProxyContext>) {
         return;
     };
 
-    let body = match read_client_request_body(&mut client, &head, ctx.config.max_request_bytes) {
+    let body = match read_client_request_body(
+        &mut client,
+        &head,
+        ctx.config.max_request_bytes,
+        request_deadline,
+        &ctx.shutdown,
+    ) {
         Ok(b) => b,
+        Err(ClientReadError::TimedOut) => {
+            ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
+            let _ = client.set_write_timeout(Some(Duration::from_millis(250)));
+            let _ = write_json_error(
+                &mut client,
+                408,
+                "request_timeout",
+                "client request body timed out",
+                None,
+            );
+            return;
+        }
         Err(ClientReadError::PayloadTooLarge(msg)) => {
             ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
             let _ = write_json_error(&mut client, 413, "payload_too_large", &msg, None);
@@ -1129,7 +1365,7 @@ fn handle_client_connection(mut client: TcpStream, ctx: Arc<ProxyContext>) {
     }
 }
 
-fn is_response_hop_by_hop(name: &str) -> bool {
+fn is_response_hop_by_hop(name: &str, connection_tokens: &[String]) -> bool {
     name.eq_ignore_ascii_case("connection")
         || name.eq_ignore_ascii_case("keep-alive")
         || name.eq_ignore_ascii_case("proxy-connection")
@@ -1138,6 +1374,9 @@ fn is_response_hop_by_hop(name: &str) -> bool {
         || name.eq_ignore_ascii_case("te")
         || name.eq_ignore_ascii_case("trailer")
         || name.eq_ignore_ascii_case("upgrade")
+        || connection_tokens
+            .iter()
+            .any(|tok| name.eq_ignore_ascii_case(tok))
 }
 
 fn write_http_chunk(client: &mut TcpStream, data: &[u8]) -> std::io::Result<u64> {
@@ -1192,9 +1431,11 @@ fn handle_http_forward(
                 EgressError::ApprovalRequired { .. } => (403, "approval_required"),
                 EgressError::CredentialError(_) => (403, "credential_error"),
                 EgressError::ByteBudgetExceeded(_) => (403, "byte_budget_exceeded"),
+                EgressError::ResponseTooLarge(_) => (502, "response_too_large"),
                 EgressError::Transport(_) => (502, "bad_gateway"),
             };
-            let _ = write_json_error(&mut client, status, code, &err.to_string(), None);
+            let clean_reason = scrub_error_reason(&err.to_string(), None, ctx.vault.as_deref());
+            let _ = write_json_error(&mut client, status, code, &clean_reason, None);
             return;
         }
     };
@@ -1203,29 +1444,43 @@ fn handle_http_forward(
         ctx.stats.secrets_injected.fetch_add(1, Ordering::AcqRel);
     }
 
-    let head =
-        match read_response_head_streaming(&mut opened.stream, opened.live_cap, opened.deadline) {
-            Ok(h) => h,
-            Err(HeadReadFailure::BudgetTripped { total_read }) => {
-                let _ = egress_client.record_stream_bytes(
-                    &opened.budget_key,
-                    opened.host_max_bytes,
-                    opened.global_max_bytes,
-                    total_read,
-                    true,
-                    opened.live_cap,
-                );
-                ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
-                let _ = write_json_error(
-                    &mut client,
-                    403,
-                    "byte_budget_exceeded",
-                    &format!("response exceeded byte cap of {} bytes", opened.live_cap),
-                    None,
-                );
-                return;
-            }
-            Err(HeadReadFailure::Error { err, total_read }) => {
+    let mut in_flight = InFlightBudgetGuard::new(
+        ctx.budgets.as_deref(),
+        &[
+            (opened.budget_key.as_str(), opened.host_max_bytes),
+            (GLOBAL_BUDGET_KEY, opened.global_max_bytes),
+        ],
+    );
+
+    let head = match read_response_head_streaming(
+        &mut opened.stream,
+        opened.live_cap,
+        opened.deadline,
+        &mut in_flight,
+    ) {
+        Ok(h) => h,
+        Err(HeadReadFailure::BudgetTripped { total_read }) => {
+            let _ = egress_client.record_stream_bytes(
+                &opened.budget_key,
+                opened.host_max_bytes,
+                opened.global_max_bytes,
+                total_read,
+                true,
+                opened.live_cap,
+            );
+            in_flight.release_all();
+            ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
+            let _ = write_json_error(
+                &mut client,
+                403,
+                "byte_budget_exceeded",
+                &format!("response exceeded byte cap of {} bytes", opened.live_cap),
+                None,
+            );
+            return;
+        }
+        Err(HeadReadFailure::Error { err, total_read }) => {
+            if total_read > 0 {
                 let _ = egress_client.record_stream_bytes(
                     &opened.budget_key,
                     opened.host_max_bytes,
@@ -1234,17 +1489,29 @@ fn handle_http_forward(
                     false,
                     opened.live_cap,
                 );
-                ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
-                let _ = write_json_error(&mut client, 502, "bad_gateway", &err.to_string(), None);
-                return;
             }
-        };
+            in_flight.release_all();
+            ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
+            let clean_reason =
+                scrub_error_reason(&err.to_string(), Some(&opened.scrub_secrets), None);
+            let _ = write_json_error(&mut client, 502, "bad_gateway", &clean_reason, None);
+            return;
+        }
+    };
 
     let (scrubbed_headers, header_hits) = scrub_headers(&head.raw_headers, &opened.scrub_secrets);
+    let mut response_connection_tokens: Vec<String> = Vec::new();
+    for (k, v) in &scrubbed_headers {
+        if k.eq_ignore_ascii_case("connection") {
+            for tok in v.split(',').map(trim_http_ows).filter(|t| !t.is_empty()) {
+                response_connection_tokens.push(tok.to_ascii_lowercase());
+            }
+        }
+    }
     let safe_headers: Vec<(String, String)> = scrubbed_headers
         .into_iter()
         .filter(|(k, v)| {
-            !is_response_hop_by_hop(k)
+            !is_response_hop_by_hop(k, &response_connection_tokens)
                 && is_valid_http_header_name(k)
                 && !v.contains(['\0', '\r', '\n'])
         })
@@ -1255,6 +1522,13 @@ fn handle_http_forward(
             && v.to_ascii_lowercase().contains("text/event-stream")
     });
     let expect_body = method != NetMethod::Head && !matches!(head.status, 100..=199 | 204 | 304);
+    let max_scrubbed_bytes = (ctx.config.max_response_bytes as u64).min(
+        ctx.policy
+            .manifest
+            .credentials
+            .max_bytes_per_request
+            .max(4096),
+    );
     let mut body_scrubber = StreamScrubber::from_labeled_secrets(&opened.scrub_secrets);
     let mut chunk_decoder = if head.is_chunked {
         Some(IncrementalChunkedDecoder::new())
@@ -1265,7 +1539,53 @@ fn handle_http_forward(
     let mut total_read = head.total_wire_read;
     let mut body_wire_read: u64 = head.initial_body.len() as u64;
 
+    if !expect_body && !head.initial_body.is_empty() {
+        if total_read > 0 {
+            let _ = egress_client.record_stream_bytes(
+                &opened.budget_key,
+                opened.host_max_bytes,
+                opened.global_max_bytes,
+                total_read,
+                false,
+                opened.live_cap,
+            );
+        }
+        in_flight.release_all();
+        ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
+        let _ = write_json_error(
+            &mut client,
+            502,
+            "bad_gateway",
+            "unexpected response body on bodyless HTTP response",
+            None,
+        );
+        return;
+    }
+
     if is_sse_response && expect_body {
+        if head.content_length.is_some_and(|cl| body_wire_read > cl) {
+            if total_read > 0 {
+                let _ = egress_client.record_stream_bytes(
+                    &opened.budget_key,
+                    opened.host_max_bytes,
+                    opened.global_max_bytes,
+                    total_read,
+                    false,
+                    opened.live_cap,
+                );
+            }
+            in_flight.release_all();
+            ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
+            let _ = write_json_error(
+                &mut client,
+                502,
+                "bad_gateway",
+                "unexpected trailing bytes after upstream Content-Length",
+                None,
+            );
+            return;
+        }
+
         // Stream scrubbed SSE chunks live using chunked transfer encoding.
         let phrase = http_reason_phrase(head.status);
         let mut head_wire = format!("HTTP/1.1 {} {phrase}\r\n", head.status);
@@ -1277,14 +1597,17 @@ fn handle_http_forward(
         }
         head_wire.push_str("Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
         if client.write_all(head_wire.as_bytes()).is_err() {
-            let _ = egress_client.record_stream_bytes(
-                &opened.budget_key,
-                opened.host_max_bytes,
-                opened.global_max_bytes,
-                total_read,
-                false,
-                opened.live_cap,
-            );
+            if total_read > 0 {
+                let _ = egress_client.record_stream_bytes(
+                    &opened.budget_key,
+                    opened.host_max_bytes,
+                    opened.global_max_bytes,
+                    total_read,
+                    false,
+                    opened.live_cap,
+                );
+            }
+            in_flight.release_all();
             return;
         }
         let _ = client.flush();
@@ -1293,29 +1616,25 @@ fn handle_http_forward(
         let mut budget_tripped = false;
         let mut stream_ok = true;
 
-        let initial_slice: &[u8] = if let Some(cl) = head.content_length {
-            let take = usize::try_from(cl)
-                .unwrap_or(usize::MAX)
-                .min(head.initial_body.len());
-            &head.initial_body[..take]
-        } else {
-            head.initial_body.as_slice()
-        };
-
-        if !initial_slice.is_empty() {
+        if !head.initial_body.is_empty() {
             let decoded_res: Result<Zeroizing<Vec<u8>>, EgressError> = match chunk_decoder.as_mut()
             {
-                Some(dec) => dec.push(initial_slice).map(Zeroizing::new),
-                None => Ok(Zeroizing::new(initial_slice.to_vec())),
+                Some(dec) => dec.push(head.initial_body.as_slice()).map(Zeroizing::new),
+                None => Ok(Zeroizing::new(head.initial_body.to_vec())),
             };
             match decoded_res {
                 Ok(decoded) => {
                     let scrubbed = body_scrubber.push(&decoded);
-                    match write_http_chunk(&mut client, &scrubbed) {
-                        Ok(written) => {
-                            proxied_body_bytes = proxied_body_bytes.saturating_add(written);
+                    if proxied_body_bytes.saturating_add(scrubbed.len() as u64) > max_scrubbed_bytes
+                    {
+                        stream_ok = false;
+                    } else {
+                        match write_http_chunk(&mut client, &scrubbed) {
+                            Ok(written) => {
+                                proxied_body_bytes = proxied_body_bytes.saturating_add(written);
+                            }
+                            Err(_) => stream_ok = false,
                         }
-                        Err(_) => stream_ok = false,
                     }
                 }
                 Err(_) => stream_ok = false,
@@ -1352,27 +1671,30 @@ fn handle_http_forward(
                 }
             };
             total_read = total_read.saturating_add(n as u64);
-            if total_read > opened.live_cap {
+            if total_read > opened.live_cap || in_flight.consume(n as u64).is_err() {
                 budget_tripped = true;
                 stream_ok = false;
                 break;
             }
-            let slice_end = if let Some(cl) = head.content_length {
-                let rem = usize::try_from(cl.saturating_sub(body_wire_read)).unwrap_or(usize::MAX);
-                n.min(rem)
-            } else {
-                n
-            };
             body_wire_read = body_wire_read.saturating_add(n as u64);
+            if head.content_length.is_some_and(|cl| body_wire_read > cl) {
+                stream_ok = false;
+                break;
+            }
 
             let decoded_res: Result<Zeroizing<Vec<u8>>, EgressError> = match chunk_decoder.as_mut()
             {
-                Some(dec) => dec.push(&scratch[..slice_end]).map(Zeroizing::new),
-                None => Ok(Zeroizing::new(scratch[..slice_end].to_vec())),
+                Some(dec) => dec.push(&scratch[..n]).map(Zeroizing::new),
+                None => Ok(Zeroizing::new(scratch[..n].to_vec())),
             };
             match decoded_res {
                 Ok(decoded) => {
                     let scrubbed = body_scrubber.push(&decoded);
+                    if proxied_body_bytes.saturating_add(scrubbed.len() as u64) > max_scrubbed_bytes
+                    {
+                        stream_ok = false;
+                        break;
+                    }
                     match write_http_chunk(&mut client, &scrubbed) {
                         Ok(written) => {
                             proxied_body_bytes = proxied_body_bytes.saturating_add(written);
@@ -1412,17 +1734,20 @@ fn handle_http_forward(
                 opened.live_cap,
             )
             .is_ok();
+        in_flight.release_all();
         let chunk_complete = match chunk_decoder {
             Some(ref dec) => dec.is_done(),
             None => true,
         };
+        let cl_complete = head.content_length.is_none_or(|cl| body_wire_read == cl);
 
         let (tail, body_hits) = body_scrubber.finish_with_hits();
+        let tail_fits = proxied_body_bytes.saturating_add(tail.len() as u64) <= max_scrubbed_bytes;
         ctx.stats.secrets_scrubbed.fetch_add(
             (header_hits.saturating_add(body_hits)) as u64,
             Ordering::AcqRel,
         );
-        if stream_ok && budget_ok && chunk_complete {
+        if stream_ok && budget_ok && chunk_complete && cl_complete && tail_fits {
             let tail_written = write_http_chunk(&mut client, &tail).unwrap_or(0);
             proxied_body_bytes = proxied_body_bytes.saturating_add(tail_written);
             ctx.stats.requests_allowed.fetch_add(1, Ordering::AcqRel);
@@ -1443,47 +1768,84 @@ fn handle_http_forward(
     }
 
     // Buffered response path: read full bounded body, validate framing, scrub completely, then
-    // emit exact Content-Length matching the scrubbed output.
+    // emit exact Content-Length matching the scrubbed output (omitted on 1xx/204).
     let mut scrubbed_body = Vec::new();
     let mut budget_tripped = false;
 
     if expect_body {
-        let initial_slice: &[u8] = if let Some(cl) = head.content_length {
-            let take = usize::try_from(cl)
-                .unwrap_or(usize::MAX)
-                .min(head.initial_body.len());
-            &head.initial_body[..take]
-        } else {
-            head.initial_body.as_slice()
-        };
+        if head.content_length.is_some_and(|cl| body_wire_read > cl) {
+            if total_read > 0 {
+                let _ = egress_client.record_stream_bytes(
+                    &opened.budget_key,
+                    opened.host_max_bytes,
+                    opened.global_max_bytes,
+                    total_read,
+                    false,
+                    opened.live_cap,
+                );
+            }
+            in_flight.release_all();
+            ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
+            let _ = write_json_error(
+                &mut client,
+                502,
+                "bad_gateway",
+                "unexpected trailing bytes after upstream Content-Length",
+                None,
+            );
+            return;
+        }
 
-        if !initial_slice.is_empty() {
+        if !head.initial_body.is_empty() {
             let decoded: Zeroizing<Vec<u8>> = match chunk_decoder.as_mut() {
-                Some(dec) => match dec.push(initial_slice) {
+                Some(dec) => match dec.push(head.initial_body.as_slice()) {
                     Ok(d) => Zeroizing::new(d),
                     Err(err) => {
-                        let _ = egress_client.record_stream_bytes(
-                            &opened.budget_key,
-                            opened.host_max_bytes,
-                            opened.global_max_bytes,
-                            total_read,
-                            false,
-                            opened.live_cap,
-                        );
+                        if total_read > 0 {
+                            let _ = egress_client.record_stream_bytes(
+                                &opened.budget_key,
+                                opened.host_max_bytes,
+                                opened.global_max_bytes,
+                                total_read,
+                                false,
+                                opened.live_cap,
+                            );
+                        }
+                        in_flight.release_all();
                         ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
-                        let _ = write_json_error(
-                            &mut client,
-                            502,
-                            "bad_gateway",
-                            &err.to_string(),
-                            None,
-                        );
+                        let clean_reason =
+                            scrub_error_reason(&err.to_string(), Some(&opened.scrub_secrets), None);
+                        let _ =
+                            write_json_error(&mut client, 502, "bad_gateway", &clean_reason, None);
                         return;
                     }
                 },
-                None => Zeroizing::new(initial_slice.to_vec()),
+                None => Zeroizing::new(head.initial_body.to_vec()),
             };
-            scrubbed_body.extend_from_slice(&body_scrubber.push(&decoded));
+            let out = body_scrubber.push(&decoded);
+            if (scrubbed_body.len().saturating_add(out.len()) as u64) > max_scrubbed_bytes {
+                if total_read > 0 {
+                    let _ = egress_client.record_stream_bytes(
+                        &opened.budget_key,
+                        opened.host_max_bytes,
+                        opened.global_max_bytes,
+                        total_read,
+                        false,
+                        opened.live_cap,
+                    );
+                }
+                in_flight.release_all();
+                ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
+                let _ = write_json_error(
+                    &mut client,
+                    502,
+                    "response_too_large",
+                    "scrubbed upstream response exceeded maximum allowed size",
+                    None,
+                );
+                return;
+            }
+            scrubbed_body.extend_from_slice(&out);
         }
 
         let mut need_more = !chunk_decoder
@@ -1500,14 +1862,17 @@ fn handle_http_forward(
             let now = Instant::now();
             if now >= opened.deadline {
                 scratch.zeroize();
-                let _ = egress_client.record_stream_bytes(
-                    &opened.budget_key,
-                    opened.host_max_bytes,
-                    opened.global_max_bytes,
-                    total_read,
-                    false,
-                    opened.live_cap,
-                );
+                if total_read > 0 {
+                    let _ = egress_client.record_stream_bytes(
+                        &opened.budget_key,
+                        opened.host_max_bytes,
+                        opened.global_max_bytes,
+                        total_read,
+                        false,
+                        opened.live_cap,
+                    );
+                }
+                in_flight.release_all();
                 ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
                 let _ = write_json_error(
                     &mut client,
@@ -1527,37 +1892,7 @@ fn handle_http_forward(
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) => {
                     scratch.zeroize();
-                    let _ = egress_client.record_stream_bytes(
-                        &opened.budget_key,
-                        opened.host_max_bytes,
-                        opened.global_max_bytes,
-                        total_read,
-                        false,
-                        opened.live_cap,
-                    );
-                    ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
-                    let _ = write_json_error(&mut client, 502, "bad_gateway", &e.to_string(), None);
-                    return;
-                }
-            };
-            total_read = total_read.saturating_add(n as u64);
-            if total_read > opened.live_cap {
-                budget_tripped = true;
-                break;
-            }
-            let slice_end = if let Some(cl) = head.content_length {
-                let rem = usize::try_from(cl.saturating_sub(body_wire_read)).unwrap_or(usize::MAX);
-                n.min(rem)
-            } else {
-                n
-            };
-            body_wire_read = body_wire_read.saturating_add(n as u64);
-
-            let decoded: Zeroizing<Vec<u8>> = match chunk_decoder.as_mut() {
-                Some(dec) => match dec.push(&scratch[..slice_end]) {
-                    Ok(d) => Zeroizing::new(d),
-                    Err(err) => {
-                        scratch.zeroize();
+                    if total_read > 0 {
                         let _ = egress_client.record_stream_bytes(
                             &opened.budget_key,
                             opened.host_max_bytes,
@@ -1566,20 +1901,92 @@ fn handle_http_forward(
                             false,
                             opened.live_cap,
                         );
+                    }
+                    in_flight.release_all();
+                    ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
+                    let clean_reason =
+                        scrub_error_reason(&e.to_string(), Some(&opened.scrub_secrets), None);
+                    let _ = write_json_error(&mut client, 502, "bad_gateway", &clean_reason, None);
+                    return;
+                }
+            };
+            total_read = total_read.saturating_add(n as u64);
+            if total_read > opened.live_cap || in_flight.consume(n as u64).is_err() {
+                budget_tripped = true;
+                break;
+            }
+            body_wire_read = body_wire_read.saturating_add(n as u64);
+            if head.content_length.is_some_and(|cl| body_wire_read > cl) {
+                scratch.zeroize();
+                let _ = egress_client.record_stream_bytes(
+                    &opened.budget_key,
+                    opened.host_max_bytes,
+                    opened.global_max_bytes,
+                    total_read,
+                    false,
+                    opened.live_cap,
+                );
+                in_flight.release_all();
+                ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
+                let _ = write_json_error(
+                    &mut client,
+                    502,
+                    "bad_gateway",
+                    "unexpected trailing bytes after upstream Content-Length",
+                    None,
+                );
+                return;
+            }
+
+            let decoded: Zeroizing<Vec<u8>> = match chunk_decoder.as_mut() {
+                Some(dec) => match dec.push(&scratch[..n]) {
+                    Ok(d) => Zeroizing::new(d),
+                    Err(err) => {
+                        scratch.zeroize();
+                        if total_read > 0 {
+                            let _ = egress_client.record_stream_bytes(
+                                &opened.budget_key,
+                                opened.host_max_bytes,
+                                opened.global_max_bytes,
+                                total_read,
+                                false,
+                                opened.live_cap,
+                            );
+                        }
+                        in_flight.release_all();
                         ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
-                        let _ = write_json_error(
-                            &mut client,
-                            502,
-                            "bad_gateway",
-                            &err.to_string(),
-                            None,
-                        );
+                        let clean_reason =
+                            scrub_error_reason(&err.to_string(), Some(&opened.scrub_secrets), None);
+                        let _ =
+                            write_json_error(&mut client, 502, "bad_gateway", &clean_reason, None);
                         return;
                     }
                 },
-                None => Zeroizing::new(scratch[..slice_end].to_vec()),
+                None => Zeroizing::new(scratch[..n].to_vec()),
             };
-            scrubbed_body.extend_from_slice(&body_scrubber.push(&decoded));
+            let out = body_scrubber.push(&decoded);
+            if (scrubbed_body.len().saturating_add(out.len()) as u64) > max_scrubbed_bytes {
+                scratch.zeroize();
+                let _ = egress_client.record_stream_bytes(
+                    &opened.budget_key,
+                    opened.host_max_bytes,
+                    opened.global_max_bytes,
+                    total_read,
+                    false,
+                    opened.live_cap,
+                );
+                in_flight.release_all();
+                ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
+                let _ = write_json_error(
+                    &mut client,
+                    502,
+                    "response_too_large",
+                    "scrubbed upstream response exceeded maximum allowed size",
+                    None,
+                );
+                return;
+            }
+            scrubbed_body.extend_from_slice(&out);
 
             if chunk_decoder
                 .as_ref()
@@ -1595,20 +2002,23 @@ fn handle_http_forward(
         scratch.zeroize();
     }
 
-    if let Err(err) = egress_client.record_stream_bytes(
+    let rec_res = egress_client.record_stream_bytes(
         &opened.budget_key,
         opened.host_max_bytes,
         opened.global_max_bytes,
         total_read,
         budget_tripped,
         opened.live_cap,
-    ) {
+    );
+    in_flight.release_all();
+    if let Err(err) = rec_res {
         ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
+        let clean_reason = scrub_error_reason(&err.to_string(), Some(&opened.scrub_secrets), None);
         let _ = write_json_error(
             &mut client,
             403,
             "byte_budget_exceeded",
-            &err.to_string(),
+            &clean_reason,
             None,
         );
         return;
@@ -1628,9 +2038,44 @@ fn handle_http_forward(
                 return;
             }
         }
+        if let Some(cl) = head.content_length {
+            if body_wire_read < cl {
+                ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
+                let _ = write_json_error(
+                    &mut client,
+                    502,
+                    "bad_gateway",
+                    "truncated upstream HTTP response body before Content-Length",
+                    None,
+                );
+                return;
+            }
+            if body_wire_read > cl {
+                ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
+                let _ = write_json_error(
+                    &mut client,
+                    502,
+                    "bad_gateway",
+                    "unexpected trailing bytes after upstream Content-Length",
+                    None,
+                );
+                return;
+            }
+        }
     }
 
     let (tail, body_hits) = body_scrubber.finish_with_hits();
+    if (scrubbed_body.len().saturating_add(tail.len()) as u64) > max_scrubbed_bytes {
+        ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
+        let _ = write_json_error(
+            &mut client,
+            502,
+            "response_too_large",
+            "scrubbed upstream response exceeded maximum allowed size",
+            None,
+        );
+        return;
+    }
     scrubbed_body.extend_from_slice(&tail);
 
     let phrase = http_reason_phrase(head.status);
@@ -1641,10 +2086,10 @@ fn handle_http_forward(
         out_head.push_str(v);
         out_head.push_str("\r\n");
     }
-    out_head.push_str(&format!(
-        "Content-Length: {}\r\nConnection: close\r\n\r\n",
-        scrubbed_body.len()
-    ));
+    if !matches!(head.status, 100..=199 | 204) {
+        out_head.push_str(&format!("Content-Length: {}\r\n", scrubbed_body.len()));
+    }
+    out_head.push_str("Connection: close\r\n\r\n");
 
     ctx.stats.requests_allowed.fetch_add(1, Ordering::AcqRel);
     ctx.stats.secrets_scrubbed.fetch_add(
@@ -1666,12 +2111,14 @@ fn handle_http_forward(
 }
 
 struct TunnelRelayShared {
-    relayed_total: Arc<AtomicU64>,
+    relayed_additional: Arc<AtomicU64>,
     stats: Arc<ProxyStats>,
     cap_bytes: u64,
     stop: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     idle_timeout: Duration,
+    tunnel_deadline: Instant,
+    in_flight: Mutex<InFlightBudgetGuard<Arc<BudgetStore>>>,
 }
 
 fn relay_one_direction(mut src: TcpStream, mut dst: TcpStream, shared: Arc<TunnelRelayShared>) {
@@ -1682,6 +2129,12 @@ fn relay_one_direction(mut src: TcpStream, mut dst: TcpStream, shared: Arc<Tunne
             let _ = dst.shutdown(Shutdown::Write);
             break;
         }
+        if Instant::now() >= shared.tunnel_deadline {
+            shared.stop.store(true, Ordering::Release);
+            let _ = dst.shutdown(Shutdown::Both);
+            let _ = src.shutdown(Shutdown::Both);
+            break;
+        }
         match src.read(&mut buf) {
             Ok(0) => {
                 let _ = dst.shutdown(Shutdown::Write);
@@ -1690,8 +2143,14 @@ fn relay_one_direction(mut src: TcpStream, mut dst: TcpStream, shared: Arc<Tunne
             Ok(n) => {
                 last_activity = Instant::now();
                 let n_u64 = n as u64;
-                let prev = shared.relayed_total.fetch_add(n_u64, Ordering::AcqRel);
-                if prev.saturating_add(n_u64) > shared.cap_bytes {
+                let prev = shared.relayed_additional.fetch_add(n_u64, Ordering::AcqRel);
+                let over_cap = prev.saturating_add(n_u64) > shared.cap_bytes;
+                let in_flight_ok = !over_cap
+                    && shared
+                        .in_flight
+                        .lock()
+                        .is_ok_and(|mut g| g.consume(n_u64).is_ok());
+                if over_cap || !in_flight_ok {
                     shared.stop.store(true, Ordering::Release);
                     let _ = dst.shutdown(Shutdown::Both);
                     let _ = src.shutdown(Shutdown::Both);
@@ -1710,9 +2169,12 @@ fn relay_one_direction(mut src: TcpStream, mut dst: TcpStream, shared: Arc<Tunne
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                if last_activity.elapsed() >= shared.idle_timeout {
+                if last_activity.elapsed() >= shared.idle_timeout
+                    || Instant::now() >= shared.tunnel_deadline
+                {
                     shared.stop.store(true, Ordering::Release);
                     let _ = dst.shutdown(Shutdown::Both);
+                    let _ = src.shutdown(Shutdown::Both);
                     break;
                 }
             }
@@ -1782,7 +2244,12 @@ fn handle_connect_tunnel(
         return;
     }
 
-    let Some(matched_rule) = find_connect_rule(&ctx.policy, &host, port) else {
+    let Some(matched_rule) = find_connect_rule(
+        &ctx.policy,
+        &host,
+        port,
+        ctx.config.allow_loopback_upstream_for_tests,
+    ) else {
         ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
         let _ = write_json_error(
             &mut client,
@@ -1794,6 +2261,30 @@ fn handle_connect_tunnel(
         return;
     };
 
+    const ALL_METHODS: [NetMethod; 6] = [
+        NetMethod::Get,
+        NetMethod::Head,
+        NetMethod::Post,
+        NetMethod::Put,
+        NetMethod::Patch,
+        NetMethod::Delete,
+    ];
+    let narrows_path = matched_rule.path_prefix != "/" || !matched_rule.allow_subpaths;
+    let restricts_methods = !matched_rule.methods.is_empty()
+        && ALL_METHODS.iter().any(|&m| !matched_rule.allows_method(m));
+    let requires_approval = connect_requires_http_approval(&ctx.policy, &host);
+    if narrows_path || restricts_methods || requires_approval {
+        ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
+        let _ = write_json_error(
+            &mut client,
+            403,
+            "connect_tunnel_denied",
+            "CONNECT tunnel denied because policy requires approval or path/method inspection; use /proxy/<alias>/ reverse proxy instead",
+            None,
+        );
+        return;
+    }
+
     let addrs = match resolve_and_pin_with_test_loopback(
         &host,
         port,
@@ -1803,13 +2294,8 @@ fn handle_connect_tunnel(
         Ok(a) => a,
         Err(err) => {
             ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
-            let _ = write_json_error(
-                &mut client,
-                403,
-                "blocked_destination",
-                &err.to_string(),
-                None,
-            );
+            let clean_reason = scrub_error_reason(&err.to_string(), None, ctx.vault.as_deref());
+            let _ = write_json_error(&mut client, 403, "blocked_destination", &clean_reason, None);
             return;
         }
     };
@@ -1820,20 +2306,41 @@ fn handle_connect_tunnel(
     let global_max_bytes = ctx.policy.manifest.network.max_bytes_total;
     let global_max_reqs = ctx.policy.manifest.network.max_requests;
 
-    let mut live_cap = ctx.config.max_response_bytes as u64;
+    let per_req_cap = (ctx.config.max_response_bytes as u64).min(
+        ctx.policy
+            .manifest
+            .credentials
+            .max_bytes_per_request
+            .max(4096),
+    );
+    let excess_len = excess_bytes.len() as u64;
+    if excess_len > per_req_cap {
+        ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
+        let _ = write_json_error(
+            &mut client,
+            403,
+            "byte_budget_exceeded",
+            &format!("CONNECT payload exceeded byte cap of {per_req_cap} bytes"),
+            None,
+        );
+        return;
+    }
+
+    let mut live_cap = per_req_cap.saturating_sub(excess_len);
     if let Some(b_store) = ctx.budgets.as_deref() {
         if let Err(err) = b_store.check_and_reserve_request(
             &budget_key,
-            excess_bytes.len() as u64,
+            excess_len,
             host_max_bytes,
             host_max_reqs,
         ) {
             ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
+            let clean_reason = scrub_error_reason(&err.to_string(), None, ctx.vault.as_deref());
             let _ = write_json_error(
                 &mut client,
                 403,
                 "byte_budget_exceeded",
-                &err.to_string(),
+                &clean_reason,
                 None,
             );
             return;
@@ -1841,33 +2348,72 @@ fn handle_connect_tunnel(
         if global_max_bytes.is_some() || global_max_reqs.is_some() {
             if let Err(err) = b_store.check_and_reserve_request(
                 GLOBAL_BUDGET_KEY,
-                excess_bytes.len() as u64,
+                excess_len,
                 global_max_bytes,
                 global_max_reqs,
             ) {
                 ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
+                let clean_reason = scrub_error_reason(&err.to_string(), None, ctx.vault.as_deref());
                 let _ = write_json_error(
                     &mut client,
                     403,
                     "byte_budget_exceeded",
-                    &err.to_string(),
+                    &clean_reason,
                     None,
                 );
                 return;
             }
         }
-        if let Ok(Some(rem)) = b_store.remaining_bytes(&budget_key, host_max_bytes) {
-            live_cap = live_cap.min(rem);
+        match b_store.remaining_bytes(&budget_key, host_max_bytes) {
+            Ok(Some(rem)) => live_cap = live_cap.min(rem),
+            Ok(None) => {}
+            Err(err) => {
+                ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
+                let clean_reason = scrub_error_reason(&err.to_string(), None, ctx.vault.as_deref());
+                let _ =
+                    write_json_error(&mut client, 503, "budget_store_error", &clean_reason, None);
+                return;
+            }
         }
-        if let Ok(Some(rem_g)) = b_store.remaining_bytes(GLOBAL_BUDGET_KEY, global_max_bytes) {
-            live_cap = live_cap.min(rem_g);
+        match b_store.remaining_bytes(GLOBAL_BUDGET_KEY, global_max_bytes) {
+            Ok(Some(rem_g)) => live_cap = live_cap.min(rem_g),
+            Ok(None) => {}
+            Err(err) => {
+                ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
+                let clean_reason = scrub_error_reason(&err.to_string(), None, ctx.vault.as_deref());
+                let _ =
+                    write_json_error(&mut client, 503, "budget_store_error", &clean_reason, None);
+                return;
+            }
         }
     } else {
         if let Some(hb) = host_max_bytes {
-            live_cap = live_cap.min(hb);
+            if excess_len > hb {
+                ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
+                let _ = write_json_error(
+                    &mut client,
+                    403,
+                    "byte_budget_exceeded",
+                    &format!("CONNECT payload exceeded host byte cap of {hb} bytes"),
+                    None,
+                );
+                return;
+            }
+            live_cap = live_cap.min(hb.saturating_sub(excess_len));
         }
         if let Some(gb) = global_max_bytes {
-            live_cap = live_cap.min(gb);
+            if excess_len > gb {
+                ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
+                let _ = write_json_error(
+                    &mut client,
+                    403,
+                    "byte_budget_exceeded",
+                    &format!("CONNECT payload exceeded global byte cap of {gb} bytes"),
+                    None,
+                );
+                return;
+            }
+            live_cap = live_cap.min(gb.saturating_sub(excess_len));
         }
     }
 
@@ -1881,7 +2427,8 @@ fn handle_connect_tunnel(
         Ok(s) => s,
         Err(err) => {
             ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
-            let _ = write_json_error(&mut client, 502, "bad_gateway", &err.to_string(), None);
+            let clean_reason = scrub_error_reason(&err.to_string(), None, ctx.vault.as_deref());
+            let _ = write_json_error(&mut client, 502, "bad_gateway", &clean_reason, None);
             return;
         }
     };
@@ -1897,15 +2444,14 @@ fn handle_connect_tunnel(
     ctx.stats.requests_allowed.fetch_add(1, Ordering::AcqRel);
     ctx.stats.tunnels_opened.fetch_add(1, Ordering::AcqRel);
 
-    let relayed_total = Arc::new(AtomicU64::new(0));
     if !excess_bytes.is_empty() {
-        let len = excess_bytes.len() as u64;
-        if len > live_cap || upstream.write_all(excess_bytes).is_err() {
+        if upstream.write_all(excess_bytes).is_err() {
             return;
         }
         let _ = upstream.flush();
-        relayed_total.fetch_add(len, Ordering::AcqRel);
-        ctx.stats.bytes_proxied.fetch_add(len, Ordering::AcqRel);
+        ctx.stats
+            .bytes_proxied
+            .fetch_add(excess_len, Ordering::AcqRel);
     }
 
     let poll_dur = Duration::from_millis(TUNNEL_POLL_MS).min(io_timeout);
@@ -1921,13 +2467,26 @@ fn handle_connect_tunnel(
         return;
     };
 
+    let relayed_additional = Arc::new(AtomicU64::new(0));
+    let max_tunnel_duration = io_timeout.saturating_mul(4).max(Duration::from_secs(60));
+    let tunnel_deadline = Instant::now() + max_tunnel_duration;
+    let in_flight_guard = InFlightBudgetGuard::new(
+        ctx.budgets.clone(),
+        &[
+            (budget_key.as_str(), host_max_bytes),
+            (GLOBAL_BUDGET_KEY, global_max_bytes),
+        ],
+    );
+
     let shared = Arc::new(TunnelRelayShared {
-        relayed_total: Arc::clone(&relayed_total),
+        relayed_additional: Arc::clone(&relayed_additional),
         stats: Arc::clone(&ctx.stats),
         cap_bytes: live_cap,
         stop: Arc::new(AtomicBool::new(false)),
         shutdown: Arc::clone(&ctx.shutdown),
         idle_timeout: io_timeout,
+        tunnel_deadline,
+        in_flight: Mutex::new(in_flight_guard),
     });
     let c2u_shared = Arc::clone(&shared);
     let c2u_handle = thread::Builder::new()
@@ -1936,22 +2495,26 @@ fn handle_connect_tunnel(
             relay_one_direction(client_reader, upstream_writer, c2u_shared);
         });
 
-    relay_one_direction(upstream, client, shared);
+    relay_one_direction(upstream, client, Arc::clone(&shared));
 
     if let Ok(handle) = c2u_handle {
         let _ = handle.join();
     }
 
-    let total_bytes = relayed_total.load(Ordering::Acquire);
-    let unreserved_bytes = total_bytes.saturating_sub(excess_bytes.len() as u64);
+    let additional_bytes = relayed_additional.load(Ordering::Acquire);
     if let Some(b_store) = ctx.budgets.as_deref() {
-        let _ = b_store.record_received_bytes(&budget_key, unreserved_bytes, host_max_bytes);
-        if global_max_bytes.is_some() {
-            let _ = b_store.record_received_bytes(
-                GLOBAL_BUDGET_KEY,
-                unreserved_bytes,
-                global_max_bytes,
-            );
+        if additional_bytes > 0 {
+            let _ = b_store.record_received_bytes(&budget_key, additional_bytes, host_max_bytes);
+            if global_max_bytes.is_some() {
+                let _ = b_store.record_received_bytes(
+                    GLOBAL_BUDGET_KEY,
+                    additional_bytes,
+                    global_max_bytes,
+                );
+            }
         }
     }
+    if let Ok(mut g) = shared.in_flight.lock() {
+        g.release_all();
+    };
 }

@@ -1,0 +1,4 @@
+version = 999
+name = "bad-version"
+[execution]
+isolation = "L99"

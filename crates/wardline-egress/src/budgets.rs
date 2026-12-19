@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -10,11 +12,13 @@ use crate::EgressError;
 
 const BUDGET_TABLE: TableDefinition<&str, (u64, u64)> = TableDefinition::new("egress_budgets_v1");
 pub const GLOBAL_BUDGET_KEY: &str = "__global__";
+pub(crate) const IN_FLIGHT_QUANTUM: u64 = 32 * 1024;
 
 #[derive(Debug)]
 pub struct BudgetStore {
     db_path: PathBuf,
     io_lock: Mutex<()>,
+    in_flight_bytes: Mutex<HashMap<String, u64>>,
 }
 
 impl BudgetStore {
@@ -44,14 +48,11 @@ impl BudgetStore {
         Ok(Self {
             db_path,
             io_lock: Mutex::new(()),
+            in_flight_bytes: Mutex::new(HashMap::new()),
         })
     }
 
-    pub fn snapshot(&self, key: &str) -> Result<(u64, u64), EgressError> {
-        let _g = self
-            .io_lock
-            .lock()
-            .map_err(|_| EgressError::Transport("budget lock poisoned".into()))?;
+    fn read_durable_unlocked(&self, key: &str) -> Result<(u64, u64), EgressError> {
         let db = Database::create(&self.db_path)
             .map_err(|e| EgressError::Transport(format!("budget redb open failed: {e}")))?;
         let rtx = db
@@ -67,7 +68,24 @@ impl BudgetStore {
             .unwrap_or((0, 0)))
     }
 
-    /// Returns the remaining byte allowance for `key` given `max_bytes_total`, or `None` if unlimited.
+    fn in_flight_for(&self, key: &str) -> Result<u64, EgressError> {
+        let map = self
+            .in_flight_bytes
+            .lock()
+            .map_err(|_| EgressError::Transport("budget in-flight lock poisoned".into()))?;
+        Ok(map.get(key).copied().unwrap_or(0))
+    }
+
+    pub fn snapshot(&self, key: &str) -> Result<(u64, u64), EgressError> {
+        let _g = self
+            .io_lock
+            .lock()
+            .map_err(|_| EgressError::Transport("budget lock poisoned".into()))?;
+        self.read_durable_unlocked(key)
+    }
+
+    /// Returns the remaining byte allowance for `key` given `max_bytes_total`, subtracting both
+    /// durably recorded bytes and active in-flight stream reservations, or `None` if unlimited.
     pub fn remaining_bytes(
         &self,
         key: &str,
@@ -76,12 +94,74 @@ impl BudgetStore {
         let Some(cap) = max_bytes_total else {
             return Ok(None);
         };
-        let (used, _) = self.snapshot(key)?;
-        Ok(Some(cap.saturating_sub(used)))
+        let _g = self
+            .io_lock
+            .lock()
+            .map_err(|_| EgressError::Transport("budget lock poisoned".into()))?;
+        let (used, _) = self.read_durable_unlocked(key)?;
+        let in_flight = self.in_flight_for(key)?;
+        Ok(Some(cap.saturating_sub(used.saturating_add(in_flight))))
+    }
+
+    /// Reserves up to `bytes` of in-flight byte allowance against `max_bytes`, returning the
+    /// number of bytes reserved (or `Err(EgressError::ByteBudgetExceeded)` when exhausted).
+    /// Active reservations are subtracted from `remaining_bytes` and `check_and_reserve_request`
+    /// so concurrent streams/tunnels cannot amplify past configured caps.
+    pub fn reserve_in_flight(
+        &self,
+        key: &str,
+        bytes: u64,
+        max_bytes: Option<u64>,
+    ) -> Result<u64, EgressError> {
+        if bytes == 0 {
+            return Ok(0);
+        }
+        let Some(cap) = max_bytes else {
+            let mut map = self
+                .in_flight_bytes
+                .lock()
+                .map_err(|_| EgressError::Transport("budget in-flight lock poisoned".into()))?;
+            let entry = map.entry(key.to_string()).or_insert(0);
+            *entry = entry.saturating_add(bytes);
+            return Ok(bytes);
+        };
+        let _g = self
+            .io_lock
+            .lock()
+            .map_err(|_| EgressError::Transport("budget lock poisoned".into()))?;
+        let (cur_bytes, _) = self.read_durable_unlocked(key)?;
+        let mut map = self
+            .in_flight_bytes
+            .lock()
+            .map_err(|_| EgressError::Transport("budget in-flight lock poisoned".into()))?;
+        let cur_in_flight = map.get(key).copied().unwrap_or(0);
+        let remaining = cap.saturating_sub(cur_bytes.saturating_add(cur_in_flight));
+        if remaining == 0 {
+            return Err(EgressError::ByteBudgetExceeded(cap));
+        }
+        let grant = bytes.min(remaining);
+        let entry = map.entry(key.to_string()).or_insert(0);
+        *entry = entry.saturating_add(grant);
+        Ok(grant)
+    }
+
+    /// Releases previously reserved in-flight bytes for `key`.
+    pub fn release_in_flight(&self, key: &str, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        if let Ok(mut map) = self.in_flight_bytes.lock() {
+            if let Some(cur) = map.get_mut(key) {
+                *cur = cur.saturating_sub(bytes);
+                if *cur == 0 {
+                    map.remove(key);
+                }
+            }
+        }
     }
 
     /// Checks caps BEFORE dispatching a request and durably reserves 1 request slot (`max_requests`)
-    /// plus checks remaining byte allowance (`max_bytes_total`).
+    /// plus checks remaining byte allowance (`max_bytes_total`) accounting for live in-flight bytes.
     pub fn check_and_reserve_request(
         &self,
         key: &str,
@@ -113,8 +193,13 @@ impl BudgetStore {
                     return Err(EgressError::ByteBudgetExceeded(cap_reqs));
                 }
             }
+            let in_flight = self.in_flight_for(key)?;
             if let Some(cap_bytes) = max_bytes_total {
-                if cur_bytes.saturating_add(outgoing_bytes) > cap_bytes {
+                if cur_bytes
+                    .saturating_add(in_flight)
+                    .saturating_add(outgoing_bytes)
+                    > cap_bytes
+                {
                     return Err(EgressError::ByteBudgetExceeded(cap_bytes));
                 }
             }
@@ -178,6 +263,121 @@ impl BudgetStore {
     }
 }
 
+struct InFlightBucket {
+    key: String,
+    cap: u64,
+    reserved: u64,
+}
+
+/// RAII tracker that incrementally reserves in-flight byte quotas (in 32 KiB quanta) across one
+/// or more capped budget buckets and releases all active reservations on explicit release or drop.
+pub(crate) struct InFlightBudgetGuard<B: Deref<Target = BudgetStore>> {
+    store: Option<B>,
+    buckets: Vec<InFlightBucket>,
+    consumed: u64,
+    credit: u64,
+}
+
+impl<B: Deref<Target = BudgetStore>> InFlightBudgetGuard<B> {
+    pub(crate) fn new(store: Option<B>, candidates: &[(&str, Option<u64>)]) -> Self {
+        let mut buckets: Vec<InFlightBucket> = Vec::new();
+        if store.is_some() {
+            for &(key, max_opt) in candidates {
+                let Some(cap) = max_opt else {
+                    continue;
+                };
+                if let Some(existing) = buckets.iter_mut().find(|b| b.key == key) {
+                    existing.cap = existing.cap.min(cap);
+                } else {
+                    buckets.push(InFlightBucket {
+                        key: key.to_string(),
+                        cap,
+                        reserved: 0,
+                    });
+                }
+            }
+        }
+        Self {
+            store,
+            buckets,
+            consumed: 0,
+            credit: 0,
+        }
+    }
+
+    pub(crate) fn consume(&mut self, bytes: u64) -> Result<(), EgressError> {
+        if bytes == 0 || self.buckets.is_empty() {
+            return Ok(());
+        }
+        let Some(store) = self.store.as_deref() else {
+            return Ok(());
+        };
+        let next_consumed = self.consumed.saturating_add(bytes);
+        if next_consumed <= self.credit {
+            self.consumed = next_consumed;
+            return Ok(());
+        }
+        let needed = next_consumed.saturating_sub(self.credit);
+        let want = needed.max(IN_FLIGHT_QUANTUM);
+
+        let mut acquired: Vec<(usize, u64)> = Vec::with_capacity(self.buckets.len());
+        let mut granted = want;
+        let mut tightest_cap = u64::MAX;
+
+        for (idx, bucket) in self.buckets.iter().enumerate() {
+            match store.reserve_in_flight(&bucket.key, granted, Some(bucket.cap)) {
+                Ok(got) => {
+                    acquired.push((idx, got));
+                    if got < granted {
+                        granted = got;
+                        tightest_cap = tightest_cap.min(bucket.cap);
+                    }
+                }
+                Err(err) => {
+                    for (prev_idx, prev_got) in acquired {
+                        store.release_in_flight(&self.buckets[prev_idx].key, prev_got);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        for (idx, got) in acquired {
+            if got > granted {
+                store.release_in_flight(&self.buckets[idx].key, got - granted);
+            }
+            self.buckets[idx].reserved = self.buckets[idx].reserved.saturating_add(granted);
+        }
+
+        self.credit = self.credit.saturating_add(granted);
+        if next_consumed > self.credit {
+            return Err(EgressError::ByteBudgetExceeded(tightest_cap));
+        }
+        self.consumed = next_consumed;
+        Ok(())
+    }
+
+    pub(crate) fn release_all(&mut self) {
+        let Some(store) = self.store.as_deref() else {
+            return;
+        };
+        for bucket in &mut self.buckets {
+            if bucket.reserved > 0 {
+                store.release_in_flight(&bucket.key, bucket.reserved);
+                bucket.reserved = 0;
+            }
+        }
+        self.credit = 0;
+        self.consumed = 0;
+    }
+}
+
+impl<B: Deref<Target = BudgetStore>> Drop for InFlightBudgetGuard<B> {
+    fn drop(&mut self) {
+        self.release_all();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,6 +412,51 @@ mod tests {
             Err(EgressError::ByteBudgetExceeded(500))
         ));
         assert_eq!(s2.snapshot("github").unwrap(), (600, 2));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn in_flight_reservations_prevent_concurrent_budget_amplification() {
+        let path = std::env::temp_dir().join(format!(
+            "wardline_budget_inflight_{}.redb",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store = BudgetStore::open(&path).unwrap();
+        let cap = Some(80_000u64);
+
+        let g1 = store
+            .reserve_in_flight("svc", IN_FLIGHT_QUANTUM, cap)
+            .unwrap();
+        assert_eq!(g1, IN_FLIGHT_QUANTUM);
+        assert_eq!(
+            store.remaining_bytes("svc", cap).unwrap(),
+            Some(80_000 - IN_FLIGHT_QUANTUM)
+        );
+
+        let g2 = store
+            .reserve_in_flight("svc", IN_FLIGHT_QUANTUM, cap)
+            .unwrap();
+        assert_eq!(g2, IN_FLIGHT_QUANTUM);
+        // Third reservation only gets the remaining 14_464 bytes.
+        let g3 = store
+            .reserve_in_flight("svc", IN_FLIGHT_QUANTUM, cap)
+            .unwrap();
+        assert_eq!(g3, 80_000 - 2 * IN_FLIGHT_QUANTUM);
+        assert_eq!(store.remaining_bytes("svc", cap).unwrap(), Some(0));
+
+        // Fourth concurrent stream fails closed immediately!
+        assert!(matches!(
+            store.reserve_in_flight("svc", IN_FLIGHT_QUANTUM, cap),
+            Err(EgressError::ByteBudgetExceeded(80_000))
+        ));
+        assert!(matches!(
+            store.check_and_reserve_request("svc", 1, cap, None),
+            Err(EgressError::ByteBudgetExceeded(80_000))
+        ));
+
+        store.release_in_flight("svc", g1 + g2 + g3);
+        assert_eq!(store.remaining_bytes("svc", cap).unwrap(), cap);
         let _ = std::fs::remove_file(&path);
     }
 }

@@ -12,9 +12,10 @@ use wardline_sandbox::golden_image::{
     sha256_file_hex, sign_golden_image_dir, verify_golden_image_dir,
 };
 use wardline_sandbox::l15_gvisor::{
-    build_oci_config_json, ensure_no_symlinks_under, find_runsc_binary,
-    is_gvisor_platform_unavailable_error, is_gvisor_runtime_startup_error,
-    prepare_rootfs_mountpoints, probe_runsc_version, resolve_gvisor_platforms_from, GvisorBackend,
+    build_oci_config_json, build_oci_config_json_checked, ensure_no_symlinks_under,
+    find_runsc_binary, is_gvisor_platform_unavailable_error, is_gvisor_runtime_startup_error,
+    prepare_rootfs_mountpoints, probe_runsc_version, resolve_gvisor_platforms_from,
+    validate_and_normalize_gvisor_bind_path, GvisorBackend,
 };
 use wardline_sandbox::l2_bhyve::{BhyveBackend, BhyveBootPlan};
 use wardline_sandbox::l2_firecracker::{
@@ -22,11 +23,12 @@ use wardline_sandbox::l2_firecracker::{
     FirecrackerBackend, FirecrackerBootPlan, WarmPool, WarmVmSlot, DEFAULT_VSOCK_AGENT_PORT,
 };
 use wardline_sandbox::l2_hcs::{
-    build_hcs_uvm_config, find_hcs_runner_with, run_hcs_helper_capped, HcsBackend,
-    HCS_RUNNER_FILENAME,
+    build_hcs_uvm_config, find_hcs_runner_with, parse_hcs_runner_error_json, run_hcs_helper_capped,
+    HcsBackend, HCS_RUNNER_FILENAME,
 };
 use wardline_sandbox::l2_vz::{
-    build_vz_vm_spec, find_vz_runner_with, run_vz_helper_capped, VzBackend, VZ_RUNNER_FILENAME,
+    build_vz_vm_spec, find_vz_runner_with, parse_vz_runner_error_json, run_vz_helper_capped,
+    VzBackend, VZ_RUNNER_FILENAME,
 };
 use wardline_sandbox::{
     HostCapabilitiesRaw, SpawnConfig, TIER_BIT_L0, TIER_BIT_L1, TIER_BIT_L1_5, TIER_BIT_L2,
@@ -720,6 +722,10 @@ fn vz_vm_spec_uses_virtio_vsock_only_and_zero_network_devices() {
     let spec = build_vz_vm_spec(&cfg, Path::new("/opt/wardline/golden"));
     assert_eq!(spec["framework"], "Virtualization.framework");
     assert_eq!(spec["memory_size_bytes"], 256 * 1024 * 1024);
+    assert_eq!(
+        spec["boot_loader"]["command_line"],
+        "console=hvc0 root=/dev/vda ro init=/init"
+    );
     assert!(spec["network_devices"].as_array().unwrap().is_empty());
     let sockets = spec["socket_devices"].as_array().unwrap();
     assert_eq!(sockets.len(), 1);
@@ -1290,5 +1296,317 @@ fn hcs_and_vz_helper_execution_propagates_truncation_and_fails_closed_on_missing
             "expected truncation flag when capping >16-byte diagnostic output to 16 bytes"
         );
         assert!(!out.effective_degraded);
+    }
+}
+
+#[test]
+fn gvisor_oci_spec_checked_rejects_critical_rw_roots_and_preserves_ro_over_rw_ordering() {
+    let rootfs = Path::new("/tmp/wl-gvisor-rootfs");
+
+    // (a) Critical host roots and unsafe paths MUST be rejected fail-closed for rw_paths.
+    for blocked_rw in [
+        "/",
+        "///",
+        "/etc",
+        "/etc/",
+        "/etc/passwd",
+        "/proc",
+        "/proc/self",
+        "/dev",
+        "/sys",
+        "/usr",
+        "/usr/local",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "relative/path",
+        "/workspace/../etc",
+        "/workspace\0evil",
+    ] {
+        assert!(
+            matches!(
+                validate_and_normalize_gvisor_bind_path(blocked_rw, true),
+                Err(SandboxInitError::InvalidConfig(_))
+            ),
+            "expected validate_and_normalize_gvisor_bind_path({blocked_rw:?}, true) to fail closed"
+        );
+        let cfg = SpawnConfig {
+            executable: "/bin/true".into(),
+            rw_paths: vec![blocked_rw.into()],
+            ..Default::default()
+        };
+        assert!(
+            matches!(
+                build_oci_config_json_checked(&cfg, rootfs),
+                Err(SandboxInitError::InvalidConfig(_))
+            ),
+            "expected build_oci_config_json_checked to reject rw_paths=[{blocked_rw:?}]"
+        );
+    }
+
+    // Bind mount onto "/" is also rejected fail-closed for ro_paths.
+    let root_ro_cfg = SpawnConfig {
+        executable: "/bin/true".into(),
+        ro_paths: vec!["/".into()],
+        ..Default::default()
+    };
+    assert!(matches!(
+        build_oci_config_json_checked(&root_ro_cfg, rootfs),
+        Err(SandboxInitError::InvalidConfig(_))
+    ));
+
+    // (b) Shallower RW parent MUST mount strictly BEFORE deeper RO child (RO-over-RW invariant),
+    // exact collisions resolve to RW, and trailing slashes / whitespace are normalized cleanly.
+    let cfg = SpawnConfig {
+        executable: "/bin/true".into(),
+        working_dir: " /workspace/ ".into(),
+        ro_paths: vec![" /workspace/readonly/ ".into(), "/workspace/shared/".into()],
+        rw_paths: vec![" /workspace/ ".into(), "/workspace/shared".into()],
+        ..Default::default()
+    };
+    let spec = build_oci_config_json_checked(&cfg, rootfs).expect("valid normalized spec");
+    assert_eq!(spec["process"]["cwd"], "/workspace");
+
+    let mounts = spec["mounts"].as_array().unwrap();
+    let ws_idx = mounts
+        .iter()
+        .position(|m| m["destination"] == "/workspace")
+        .expect("/workspace mount present");
+    let ro_child_idx = mounts
+        .iter()
+        .position(|m| m["destination"] == "/workspace/readonly")
+        .expect("/workspace/readonly mount present");
+    assert!(
+        ws_idx < ro_child_idx,
+        "shallower RW parent /workspace (idx={ws_idx}) must mount BEFORE deeper RO child /workspace/readonly (idx={ro_child_idx})"
+    );
+    let ws_opts: Vec<&str> = mounts[ws_idx]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(ws_opts.contains(&"rw"));
+    assert_eq!(mounts[ws_idx]["source"], "/workspace");
+
+    let ro_child_opts: Vec<&str> = mounts[ro_child_idx]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(ro_child_opts.contains(&"ro"));
+    assert_eq!(mounts[ro_child_idx]["source"], "/workspace/readonly");
+
+    // Exact collision deduplicated to single RW mount.
+    let shared_mounts: Vec<_> = mounts
+        .iter()
+        .filter(|m| m["destination"] == "/workspace/shared")
+        .collect();
+    assert_eq!(shared_mounts.len(), 1);
+    let shared_opts: Vec<&str> = shared_mounts[0]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(shared_opts.contains(&"rw"));
+
+    // Explicit "/tmp/" normalized to "/tmp" and deduplicated against default tmpfs (on hosts
+    // where /tmp itself is a real directory, not a macOS symlink to /private/tmp).
+    if ensure_no_symlinks_under(Path::new("/tmp")).is_ok() {
+        let tmp_cfg = SpawnConfig {
+            executable: "/bin/true".into(),
+            rw_paths: vec!["/tmp/".into()],
+            ..Default::default()
+        };
+        let tmp_spec =
+            build_oci_config_json_checked(&tmp_cfg, rootfs).expect("valid /tmp bind spec");
+        let tmp_mounts: Vec<_> = tmp_spec["mounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["destination"] == "/tmp")
+            .collect();
+        assert_eq!(tmp_mounts.len(), 1);
+        assert_eq!(tmp_mounts[0]["type"], "bind");
+    }
+
+    // prepare_rootfs_mountpoints rejects "/" and non-absolute destinations fail-closed.
+    let tmp = TempDirGuard::new("gv_mp_bad");
+    let mp_root = tmp.path().join("rootfs");
+    for bad_dest in ["/", "relative/path", ""] {
+        let bad_spec = serde_json::json!({
+            "mounts": [
+                {
+                    "destination": bad_dest,
+                    "type": "bind",
+                    "source": "/tmp",
+                    "options": ["rbind", "ro", "nosuid", "nodev"]
+                }
+            ]
+        });
+        assert!(
+            matches!(
+                prepare_rootfs_mountpoints(&mp_root, &bad_spec, "/"),
+                Err(SandboxInitError::InvalidConfig(_))
+            ),
+            "expected prepare_rootfs_mountpoints to reject destination {bad_dest:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn gvisor_oci_spec_checked_rejects_symlink_in_rw_ro_and_working_dir() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDirGuard::new("gv_sym_reject");
+    let canonical_base = fs::canonicalize(tmp.path()).expect("canonicalize temp base");
+    let real_dir = canonical_base.join("real_target");
+    fs::create_dir_all(&real_dir).unwrap();
+    let link_dir = canonical_base.join("sym_link");
+    symlink(&real_dir, &link_dir).expect("create symlink");
+    let link_str = link_dir.display().to_string();
+    let nested_under_link = link_dir.join("child").display().to_string();
+    let rootfs = canonical_base.join("rootfs");
+
+    for bad_path in [&link_str, &nested_under_link] {
+        let rw_cfg = SpawnConfig {
+            executable: "/bin/true".into(),
+            rw_paths: vec![bad_path.clone()],
+            ..Default::default()
+        };
+        assert!(
+            matches!(
+                build_oci_config_json_checked(&rw_cfg, &rootfs),
+                Err(SandboxInitError::InvalidConfig(_))
+            ),
+            "expected symlink path {bad_path:?} in rw_paths to be rejected fail-closed"
+        );
+
+        let ro_cfg = SpawnConfig {
+            executable: "/bin/true".into(),
+            ro_paths: vec![bad_path.clone()],
+            ..Default::default()
+        };
+        assert!(
+            matches!(
+                build_oci_config_json_checked(&ro_cfg, &rootfs),
+                Err(SandboxInitError::InvalidConfig(_))
+            ),
+            "expected symlink path {bad_path:?} in ro_paths to be rejected fail-closed"
+        );
+
+        let cwd_cfg = SpawnConfig {
+            executable: "/bin/true".into(),
+            working_dir: bad_path.clone(),
+            ..Default::default()
+        };
+        assert!(
+            matches!(
+                build_oci_config_json_checked(&cwd_cfg, &rootfs),
+                Err(SandboxInitError::InvalidConfig(_))
+            ),
+            "expected symlink path {bad_path:?} in working_dir to be rejected fail-closed"
+        );
+    }
+}
+
+#[test]
+fn vz_and_hcs_helpers_fail_closed_on_json_error_and_forward_args_timeout() {
+    // Structured JSON error parsers work cross-platform for all runner error codes.
+    let vz_err = br#"{"status":"error","code":"vz_start_failed","message":"missing entitlement"}"#;
+    let vz_reason = parse_vz_runner_error_json(vz_err).expect("parse vz_start_failed");
+    assert!(vz_reason.contains("vz_start_failed"));
+    assert!(vz_reason.contains("missing entitlement"));
+
+    let hcs_err = concat!(
+        "warning: fallback\n",
+        r#"{"status":"error","code":"hcs_create_failed","hresult":"0x80070005","message":"access denied"}"#
+    )
+    .as_bytes();
+    let hcs_reason = parse_hcs_runner_error_json(hcs_err).expect("parse hcs_create_failed");
+    assert!(hcs_reason.contains("hcs_create_failed"));
+    assert!(hcs_reason.contains("0x80070005"));
+
+    assert!(parse_vz_runner_error_json(b"plain guest stderr message").is_none());
+    assert!(parse_hcs_runner_error_json(br#"{"status":"ok"}"#).is_none());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDirGuard::new("l2_json_err");
+        let err_helper = tmp.path().join("mock-vz-error.sh");
+        let err_script = concat!(
+            "#!/bin/sh\n",
+            "printf '%s\\n' '{\"status\":\"error\",\"code\":\"vz_start_failed\",\"message\":\"entitlement missing\"}' 1>&2\n",
+            "exit 1\n"
+        );
+        fs::write(&err_helper, err_script).unwrap();
+        let mut perms = fs::metadata(&err_helper).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&err_helper, perms).unwrap();
+
+        let cfg = SpawnConfig {
+            executable: "/bin/echo".into(),
+            argv: Some(vec!["/bin/echo".into(), "-n".into(), "hello".into()]),
+            isolation: IsolationLevel::L2,
+            timeout_ms: 7_500,
+            max_output_bytes: 4096,
+            ..Default::default()
+        };
+        let vz_spec = build_vz_vm_spec(&cfg, tmp.path());
+        let vz_res = run_vz_helper_capped(&err_helper, &vz_spec, &cfg);
+        assert!(
+            matches!(
+                vz_res,
+                Err(SandboxInitError::IsolationUnavailable {
+                    required: IsolationLevel::L2,
+                    ref reason,
+                }) if reason.contains("vz_start_failed")
+            ),
+            "expected VZ JSON error to fail closed with IsolationUnavailable, got {vz_res:?}"
+        );
+
+        let hcs_cfg = build_hcs_uvm_config(&cfg, tmp.path());
+        let hcs_res = run_hcs_helper_capped(&err_helper, &hcs_cfg, &cfg);
+        assert!(
+            matches!(
+                hcs_res,
+                Err(SandboxInitError::IsolationUnavailable {
+                    required: IsolationLevel::L2,
+                    ref reason,
+                }) if reason.contains("vz_start_failed")
+            ),
+            "expected HCS JSON error to fail closed with IsolationUnavailable, got {hcs_res:?}"
+        );
+
+        // Verify --args-json and --timeout-ms forwarding.
+        let args_helper = tmp.path().join("mock-args-check.sh");
+        let args_script = concat!(
+            "#!/bin/sh\n",
+            "if [ \"$5\" != \"--args-json\" ]; then echo \"bad5:$5\" 1>&2; exit 31; fi\n",
+            "if [ \"$6\" != '[\"-n\",\"hello\"]' ]; then echo \"bad6:$6\" 1>&2; exit 32; fi\n",
+            "if [ \"$7\" != \"--timeout-ms\" ]; then echo \"bad7:$7\" 1>&2; exit 33; fi\n",
+            "if [ \"$8\" != \"7500\" ]; then echo \"bad8:$8\" 1>&2; exit 34; fi\n",
+            "printf 'ARGS_OK'\n"
+        );
+        fs::write(&args_helper, args_script).unwrap();
+        let mut perms2 = fs::metadata(&args_helper).unwrap().permissions();
+        perms2.set_mode(0o755);
+        fs::set_permissions(&args_helper, perms2).unwrap();
+
+        let vz_ok = run_vz_helper_capped(&args_helper, &vz_spec, &cfg)
+            .expect("VZ helper should forward --args-json and --timeout-ms");
+        assert_eq!(vz_ok.exit_code, 0);
+        assert_eq!(vz_ok.stdout, b"ARGS_OK");
+
+        let hcs_ok = run_hcs_helper_capped(&args_helper, &hcs_cfg, &cfg)
+            .expect("HCS helper should forward --args-json and --timeout-ms");
+        assert_eq!(hcs_ok.exit_code, 0);
+        assert_eq!(hcs_ok.stdout, b"ARGS_OK");
     }
 }

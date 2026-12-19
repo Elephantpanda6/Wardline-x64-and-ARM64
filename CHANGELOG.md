@@ -2,6 +2,28 @@
 
 All notable changes to **Wardline (Multi-OS `x86_64` & `ARM64`)** are documented in this file.
 
+## [1.0.0] — Production Multi-OS & Multi-Arch Release (`win`/`linux`/`macos`/`freebsd` × `x64`/`arm64`)
+
+### Transparent Egress Proxy, SSE Streaming & MCP Streamable HTTP (`2025-03-26`)
+- **`wardline proxy` (`wardline-egress`)**: Added a transparent HTTP/HTTPS/`CONNECT` and `/proxy/<alias>/` egress proxy backed by pure-Rust `rustls` TLS, SSRF-immune pinned DNS resolution, Server-Sent Events (`SSE`) streaming (`SseParser`), cross-chunk secret scrubbing (`StreamScrubber`), and pre-dial `redb` byte/request budgets.
+- **`wardline mcp serve-http` (`wardline-mcp`)**: Implemented MCP Streamable HTTP (`2025-03-26`) transport alongside stdio `2024-11-05`, enforcing mandatory constant-time Bearer authentication (auto-minting CSPRNG loopback tokens), Ed25519 Holder Proof-of-Possession (`--cert` + `--holder-key`), strict `Origin` anti-DNS-rebinding validation, HTTP smuggling rejection, and optional pure-Rust `rustls` TLS/mTLS (`--features tls`).
+
+### Live Operator Security Console, Policy Intelligence & Agent Onboarding
+- **`wardline console`**: Added a loopback-only hardened SOC web dashboard (real-time SSE `.wlog` WAL tailing, CSRF `Origin`/`Sec-Fetch-Site` + CSP headers, one-click HITL approval decisions, PE-OCH shadow-escrow diff commit/rollback, panic freeze) and an interactive ANSI `--tui` terminal dashboard.
+- **`wardline init` & `wardline integrate`**: Added read-only workspace profiling & policy generation (`strict`/`balanced`/`ci`, enforcing the control-file firewall outside workspace write roots) and validated integration config generation for `claude-code`, `cursor`, `codex`, `vscode`, and `windsurf`.
+- **`wardline policy diff --semantic --fail-on-loosened` & `wardline policy replay`**: Added semantic policy monotonicity diffing (including Cedar rules) with CI gate exit support, plus historical `.wlog` audit WAL policy impact replay.
+
+### Native L2 MicroVM Runners, Golden Images & Modular Guard IPC
+- **Native L2 Runners**: Added Windows Hyper-V HCS runner (`platforms/win-hcs/wardline_hcs_runner.zig` via `zig build hcs-runner`, `--check`) and macOS `Virtualization.framework` runner (`platforms/macos/wardline-vz-runner.swift`, `--check`), both enforcing zero-NIC invariants fail-closed and verified in CI.
+- **Firecracker Golden Images & Live gVisor**: Upgraded `images/build.sh` and added `images/fetch-kernel.sh` for reproducible ext4 rootfs + verified Linux kernel packaging with end-to-end `wardline image sign` / `wardline image verify` checks in CI, plus live `runsc` gVisor execution tests.
+- **Guard Protocol & Modularization**: Decomposed `wardline-guard` into modular execution/egress/escrow handlers and added `ConsoleSnapshot`, `ApprovalDecide`, `CertRevokeList`, and `Authenticated` (Holder PoP) IPC wire operations.
+
+### 4-SDK Parity, Agent Adapters, Release Packaging, SBOM & Fuzz Regression
+- **4-SDK Wire Parity**: Added `console_snapshot`, `approval_decide`, `cert_revoke_list`, and `send_authenticated` (Holder PoP) across Python, TypeScript, Go, and Rust (`#![forbid(unsafe_code)]`) SDKs with zero new dependencies, verified live in `clients/contract_test_all.py`.
+- **Zero-Dependency Agent Adapters**: Added Python `WardlineToolWrapper` (`clients/python/wardline_client/adapters.py`: `wrap_exec`, `wrap_fetch`, `wrap_callable`) and TypeScript `wrapGuardedTool` / `createWardlineToolMiddleware` (`clients/ts/src/index.ts`) for LangChain, OpenAI Agents, Anthropic, and Vercel AI SDK with automatic fail-closed enforcement on `denied`, `approval_required`, and `panic_frozen`.
+- **Release Pipeline, Installers & Package Manifests**: Added fail-closed SHA-256 installers (`scripts/install.sh`, `scripts/install.ps1`), Homebrew Formula (`packaging/homebrew/wardline.rb`), WinGet v1.6 manifest (`packaging/winget/Elephantpanda6.Wardline.yaml`), and upgraded `.github/workflows/release.yml` with per-target archives, `SHA256SUMS`, zero-external-action CycloneDX 1.5 JSON SBOM (`wardline-sbom.cdx.json`), and automated `publish-release` GitHub Release publishing.
+- **Fuzz Corpus Regression**: Expanded all 11 `fuzz/corpus/` targets to 5 adversarial seeds each (55 seeds total) and added deterministic `#![forbid(unsafe_code)]` regression tests in `crates/wardline-core/tests/fuzz_corpus_regression.rs`.
+
 ## [0.4.0] — `C-ABI v4` Multi-OS & Multi-Arch Hardening Release (`win`/`linux`/`macos`/`freebsd` × `x64`/`arm64`)
 
 ### Workspace & Architecture

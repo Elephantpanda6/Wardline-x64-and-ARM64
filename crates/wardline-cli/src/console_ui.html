@@ -1,0 +1,1260 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wardline Live Operator Security Console</title>
+<style>
+:root {
+  --bg: #0b1018;
+  --surface: #121926;
+  --surface-alt: #182234;
+  --border: #25344b;
+  --text: #e6edf7;
+  --muted: #8fa2bd;
+  --accent: #38bdf8;
+  --green: #22c55e;
+  --green-bg: rgba(34, 197, 94, 0.14);
+  --amber: #f59e0b;
+  --amber-bg: rgba(245, 158, 11, 0.16);
+  --red: #ef4444;
+  --red-bg: rgba(239, 68, 68, 0.18);
+  --purple: #a78bfa;
+  --purple-bg: rgba(167, 139, 250, 0.16);
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 14px;
+  line-height: 1.45;
+}
+button, input, select {
+  font-family: inherit;
+  font-size: 13px;
+}
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  background: rgba(11, 16, 24, 0.96);
+  border-bottom: 1px solid var(--border);
+  padding: 12px 18px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  justify-content: space-between;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.brand-mark {
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  background: linear-gradient(135deg, #0ea5e9, #2563eb);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 800;
+  color: #fff;
+  font-size: 15px;
+  letter-spacing: 0.5px;
+}
+.brand-title {
+  font-weight: 700;
+  font-size: 15px;
+  letter-spacing: 0.3px;
+}
+.brand-sub {
+  color: var(--muted);
+  font-size: 12px;
+}
+.status-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  justify-content: center;
+}
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.pill-label {
+  color: var(--muted);
+  font-weight: 500;
+}
+.pill-ok { border-color: rgba(34, 197, 94, 0.45); background: var(--green-bg); color: #86efac; }
+.pill-warn { border-color: rgba(245, 158, 11, 0.45); background: var(--amber-bg); color: #fcd34d; }
+.pill-danger { border-color: rgba(239, 68, 68, 0.55); background: var(--red-bg); color: #fca5a5; }
+.pill-info { border-color: rgba(56, 189, 248, 0.45); background: rgba(56, 189, 248, 0.14); color: #7dd3fc; }
+.pill-purple { border-color: rgba(167, 139, 250, 0.45); background: var(--purple-bg); color: #ddd6fe; }
+.dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--muted);
+  display: inline-block;
+}
+.dot-live { background: var(--green); box-shadow: 0 0 8px var(--green); }
+.dot-warn { background: var(--amber); }
+.dot-err { background: var(--red); box-shadow: 0 0 8px var(--red); }
+.actions-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.btn {
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--text);
+  padding: 6px 12px;
+  border-radius: 6px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+.btn:hover:not(:disabled) {
+  background: #223049;
+  border-color: #3a4f70;
+}
+.btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.btn-approve {
+  border-color: rgba(34, 197, 94, 0.5);
+  background: rgba(22, 163, 74, 0.22);
+  color: #bbf7d0;
+}
+.btn-approve:hover:not(:disabled) { background: rgba(22, 163, 74, 0.36); }
+.btn-deny {
+  border-color: rgba(239, 68, 68, 0.5);
+  background: rgba(220, 38, 38, 0.2);
+  color: #fecaca;
+}
+.btn-deny:hover:not(:disabled) { background: rgba(220, 38, 38, 0.34); }
+.btn-panic {
+  border-color: #dc2626;
+  background: #991b1b;
+  color: #fff;
+  letter-spacing: 0.4px;
+}
+.btn-panic:hover:not(:disabled) { background: #b91c1c; }
+.btn-primary {
+  border-color: #0284c7;
+  background: #0369a1;
+  color: #fff;
+}
+.btn-primary:hover:not(:disabled) { background: #0284c7; }
+.container {
+  max-width: 1520px;
+  margin: 0 auto;
+  padding: 16px 18px 36px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.banner {
+  display: none;
+  padding: 12px 16px;
+  border-radius: 8px;
+  font-weight: 600;
+  border: 1px solid transparent;
+}
+.banner.visible { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.banner-tamper {
+  background: rgba(185, 28, 28, 0.26);
+  border-color: #ef4444;
+  color: #fecaca;
+}
+.banner-frozen {
+  background: rgba(153, 27, 27, 0.32);
+  border-color: #f87171;
+  color: #fee2e2;
+}
+.banner-offline {
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(245, 158, 11, 0.5);
+  color: #fde68a;
+}
+.toast {
+  display: none;
+  padding: 10px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  font-size: 13px;
+}
+.toast.visible { display: block; }
+.toast-ok { border-color: rgba(34, 197, 94, 0.5); color: #bbf7d0; }
+.toast-warn { border-color: rgba(245, 158, 11, 0.5); color: #fde68a; }
+.toast-err { border-color: rgba(239, 68, 68, 0.6); color: #fecaca; }
+.grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+@media (max-width: 1040px) {
+  .grid-2 { grid-template-columns: 1fr; }
+}
+.panel {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.panel-head {
+  padding: 11px 14px;
+  background: var(--surface-alt);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.panel-title {
+  font-weight: 700;
+  font-size: 14px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.panel-body {
+  padding: 12px 14px;
+  overflow-x: auto;
+}
+.meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 18px;
+  margin-bottom: 10px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.meta-val {
+  color: var(--text);
+  font-family: var(--mono);
+  font-weight: 600;
+}
+.mono { font-family: var(--mono); font-size: 12px; }
+.input {
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 10px;
+  outline: none;
+}
+.input:focus { border-color: var(--accent); }
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+th, td {
+  text-align: left;
+  padding: 7px 9px;
+  border-bottom: 1px solid rgba(37, 52, 75, 0.7);
+  vertical-align: top;
+}
+th {
+  color: var(--muted);
+  font-weight: 600;
+  font-size: 11.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  white-space: nowrap;
+}
+tbody tr:hover { background: rgba(56, 189, 248, 0.05); }
+.empty-state {
+  color: var(--muted);
+  padding: 16px 6px;
+  text-align: center;
+  font-size: 13px;
+}
+.badge {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.3px;
+}
+.badge-allow { background: var(--green-bg); color: #86efac; }
+.badge-deny { background: var(--red-bg); color: #fca5a5; }
+.badge-approval { background: var(--amber-bg); color: #fcd34d; }
+.badge-neutral { background: rgba(143, 162, 189, 0.16); color: #cbd5e1; }
+.diff-box {
+  background: #090e15;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px;
+  max-height: 260px;
+  overflow-y: auto;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.diff-line {
+  padding: 3px 6px;
+  border-radius: 4px;
+  margin-bottom: 2px;
+  word-break: break-all;
+}
+.diff-add { background: rgba(34, 197, 94, 0.14); color: #86efac; }
+.diff-mod { background: rgba(245, 158, 11, 0.14); color: #fcd34d; }
+.diff-del { background: rgba(239, 68, 68, 0.16); color: #fca5a5; }
+.scroll-table {
+  max-height: 440px;
+  overflow-y: auto;
+}
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  background: rgba(5, 8, 14, 0.82);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+}
+.modal-backdrop.open { display: flex; }
+.modal {
+  width: 100%;
+  max-width: 480px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 20px;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.55);
+}
+.modal h2 {
+  margin: 0 0 8px;
+  font-size: 17px;
+}
+.modal p {
+  margin: 0 0 14px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 14px;
+}
+.modal-err {
+  color: #fca5a5;
+  font-size: 12.5px;
+  margin-top: 8px;
+  min-height: 18px;
+}
+.wrap-cell {
+  max-width: 340px;
+  word-break: break-word;
+}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-mark">W</div>
+    <div>
+      <div class="brand-title">Wardline Security Console</div>
+      <div class="brand-sub" id="subtitleText">Local Loopback Operator SOC</div>
+    </div>
+  </div>
+
+  <div class="status-strip">
+    <span class="pill" id="guardPill"><span class="pill-label">Guard</span> <span id="guardState">connecting</span></span>
+    <span class="pill" id="policyPill"><span class="pill-label">Policy</span> <span id="policyName">-</span></span>
+    <span class="pill" id="distroPill"><span class="pill-label">Distro</span> <span id="distroName">-</span></span>
+    <span class="pill" id="phasePill"><span class="pill-label">Phase</span> <span id="phaseVal">-</span></span>
+    <span class="pill" id="provPill"><span class="pill-label">Provenance</span> <span id="provVal">-</span></span>
+    <span class="pill" id="walPill"><span class="pill-label">WAL</span> <span id="walState">-</span></span>
+    <span class="pill" id="revokedPill"><span class="pill-label">Revoked</span> <span id="revokedCount">0 / 0</span></span>
+    <span class="pill" id="ssePill"><span class="dot" id="sseDot"></span> <span id="sseState">SSE idle</span></span>
+  </div>
+
+  <div class="actions-bar">
+    <button class="btn" id="refreshBtn" type="button">Refresh</button>
+    <button class="btn" id="tokenBtn" type="button">Token</button>
+    <button class="btn btn-panic" id="panicBtn" type="button">PANIC FREEZE</button>
+  </div>
+</header>
+
+<main class="container">
+  <div class="banner banner-tamper" id="tamperBanner">
+    <span id="tamperBannerText">AUDIT WAL TAMPER DETECTED</span>
+  </div>
+  <div class="banner banner-frozen" id="frozenBanner">
+    <span id="frozenBannerText">PANIC FREEZE ACTIVE (.tainted killswitch engaged — all mutating actions blocked)</span>
+  </div>
+  <div class="banner banner-offline" id="offlineBanner">
+    <span id="offlineBannerText">Guard IPC pipe unavailable — operating in verified WAL inspection mode</span>
+  </div>
+  <div class="toast" id="toastBox"></div>
+
+  <div class="grid-2">
+    <section class="panel">
+      <div class="panel-head">
+        <div class="panel-title">
+          <span>HITL Approval Queue</span>
+          <span class="pill pill-warn" id="approvalCountPill">0</span>
+        </div>
+        <div class="toolbar">
+          <input class="input" id="approverInput" type="text" value="operator" placeholder="Approver identity" aria-label="Approver identity">
+        </div>
+      </div>
+      <div class="panel-body">
+        <div id="approvalContainer"></div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <div class="panel-title">
+          <span>PE-OCH Workspace Escrow</span>
+          <span class="pill" id="escrowStatePill">inactive</span>
+        </div>
+        <div class="toolbar">
+          <input class="input mono" id="escrowTicketInput" type="text" placeholder="Approval Ticket UUID (optional)" aria-label="Approval Ticket UUID">
+          <button class="btn btn-approve" id="escrowCommitBtn" type="button" disabled>Commit Escrow</button>
+          <button class="btn btn-deny" id="escrowRollbackBtn" type="button" disabled>Rollback Escrow</button>
+        </div>
+      </div>
+      <div class="panel-body">
+        <div class="meta-row">
+          <span>TX: <span class="meta-val" id="escrowTx">-</span></span>
+          <span>Summary: <span class="meta-val" id="escrowCounts">+0 / ~0 / -0</span></span>
+          <span>Digest: <span class="meta-val" id="escrowDigest">-</span></span>
+        </div>
+        <div class="diff-box" id="escrowDiffBox"></div>
+      </div>
+    </section>
+  </div>
+
+  <section class="panel">
+    <div class="panel-head">
+      <div class="panel-title">
+        <span>Live Tamper-Verified Audit Stream</span>
+        <span class="pill pill-info" id="walFramesPill">0 frames</span>
+      </div>
+      <div class="toolbar">
+        <span class="mono" id="merkleRootLabel" title="">Merkle: -</span>
+        <input class="input" id="auditFilterInput" type="search" placeholder="Filter seq, type, action, rule, cert..." aria-label="Filter audit events">
+        <select class="input" id="auditDecisionSelect" aria-label="Filter by decision">
+          <option value="">All Decisions</option>
+          <option value="allow">allow</option>
+          <option value="deny">deny</option>
+          <option value="require_approval">require_approval</option>
+          <option value="freeze">freeze</option>
+        </select>
+      </div>
+    </div>
+    <div class="panel-body scroll-table">
+      <table>
+        <thead>
+          <tr>
+            <th>Seq</th>
+            <th>Timestamp</th>
+            <th>Event Type</th>
+            <th>Action</th>
+            <th>Decision</th>
+            <th>Rule ID</th>
+            <th>Cert ID</th>
+          </tr>
+        </thead>
+        <tbody id="auditTableBody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <div class="panel-title">
+        <span>Revoked Certificates &amp; Subject Prefixes</span>
+        <span class="pill" id="revokedPanelPill">0 certs / 0 prefixes</span>
+      </div>
+      <div class="meta-row" style="margin-bottom:0">
+        <span>Active Opaque Handles: <span class="meta-val" id="opaqueHandlesCount">0</span></span>
+        <span>WAL Path: <span class="meta-val" id="walPathLabel">-</span></span>
+      </div>
+    </div>
+    <div class="panel-body" id="revokedContainer"></div>
+  </section>
+</main>
+
+<div class="modal-backdrop" id="tokenModal">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="tokenModalTitle">
+    <h2 id="tokenModalTitle">Authenticate Console Session</h2>
+    <p>Enter the session Bearer token printed by <span class="mono">wardline console</span>. The token is kept in memory only and never persisted to disk.</p>
+    <input class="input mono" id="tokenInput" type="password" style="width:100%" placeholder="Paste 64-char session token..." autocomplete="off">
+    <div class="modal-err" id="tokenError"></div>
+    <div class="modal-actions">
+      <button class="btn btn-primary" id="tokenSubmitBtn" type="button">Connect</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="panicModal">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="panicModalTitle">
+    <h2 id="panicModalTitle" style="color:#fca5a5">Confirm Irreversible Panic Freeze</h2>
+    <p>This writes a fail-closed <span class="mono">.tainted</span> killswitch marker and appends a terminal <span class="mono">PanicFreeze</span> record to the audit WAL. All subsequent mutating guard operations and approvals will be permanently blocked until manual forensic recovery.</p>
+    <input class="input" id="panicReasonInput" type="text" style="width:100%" value="operator emergency panic freeze" placeholder="Incident reason">
+    <div class="modal-actions">
+      <button class="btn" id="panicCancelBtn" type="button">Cancel</button>
+      <button class="btn btn-panic" id="panicConfirmBtn" type="button">CONFIRM IRREVERSIBLE FREEZE</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  'use strict';
+
+  const MAX_AUDIT_ROWS = 500;
+  let authToken = '';
+  let eventSource = null;
+  let reconnectTimer = null;
+  let reconnectAttempts = 0;
+  let auditMap = new Map();
+  let lastSnapshot = null;
+
+  const $ = (id) => document.getElementById(id);
+
+  function extractAndScrubHashToken() {
+    const rawHash = window.location.hash || '';
+    if (!rawHash.startsWith('#')) {
+      return '';
+    }
+    const params = new URLSearchParams(rawHash.slice(1));
+    const tok = (params.get('token') || '').trim();
+    if (tok) {
+      try {
+        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      } catch (_err) {
+        window.location.hash = '';
+      }
+    }
+    return tok;
+  }
+
+  function showToast(message, level) {
+    const box = $('toastBox');
+    box.textContent = message;
+    box.className = 'toast visible ' + (level === 'ok' ? 'toast-ok' : level === 'warn' ? 'toast-warn' : 'toast-err');
+  }
+
+  function clearToast() {
+    const box = $('toastBox');
+    box.textContent = '';
+    box.className = 'toast';
+  }
+
+  function setPillClass(el, kind) {
+    el.className = 'pill' + (kind ? ' pill-' + kind : '');
+  }
+
+  function shortHex(hexStr, len) {
+    if (!hexStr) return '-';
+    return hexStr.length > len ? hexStr.slice(0, len) + '...' : hexStr;
+  }
+
+  function formatTs(ms) {
+    if (!ms && ms !== 0) return '-';
+    try {
+      return new Date(ms).toISOString().replace('T', ' ').replace('Z', ' UTC');
+    } catch (_err) {
+      return String(ms);
+    }
+  }
+
+  function formatUnixSecs(secs) {
+    if (!secs) return '-';
+    try {
+      const rem = secs - Math.floor(Date.now() / 1000);
+      const iso = new Date(secs * 1000).toISOString().replace('T', ' ').slice(0, 19) + 'Z';
+      return rem >= 0 ? iso + ' (' + rem + 's left)' : iso + ' (expired)';
+    } catch (_err) {
+      return String(secs);
+    }
+  }
+
+  function setSseUi(state, dotClass) {
+    $('sseState').textContent = state;
+    $('sseDot').className = 'dot ' + dotClass;
+  }
+
+  function openTokenModal(errMsg) {
+    $('tokenError').textContent = errMsg || '';
+    $('tokenInput').value = '';
+    $('tokenModal').classList.add('open');
+    $('tokenInput').focus();
+  }
+
+  function closeTokenModal() {
+    $('tokenModal').classList.remove('open');
+    $('tokenError').textContent = '';
+  }
+
+  async function apiFetch(path, options) {
+    const opts = Object.assign({ method: 'GET' }, options || {});
+    const headers = Object.assign({
+      'Authorization': 'Bearer ' + authToken
+    }, opts.headers || {});
+    if (opts.body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+    }
+    const resp = await fetch(path, {
+      method: opts.method,
+      headers,
+      body: opts.body,
+      credentials: 'same-origin'
+    });
+    if (resp.status === 401) {
+      disconnectSse();
+      openTokenModal('Session token rejected (401 Unauthorized). Please enter the active token.');
+      throw new Error('Unauthorized');
+    }
+    const text = await resp.text();
+    let parsed = null;
+    try {
+      parsed = text ? JSON.parse(text) : {};
+    } catch (_err) {
+      parsed = { raw: text };
+    }
+    return { status: resp.status, ok: resp.ok, data: parsed };
+  }
+
+  function mergeWalEvents(events) {
+    if (!Array.isArray(events)) return;
+    for (const ev of events) {
+      if (ev && typeof ev.seq === 'number') {
+        auditMap.set(ev.seq, ev);
+      }
+    }
+    if (auditMap.size > MAX_AUDIT_ROWS) {
+      const sortedKeys = Array.from(auditMap.keys()).sort((a, b) => a - b);
+      const removeCount = sortedKeys.length - MAX_AUDIT_ROWS;
+      for (let i = 0; i < removeCount; i++) {
+        auditMap.delete(sortedKeys[i]);
+      }
+    }
+    renderAuditTable();
+  }
+
+  function makeDecisionBadge(decision) {
+    const span = document.createElement('span');
+    const dec = (decision || '-').toLowerCase();
+    span.textContent = decision || '-';
+    if (dec === 'allow' || dec === 'commit' || dec === 'approved' || dec === 'mint') {
+      span.className = 'badge badge-allow';
+    } else if (dec === 'deny' || dec === 'denied' || dec === 'freeze' || dec === 'error') {
+      span.className = 'badge badge-deny';
+    } else if (dec === 'require_approval' || dec === 'pending' || dec === 'untrusted') {
+      span.className = 'badge badge-approval';
+    } else {
+      span.className = 'badge badge-neutral';
+    }
+    return span;
+  }
+
+  function renderAuditTable() {
+    const tbody = $('auditTableBody');
+    const query = ($('auditFilterInput').value || '').trim().toLowerCase();
+    const decFilter = ($('auditDecisionSelect').value || '').trim().toLowerCase();
+
+    const rows = Array.from(auditMap.values()).sort((a, b) => b.seq - a.seq);
+    const filtered = rows.filter((ev) => {
+      if (decFilter && (ev.decision || '').toLowerCase() !== decFilter) {
+        return false;
+      }
+      if (!query) return true;
+      const haystack = [
+        String(ev.seq),
+        ev.event_type || '',
+        ev.action || '',
+        ev.decision || '',
+        ev.rule_id || '',
+        ev.cert_id || '',
+        ev.reason || ''
+      ].join(' ').toLowerCase();
+      return haystack.includes(query);
+    });
+
+    if (filtered.length === 0) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 7;
+      td.className = 'empty-state';
+      td.textContent = auditMap.size === 0 ? 'No verified audit frames recorded yet.' : 'No audit frames match current filter.';
+      tr.appendChild(td);
+      tbody.replaceChildren(tr);
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    for (const ev of filtered) {
+      const tr = document.createElement('tr');
+
+      const tdSeq = document.createElement('td');
+      tdSeq.className = 'mono';
+      tdSeq.textContent = String(ev.seq);
+      tr.appendChild(tdSeq);
+
+      const tdTs = document.createElement('td');
+      tdTs.className = 'mono';
+      tdTs.textContent = formatTs(ev.timestamp_unix_ms);
+      tr.appendChild(tdTs);
+
+      const tdType = document.createElement('td');
+      tdType.className = 'mono';
+      tdType.textContent = ev.event_type || '-';
+      tr.appendChild(tdType);
+
+      const tdAct = document.createElement('td');
+      tdAct.className = 'mono wrap-cell';
+      tdAct.textContent = ev.action || '-';
+      if (ev.reason) {
+        tdAct.title = ev.reason;
+      }
+      tr.appendChild(tdAct);
+
+      const tdDec = document.createElement('td');
+      tdDec.appendChild(makeDecisionBadge(ev.decision));
+      tr.appendChild(tdDec);
+
+      const tdRule = document.createElement('td');
+      tdRule.className = 'mono';
+      tdRule.textContent = ev.rule_id || '-';
+      tr.appendChild(tdRule);
+
+      const tdCert = document.createElement('td');
+      tdCert.className = 'mono';
+      tdCert.textContent = ev.cert_id ? shortHex(ev.cert_id, 14) : '-';
+      if (ev.cert_id) {
+        tdCert.title = ev.cert_id;
+      }
+      tr.appendChild(tdCert);
+
+      frag.appendChild(tr);
+    }
+    tbody.replaceChildren(frag);
+  }
+
+  function renderApprovals(approvals, guardConnected, panicFrozen) {
+    const container = $('approvalContainer');
+    const items = Array.isArray(approvals) ? approvals : [];
+    $('approvalCountPill').textContent = String(items.length);
+    setPillClass($('approvalCountPill'), items.length > 0 ? 'warn' : 'ok');
+
+    if (!guardConnected) {
+      const div = document.createElement('div');
+      div.className = 'empty-state';
+      div.textContent = 'Connect a running wardline-guard daemon to review live HITL approval tickets.';
+      container.replaceChildren(div);
+      return;
+    }
+    if (items.length === 0) {
+      const div = document.createElement('div');
+      div.className = 'empty-state';
+      div.textContent = 'No pending HITL approval tickets.';
+      container.replaceChildren(div);
+      return;
+    }
+
+    const table = document.createElement('table');
+    const thead = document.createElement('thead');
+    const hrow = document.createElement('tr');
+    for (const label of ['Ticket ID', 'Scope', 'Action Digest', 'Expires', 'Decision']) {
+      const th = document.createElement('th');
+      th.textContent = label;
+      hrow.appendChild(th);
+    }
+    thead.appendChild(hrow);
+    table.appendChild(thead);
+
+    const tbody = document.createElement('tbody');
+    for (const t of items) {
+      const tr = document.createElement('tr');
+
+      const tdId = document.createElement('td');
+      tdId.className = 'mono';
+      tdId.textContent = shortHex(t.ticket_id, 13);
+      tdId.title = t.ticket_id;
+      tr.appendChild(tdId);
+
+      const tdScope = document.createElement('td');
+      tdScope.className = 'mono wrap-cell';
+      tdScope.textContent = t.scope_key || '-';
+      tr.appendChild(tdScope);
+
+      const tdDig = document.createElement('td');
+      tdDig.className = 'mono';
+      tdDig.textContent = shortHex(t.action_digest_hex, 16);
+      tdDig.title = t.action_digest_hex || '';
+      tr.appendChild(tdDig);
+
+      const tdExp = document.createElement('td');
+      tdExp.className = 'mono';
+      tdExp.textContent = formatUnixSecs(t.expires_unix_s);
+      tr.appendChild(tdExp);
+
+      const tdAct = document.createElement('td');
+      const wrap = document.createElement('div');
+      wrap.className = 'toolbar';
+
+      const approveBtn = document.createElement('button');
+      approveBtn.type = 'button';
+      approveBtn.className = 'btn btn-approve';
+      approveBtn.textContent = 'Approve';
+      approveBtn.disabled = Boolean(panicFrozen);
+      approveBtn.addEventListener('click', () => decideApproval(t.ticket_id, true));
+
+      const denyBtn = document.createElement('button');
+      denyBtn.type = 'button';
+      denyBtn.className = 'btn btn-deny';
+      denyBtn.textContent = 'Deny';
+      denyBtn.addEventListener('click', () => decideApproval(t.ticket_id, false));
+
+      wrap.appendChild(approveBtn);
+      wrap.appendChild(denyBtn);
+      tdAct.appendChild(wrap);
+      tr.appendChild(tdAct);
+
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    container.replaceChildren(table);
+  }
+
+  function renderEscrow(guard, guardConnected, panicFrozen) {
+    const active = Boolean(guardConnected && guard && guard.escrow_active);
+    const pill = $('escrowStatePill');
+    pill.textContent = active ? 'active' : 'inactive';
+    setPillClass(pill, active ? 'purple' : '');
+
+    $('escrowCommitBtn').disabled = !active || Boolean(panicFrozen);
+    $('escrowRollbackBtn').disabled = !active;
+    $('escrowTx').textContent = active && guard.escrow_tx_id ? guard.escrow_tx_id : '-';
+
+    const diff = active && guard ? guard.escrow_diff : null;
+    const added = diff && Array.isArray(diff.added) ? diff.added : [];
+    const modified = diff && Array.isArray(diff.modified) ? diff.modified : [];
+    const deleted = diff && Array.isArray(diff.deleted) ? diff.deleted : [];
+    $('escrowCounts').textContent = '+' + added.length + ' / ~' + modified.length + ' / -' + deleted.length;
+    $('escrowDigest').textContent = diff && diff.diff_digest_hex ? shortHex(diff.diff_digest_hex, 18) : '-';
+    $('escrowDigest').title = diff && diff.diff_digest_hex ? diff.diff_digest_hex : '';
+
+    const box = $('escrowDiffBox');
+    if (!active) {
+      const empty = document.createElement('div');
+      empty.className = 'empty-state';
+      empty.textContent = guardConnected ? 'No active PE-OCH shadow-escrow transaction.' : 'Guard daemon offline.';
+      box.replaceChildren(empty);
+      return;
+    }
+
+    const total = added.length + modified.length + deleted.length;
+    if (total === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'empty-state';
+      empty.textContent = 'Active escrow has no pending filesystem changes.';
+      box.replaceChildren(empty);
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    const appendEntries = (entries, symbol, cls) => {
+      for (const item of entries) {
+        const line = document.createElement('div');
+        line.className = 'diff-line ' + cls;
+        const beforeShort = item.before_blake3_hex ? shortHex(item.before_blake3_hex, 10) : 'none';
+        const afterShort = item.after_blake3_hex ? shortHex(item.after_blake3_hex, 10) : 'none';
+        line.textContent = symbol + ' ' + item.rel_path + ' (' + item.size_bytes + ' B) [' + beforeShort + ' -> ' + afterShort + ']';
+        frag.appendChild(line);
+      }
+    };
+    appendEntries(added, '+', 'diff-add');
+    appendEntries(modified, '~', 'diff-mod');
+    appendEntries(deleted, '-', 'diff-del');
+    box.replaceChildren(frag);
+  }
+
+  function renderRevocations(guard, revocations) {
+    const certCount = revocations && Array.isArray(revocations.revoked_certs)
+      ? revocations.revoked_certs.length
+      : (guard ? guard.revoked_cert_count : 0);
+    const prefixCount = revocations && Array.isArray(revocations.revoked_prefixes)
+      ? revocations.revoked_prefixes.length
+      : (guard ? guard.revoked_prefix_count : 0);
+
+    $('revokedCount').textContent = certCount + ' / ' + prefixCount;
+    setPillClass($('revokedPill'), certCount + prefixCount > 0 ? 'warn' : '');
+    $('revokedPanelPill').textContent = certCount + ' certs / ' + prefixCount + ' prefixes';
+
+    const container = $('revokedContainer');
+    const certs = revocations && Array.isArray(revocations.revoked_certs) ? revocations.revoked_certs : [];
+    const prefixes = revocations && Array.isArray(revocations.revoked_prefixes) ? revocations.revoked_prefixes : [];
+
+    if (certs.length === 0 && prefixes.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'empty-state';
+      empty.textContent = 'No revoked WardCert IDs or subject prefixes.';
+      container.replaceChildren(empty);
+      return;
+    }
+
+    const table = document.createElement('table');
+    const thead = document.createElement('thead');
+    const hr = document.createElement('tr');
+    for (const h of ['Kind', 'Target', 'Source', 'Reason']) {
+      const th = document.createElement('th');
+      th.textContent = h;
+      hr.appendChild(th);
+    }
+    thead.appendChild(hr);
+    table.appendChild(thead);
+
+    const tbody = document.createElement('tbody');
+    for (const c of certs) {
+      const tr = document.createElement('tr');
+      const tdK = document.createElement('td'); tdK.textContent = 'cert_id'; tr.appendChild(tdK);
+      const tdT = document.createElement('td'); tdT.className = 'mono'; tdT.textContent = String(c.cert_id || '-'); tr.appendChild(tdT);
+      const tdS = document.createElement('td'); tdS.className = 'mono'; tdS.textContent = String(c.source || '-'); tr.appendChild(tdS);
+      const tdR = document.createElement('td'); tdR.textContent = String(c.reason || '-'); tr.appendChild(tdR);
+      tbody.appendChild(tr);
+    }
+    for (const p of prefixes) {
+      const tr = document.createElement('tr');
+      const tdK = document.createElement('td'); tdK.textContent = 'subject_prefix'; tr.appendChild(tdK);
+      const tdT = document.createElement('td'); tdT.className = 'mono'; tdT.textContent = String(p.prefix || '-'); tr.appendChild(tdT);
+      const tdS = document.createElement('td'); tdS.className = 'mono'; tdS.textContent = String(p.source || '-'); tr.appendChild(tdS);
+      const tdR = document.createElement('td'); tdR.textContent = String(p.reason || '-'); tr.appendChild(tdR);
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    container.replaceChildren(table);
+  }
+
+  function applySnapshot(snap) {
+    if (!snap) return;
+    lastSnapshot = snap;
+    const guard = snap.guard || null;
+    const wal = snap.wal || {};
+
+    $('guardState').textContent = snap.guard_connected ? 'connected' : 'offline';
+    setPillClass($('guardPill'), snap.guard_connected ? 'ok' : 'warn');
+
+    const offlineBanner = $('offlineBanner');
+    if (!snap.guard_connected) {
+      $('offlineBannerText').textContent = 'Guard IPC pipe unavailable — WAL inspection mode active' + (snap.guard_error ? ' (' + snap.guard_error + ')' : '');
+      offlineBanner.classList.add('visible');
+    } else {
+      offlineBanner.classList.remove('visible');
+    }
+
+    $('policyName').textContent = guard ? guard.policy_name : 'offline';
+    $('distroName').textContent = guard ? guard.distro : 'local';
+
+    const phase = guard ? guard.session_phase : '-';
+    $('phaseVal').textContent = phase;
+    setPillClass($('phasePill'), phase === 'run' ? 'ok' : phase === 'setup' ? 'warn' : '');
+
+    if (guard && guard.provenance) {
+      const integ = guard.provenance.integrity || 'unknown';
+      const conf = guard.provenance.confidentiality || 'unknown';
+      $('provVal').textContent = integ + ' / ' + conf;
+      setPillClass($('provPill'), integ === 'untrusted' ? 'danger' : conf === 'vault_secret' ? 'purple' : 'ok');
+      $('opaqueHandlesCount').textContent = String(guard.active_handles || 0);
+    } else {
+      $('provVal').textContent = '-';
+      setPillClass($('provPill'), '');
+      $('opaqueHandlesCount').textContent = '0';
+    }
+
+    const walValid = wal.valid !== false;
+    $('walState').textContent = walValid ? (wal.exists ? 'verified' : 'empty') : 'TAMPERED';
+    setPillClass($('walPill'), walValid ? 'ok' : 'danger');
+    $('walFramesPill').textContent = String(wal.total_frames || 0) + ' frames';
+    $('walPathLabel').textContent = wal.path || '-';
+    $('merkleRootLabel').textContent = 'Merkle: ' + shortHex(wal.merkle_root_hex, 16);
+    $('merkleRootLabel').title = wal.merkle_root_hex || '';
+
+    const tamperBanner = $('tamperBanner');
+    if (!walValid) {
+      $('tamperBannerText').textContent = 'AUDIT WAL TAMPER DETECTED: ' + (wal.tamper_error || 'verification failed');
+      tamperBanner.classList.add('visible');
+    } else {
+      tamperBanner.classList.remove('visible');
+    }
+
+    const frozenBanner = $('frozenBanner');
+    if (snap.panic_frozen) {
+      frozenBanner.classList.add('visible');
+    } else {
+      frozenBanner.classList.remove('visible');
+    }
+
+    renderApprovals(guard ? guard.pending_approvals : [], snap.guard_connected, snap.panic_frozen);
+    renderEscrow(guard, snap.guard_connected, snap.panic_frozen);
+    renderRevocations(guard, snap.revocations);
+    if (Array.isArray(wal.recent_events)) {
+      mergeWalEvents(wal.recent_events);
+    }
+  }
+
+  async function refreshSnapshot() {
+    if (!authToken) return;
+    try {
+      const res = await apiFetch('/api/snapshot');
+      if (res.ok && res.data) {
+        applySnapshot(res.data);
+      } else {
+        showToast('Snapshot failed (' + res.status + '): ' + (res.data.error || 'unknown error'), 'err');
+      }
+    } catch (err) {
+      if (err && err.message !== 'Unauthorized') {
+        showToast('Failed to reach console backend: ' + err.message, 'err');
+      }
+    }
+  }
+
+  async function decideApproval(ticketId, approve) {
+    const approver = ($('approverInput').value || 'operator').trim() || 'operator';
+    try {
+      const res = await apiFetch('/api/approvals/decide', {
+        method: 'POST',
+        body: JSON.stringify({ ticket_id: ticketId, approve, approver })
+      });
+      const d = res.data || {};
+      if (d.status === 'ok') {
+        showToast((approve ? 'Approved' : 'Denied') + ' ticket ' + ticketId, 'ok');
+      } else {
+        showToast('Approval decision returned ' + (d.status || res.status) + ': ' + (d.reason || d.message || d.error || 'failed'), 'err');
+      }
+      await refreshSnapshot();
+    } catch (err) {
+      if (err && err.message !== 'Unauthorized') {
+        showToast('Approval request failed: ' + err.message, 'err');
+      }
+    }
+  }
+
+  async function commitEscrow() {
+    const rawTicket = ($('escrowTicketInput').value || '').trim();
+    const payload = rawTicket ? { approval_ticket_id: rawTicket } : {};
+    try {
+      const res = await apiFetch('/api/escrow/commit', {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      });
+      const d = res.data || {};
+      if (d.status === 'ok') {
+        $('escrowTicketInput').value = '';
+        showToast('Escrow committed atomically.', 'ok');
+      } else if (d.status === 'approval_required') {
+        if (d.ticket_id) {
+          $('escrowTicketInput').value = d.ticket_id;
+        }
+        showToast('Escrow commit requires approval — ticket ' + (d.ticket_id || '') + ' queued.', 'warn');
+      } else {
+        showToast('Escrow commit rejected: ' + (d.reason || d.message || d.error || res.status), 'err');
+      }
+      await refreshSnapshot();
+    } catch (err) {
+      if (err && err.message !== 'Unauthorized') {
+        showToast('Escrow commit failed: ' + err.message, 'err');
+      }
+    }
+  }
+
+  async function rollbackEscrow() {
+    try {
+      const res = await apiFetch('/api/escrow/rollback', {
+        method: 'POST',
+        body: '{}'
+      });
+      const d = res.data || {};
+      if (d.status === 'ok') {
+        $('escrowTicketInput').value = '';
+        showToast('Escrow rolled back cleanly.', 'ok');
+      } else {
+        showToast('Escrow rollback failed: ' + (d.reason || d.message || d.error || res.status), 'err');
+      }
+      await refreshSnapshot();
+    } catch (err) {
+      if (err && err.message !== 'Unauthorized') {
+        showToast('Escrow rollback failed: ' + err.message, 'err');
+      }
+    }
+  }
+
+  async function triggerPanicFreeze() {
+    const reason = ($('panicReasonInput').value || 'operator emergency panic freeze').trim();
+    $('panicModal').classList.remove('open');
+    try {
+      const res = await apiFetch('/api/panic', {
+        method: 'POST',
+        body: JSON.stringify({ reason })
+      });
+      const d = res.data || {};
+      if (res.ok && d.panic_frozen) {
+        showToast('PANIC FREEZE ENGAGED: ' + (d.tainted_marker || '.tainted written'), 'err');
+      } else {
+        showToast('Panic freeze error: ' + (d.error || d.message || res.status), 'err');
+      }
+      await refreshSnapshot();
+    } catch (err) {
+      if (err && err.message !== 'Unauthorized') {
+        showToast('Panic freeze request failed: ' + err.message, 'err');
+      }
+    }
+  }
+
+  function disconnectSse() {
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (eventSource) {
+      eventSource.close();
+      eventSource = null;
+    }
+    setSseUi('SSE offline', 'dot-warn');
+  }
+
+  function connectSse() {
+    disconnectSse();
+    if (!authToken) return;
+    setSseUi('SSE connecting', 'dot-warn');
+    const url = '/api/events?token=' + encodeURIComponent(authToken);
+    const es = new EventSource(url);
+    eventSource = es;
+
+    es.onopen = () => {
+      reconnectAttempts = 0;
+      setSseUi('SSE live', 'dot-live');
+    };
+
+    es.addEventListener('wal', (ev) => {
+      try {
+        const frame = JSON.parse(ev.data);
+        mergeWalEvents([frame]);
+        if (lastSnapshot && lastSnapshot.wal) {
+          lastSnapshot.wal.total_frames = Math.max(lastSnapshot.wal.total_frames || 0, frame.seq + 1);
+          $('walFramesPill').textContent = String(lastSnapshot.wal.total_frames) + ' frames';
+        }
+      } catch (_err) {}
+    });
+
+    es.addEventListener('snapshot', (ev) => {
+      try {
+        const snap = JSON.parse(ev.data);
+        applySnapshot(snap);
+      } catch (_err) {}
+    });
+
+    es.addEventListener('tamper', (ev) => {
+      setSseUi('TAMPER ALERT', 'dot-err');
+      let msg = 'Audit WAL tamper detected during live stream!';
+      try {
+        const payload = JSON.parse(ev.data);
+        if (payload && payload.error) {
+          msg = 'LIVE WAL TAMPER DETECTED: ' + payload.error;
+        }
+      } catch (_err) {}
+      $('tamperBannerText').textContent = msg;
+      $('tamperBanner').classList.add('visible');
+      $('walState').textContent = 'TAMPERED';
+      setPillClass($('walPill'), 'danger');
+    });
+
+    es.onerror = () => {
+      if (eventSource !== es) return;
+      es.close();
+      eventSource = null;
+      setSseUi('SSE reconnecting', 'dot-warn');
+      reconnectAttempts = Math.min(reconnectAttempts + 1, 6);
+      const delay = Math.min(1000 * Math.pow(2, reconnectAttempts - 1), 15000);
+      reconnectTimer = setTimeout(() => {
+        if (authToken) connectSse();
+      }, delay);
+    };
+  }
+
+  async function startSession(token) {
+    authToken = token.trim();
+    if (!authToken) {
+      openTokenModal('Token cannot be empty.');
+      return;
+    }
+    clearToast();
+    try {
+      const res = await apiFetch('/api/snapshot');
+      if (!res.ok) {
+        openTokenModal('Authentication failed (' + res.status + ').');
+        return;
+      }
+      closeTokenModal();
+      applySnapshot(res.data);
+      connectSse();
+    } catch (_err) {}
+  }
+
+  $('refreshBtn').addEventListener('click', () => refreshSnapshot());
+  $('tokenBtn').addEventListener('click', () => openTokenModal(''));
+  $('panicBtn').addEventListener('click', () => $('panicModal').classList.add('open'));
+  $('panicCancelBtn').addEventListener('click', () => $('panicModal').classList.remove('open'));
+  $('panicConfirmBtn').addEventListener('click', () => triggerPanicFreeze());
+  $('escrowCommitBtn').addEventListener('click', () => commitEscrow());
+  $('escrowRollbackBtn').addEventListener('click', () => rollbackEscrow());
+  $('auditFilterInput').addEventListener('input', () => renderAuditTable());
+  $('auditDecisionSelect').addEventListener('change', () => renderAuditTable());
+
+  $('tokenSubmitBtn').addEventListener('click', () => startSession($('tokenInput').value));
+  $('tokenInput').addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') {
+      startSession($('tokenInput').value);
+    }
+  });
+
+  const hashToken = extractAndScrubHashToken();
+  if (hashToken) {
+    startSession(hashToken);
+  } else {
+    openTokenModal('');
+  }
+})();
+</script>
+</body>
+</html>

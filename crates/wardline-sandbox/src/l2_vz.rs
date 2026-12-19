@@ -54,13 +54,43 @@ pub fn build_vz_vm_spec(cfg: &SpawnConfig, image_dir: &Path) -> Value {
             "kind": "VZLinuxBootLoader",
             "kernel_path": image_dir.join("vmlinux").display().to_string(),
             "initial_ramdisk_path": image_dir.join("rootfs.img").display().to_string(),
-            "command_line": "console=hvc0 init=/init"
+            "command_line": "console=hvc0 root=/dev/vda ro init=/init"
         },
         "socket_devices": [
             { "class": "VZVirtioSocketDeviceConfiguration", "port": 5000 }
         ],
         "network_devices": []
     })
+}
+
+/// Parses a structured JSON error payload emitted on stderr by an L2 MicroVM runner helper
+/// (`{"status":"error","code":"...","message":"..."}`). Returns `Some(reason)` when present so
+/// callers fail closed with `SandboxInitError::IsolationUnavailable` instead of masking VM launch
+/// failure as a normal guest exit.
+pub fn parse_vz_runner_error_json(stderr: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(stderr).ok()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let parsed = serde_json::from_str::<Value>(text).ok().or_else(|| {
+        text.lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| line.starts_with('{'))
+            .and_then(|line| serde_json::from_str::<Value>(line).ok())
+    })?;
+    if parsed.get("status").and_then(Value::as_str) != Some("error") {
+        return None;
+    }
+    let code = parsed
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or("vz_runner_error");
+    let msg = parsed
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("macOS Virtualization.framework runner failed");
+    Some(format!("{code}: {msg}"))
 }
 
 /// Invokes a macOS Virtualization.framework runner helper with bounded stdout/stderr draining and
@@ -82,12 +112,23 @@ pub fn run_vz_helper_capped(
     }
     let spec_json =
         serde_json::to_string(spec).map_err(|e| SandboxInitError::InvalidConfig(e.to_string()))?;
+    let exec_args: &[String] = match cfg.argv.as_deref() {
+        Some([_, rest @ ..]) => rest,
+        _ => &[],
+    };
+    let args_json = serde_json::to_string(exec_args)
+        .map_err(|e| SandboxInitError::InvalidConfig(e.to_string()))?;
+    let timeout_ms = cfg.timeout_ms.max(100);
 
     let mut child = Command::new(runner_bin)
         .arg("--vz-spec-json")
         .arg(spec_json)
         .arg("--exec")
         .arg(&cfg.executable)
+        .arg("--args-json")
+        .arg(args_json)
+        .arg("--timeout-ms")
+        .arg(timeout_ms.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -153,6 +194,15 @@ pub fn run_vz_helper_capped(
                 .ok()
         })
         .unwrap_or_default();
+
+    if !timed_out && exit_code != 0 && stdout.is_empty() {
+        if let Some(reason) = parse_vz_runner_error_json(&stderr) {
+            return Err(SandboxInitError::IsolationUnavailable {
+                required: cfg.isolation,
+                reason: format!("macOS Virtualization.framework runner failed: {reason}"),
+            });
+        }
+    }
 
     Ok(SpawnOutput {
         status: if timed_out {

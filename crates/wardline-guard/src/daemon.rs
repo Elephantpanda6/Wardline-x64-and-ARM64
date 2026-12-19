@@ -32,7 +32,7 @@ use zeroize::Zeroizing;
 
 #[cfg(windows)]
 use crate::file_broker::canonicalize_existing_path_no_follow;
-use crate::file_broker::{broker_read, broker_write_with_provenance, BrokerError};
+use crate::file_broker::{broker_read, broker_write_with_host_base, BrokerError};
 use crate::pe_och::{ActiveEscrow, OpaqueHandleRegistry};
 use crate::protocol::{
     compute_request_pop_digest, CapabilityLearnPayload, FileReadPayload, FileWritePayload,
@@ -191,10 +191,21 @@ fn cert_scope_allows(
         | GuardRequest::EscrowStatus
         | GuardRequest::EscrowRollback { .. }
         | GuardRequest::SessionAdvancePhase { .. }
-        | GuardRequest::PolicyReload { .. }
         | GuardRequest::ConsoleSnapshot { .. }
-        | GuardRequest::ApprovalDecide { .. }
         | GuardRequest::CertRevokeList { .. } => Ok(()),
+        GuardRequest::ApprovalDecide { .. } | GuardRequest::PolicyReload { .. } => {
+            if scopes
+                .iter()
+                .any(|s| matches!(s, CapabilityScope::OperatorAdmin))
+            {
+                Ok(())
+            } else {
+                Err(
+                    "WardCert lacks required operator:admin scope for operator control operation"
+                        .into(),
+                )
+            }
+        }
         GuardRequest::Authenticated { .. } => {
             Err("nested Authenticated request wrapper is not allowed".into())
         }
@@ -368,6 +379,7 @@ pub struct VerifiedCertInfo {
     pub holder_pubkey: [u8; 32],
     pub effective_budget_bytes: Option<u64>,
     pub lineage_budgets: Vec<(Uuid, u64)>,
+    pub is_operator_admin: bool,
 }
 
 const MAX_SEEN_POP_NONCES: usize = 10_000;
@@ -399,6 +411,7 @@ pub struct GuardEngine {
     pub(crate) deny_all_lockdown: bool,
     pub(crate) cedar: Option<wardline_policy::CedarEvaluator>,
     pub(crate) require_holder_pop: bool,
+    pub(crate) allow_unauthenticated_ipc_approval_decide: bool,
     pub(crate) seen_pop_nonces: HashMap<(Uuid, [u8; 16]), u64>,
 }
 
@@ -431,6 +444,7 @@ impl GuardEngine {
             deny_all_lockdown: false,
             cedar: None,
             require_holder_pop: false,
+            allow_unauthenticated_ipc_approval_decide: false,
             seen_pop_nonces: HashMap::new(),
         };
         let (arch, _) = engine_identity();
@@ -454,6 +468,14 @@ impl GuardEngine {
 
     pub fn with_require_holder_pop(mut self, require: bool) -> Self {
         self.require_holder_pop = require;
+        self
+    }
+
+    /// Explicitly opt-in to allowing unauthenticated IPC `ApprovalDecide` requests when no
+    /// `WardCert` root authority is armed (strictly for isolated dev/test harnesses; defaults
+    /// to `false` fail-closed and still denies `approve=true` while session provenance is tainted).
+    pub fn with_allow_unauthenticated_ipc_approval_decide(mut self, allow: bool) -> Self {
+        self.allow_unauthenticated_ipc_approval_decide = allow;
         self
     }
 
@@ -764,6 +786,11 @@ impl GuardEngine {
             holder_pubkey: leaf.claim.holder_pubkey,
             effective_budget_bytes: leaf.claim.budget_bytes,
             lineage_budgets: chain_budget_constraints(chain),
+            is_operator_admin: leaf
+                .claim
+                .scopes
+                .iter()
+                .any(|s| matches!(s, CapabilityScope::OperatorAdmin)),
         }))
     }
 
@@ -1409,9 +1436,14 @@ impl GuardEngine {
         let require_taint_approval =
             tainted && eff_policy.manifest.provenance.require_approval_when_tainted;
 
-        match broker_write_with_provenance(
+        let orig_host_base_dir = self
+            .active_escrow
+            .is_some()
+            .then_some(self.cfg.base_dir.as_path());
+        match broker_write_with_host_base(
             &eff_policy,
             &eff_base_dir,
+            orig_host_base_dir,
             self.cfg.approvals.as_ref(),
             approval_ticket_id,
             &eff_path,
@@ -2012,12 +2044,16 @@ workspace_read = ["."]
 workspace_write = ["./out"]
 [approvals]
 require_on_write = true
+[provenance]
+enabled = true
 "#,
         )
         .unwrap();
 
-        let mut engine = GuardEngine::new(GuardRuntimeConfig {
-            policy,
+        // 1. Default GuardEngine (even with cert_root_pubkey = None) MUST DENY unauthenticated
+        //    ApprovalDecide over the shared agent IPC pipe (preventing self-approval & silent dismissal!).
+        let mut default_engine = GuardEngine::new(GuardRuntimeConfig {
+            policy: policy.clone(),
             base_dir: base.clone(),
             vault: None,
             approvals: Some(ApprovalStore::open(&approvals_path).unwrap()),
@@ -2043,8 +2079,58 @@ require_on_write = true
             }
         };
 
+        let t_self_approve = submit(&mut default_engine, "out/self.txt", b"self-body");
+        let denied_self_approve = default_engine.handle_request(GuardRequest::ApprovalDecide {
+            ticket_id: t_self_approve,
+            approve: true,
+            approver: Some("rogue-agent".into()),
+            cert_chain: None,
+        });
+        assert!(
+            matches!(denied_self_approve, GuardResponse::Denied { .. }),
+            "default GuardEngine MUST deny unauthenticated IPC ApprovalDecide(approve=true), got {denied_self_approve:?}"
+        );
+        let denied_self_dismiss = default_engine.handle_request(GuardRequest::ApprovalDecide {
+            ticket_id: t_self_approve,
+            approve: false,
+            approver: Some("rogue-agent".into()),
+            cert_chain: None,
+        });
+        assert!(
+            matches!(denied_self_dismiss, GuardResponse::Denied { .. }),
+            "default GuardEngine MUST deny unauthenticated IPC ApprovalDecide(approve=false), got {denied_self_dismiss:?}"
+        );
+        assert_eq!(
+            ApprovalStore::open(&approvals_path)
+                .unwrap()
+                .get(t_self_approve)
+                .unwrap()
+                .status,
+            ApprovalStatus::Pending
+        );
+        drop(default_engine);
+
+        // 2. Explicit opt-in `.with_allow_unauthenticated_ipc_approval_decide(true)` allows
+        //    untainted ApprovalDecide, writes ActionIntent + PolicyDecision WAL frames, denies
+        //    when tainted, and fails closed when panic-frozen.
+        let mut engine = GuardEngine::new(GuardRuntimeConfig {
+            policy,
+            base_dir: base.clone(),
+            vault: None,
+            approvals: Some(ApprovalStore::open(&approvals_path).unwrap()),
+            crl: None,
+            revocation_list: None,
+            budgets: None,
+            session_state: None,
+            wal: Some(WalWriter::new(&log_path, None, 1).unwrap()),
+            cert_root_pubkey: None,
+            require_cert: false,
+        })
+        .with_allow_unauthenticated_ipc_approval_decide(true);
+
         let t_approve = submit(&mut engine, "out/approved.txt", b"approved-body");
         let t_deny = submit(&mut engine, "out/denied.txt", b"denied-body");
+        let t_tainted = submit(&mut engine, "out/tainted.txt", b"tainted-body");
         let t_frozen = submit(&mut engine, "out/frozen.txt", b"frozen-body");
 
         // Approve t_approve via live ApprovalDecide IPC and verify subsequent write consumes it.
@@ -2104,21 +2190,33 @@ require_on_write = true
         ));
         assert!(!out_dir.join("denied.txt").exists());
 
-        // Verify both PolicyDecision WAL frames were recorded and hash chain is valid.
+        // Verify BOTH ActionIntent (intent-before-approve) and PolicyDecision WAL frames were recorded.
         let frames = read_log_frames(&log_path).unwrap();
         let expected_approve_action = format!("approval_decide:{t_approve}");
         let expected_deny_action = format!("approval_decide:{t_deny}");
-        assert!(frames.iter().any(|f| matches!(
-            &f.event,
-            AuditEvent::PolicyDecision {
-                action,
-                decision,
-                rule_id,
-                ..
-            } if *action == expected_approve_action
-                && decision == "approved"
-                && rule_id.as_deref() == Some("approvals.operator_approved")
-        )));
+        let intent_pos = frames.iter().position(|f| {
+            matches!(
+                &f.event,
+                AuditEvent::ActionIntent { action, .. } if *action == expected_approve_action
+            )
+        });
+        let decision_pos = frames.iter().position(|f| {
+            matches!(
+                &f.event,
+                AuditEvent::PolicyDecision {
+                    action,
+                    decision,
+                    rule_id,
+                    ..
+                } if *action == expected_approve_action
+                    && decision == "approved"
+                    && rule_id.as_deref() == Some("approvals.operator_approved")
+            )
+        });
+        assert!(
+            matches!((intent_pos, decision_pos), (Some(i), Some(d)) if i < d),
+            "expected ActionIntent frame strictly before PolicyDecision for approval"
+        );
         assert!(frames.iter().any(|f| matches!(
             &f.event,
             AuditEvent::PolicyDecision {
@@ -2131,6 +2229,28 @@ require_on_write = true
                 && rule_id.as_deref() == Some("approvals.operator_denied")
         )));
         assert!(verify_log_file(&log_path, None).unwrap().valid);
+
+        // Even with allow_unauthenticated_ipc_approval_decide=true, tainted sessions MUST deny
+        // unauthenticated approve=true!
+        engine.ratchet_provenance(Some(IntegrityLevel::Untrusted), None, "http:untrusted");
+        let tainted_resp = engine.handle_request(GuardRequest::ApprovalDecide {
+            ticket_id: t_tainted,
+            approve: true,
+            approver: Some("alice".into()),
+            cert_chain: None,
+        });
+        assert!(
+            matches!(tainted_resp, GuardResponse::Denied { .. }),
+            "expected Denied for unauthenticated approve=true while tainted, got {tainted_resp:?}"
+        );
+        assert_eq!(
+            ApprovalStore::open(&approvals_path)
+                .unwrap()
+                .get(t_tainted)
+                .unwrap()
+                .status,
+            ApprovalStatus::Pending
+        );
 
         // Panic-freeze the WAL -> ApprovalDecide(approve=true) MUST refuse fail-closed and leave ticket Pending!
         let wal_freezer = WalWriter::new(&log_path, None, 1).unwrap();
@@ -2166,28 +2286,99 @@ require_on_write = true
         std::fs::create_dir_all(&base).unwrap();
         let approvals_path = base.join("approvals.redb");
         let crl_path = base.join("crl.redb");
+        let log_path = base.join("audit.wlog");
 
         let root = CertAuthority::generate();
-        let holder = CertAuthority::generate();
+        let admin_holder = CertAuthority::generate();
+        let agent_holder = CertAuthority::generate();
         let wrong_holder = CertAuthority::generate();
         let now = unix_now_secs();
-        let cert = root
+
+        let operator_cert = root
             .issue_root(
                 "org/ops/console-admin",
-                holder.public_key_bytes(),
+                admin_holder.public_key_bytes(),
                 now.saturating_sub(10),
                 now + 600,
                 IsolationLevel::L1,
                 None,
                 1,
-                vec![CapabilityScope::FsWrite { root: ".".into() }],
+                vec![CapabilityScope::OperatorAdmin],
             )
             .unwrap();
-        let leaf_id = cert.nodes[0].claim.cert_id;
+        let admin_leaf_id = operator_cert.nodes[0].claim.cert_id;
+
+        let agent_certs: Vec<(&str, WardCertChain)> = vec![
+            (
+                "fs_read",
+                root.issue_root(
+                    "org/agents/reader",
+                    agent_holder.public_key_bytes(),
+                    now.saturating_sub(10),
+                    now + 600,
+                    IsolationLevel::L1,
+                    None,
+                    1,
+                    vec![CapabilityScope::FsRead { root: ".".into() }],
+                )
+                .unwrap(),
+            ),
+            (
+                "fs_write",
+                root.issue_root(
+                    "org/agents/writer",
+                    agent_holder.public_key_bytes(),
+                    now.saturating_sub(10),
+                    now + 600,
+                    IsolationLevel::L1,
+                    None,
+                    1,
+                    vec![CapabilityScope::FsWrite { root: ".".into() }],
+                )
+                .unwrap(),
+            ),
+            (
+                "exec_star",
+                root.issue_root(
+                    "org/agents/runner",
+                    agent_holder.public_key_bytes(),
+                    now.saturating_sub(10),
+                    now + 600,
+                    IsolationLevel::L1,
+                    None,
+                    1,
+                    vec![CapabilityScope::Exec { binary: "*".into() }],
+                )
+                .unwrap(),
+            ),
+            (
+                "empty_scopes",
+                root.issue_root(
+                    "org/agents/empty",
+                    agent_holder.public_key_bytes(),
+                    now.saturating_sub(10),
+                    now + 600,
+                    IsolationLevel::L1,
+                    None,
+                    1,
+                    vec![],
+                )
+                .unwrap(),
+            ),
+        ];
 
         let approvals = ApprovalStore::open(&approvals_path).unwrap();
         let pending = approvals
             .submit_request([0x22u8; 32], "fs_write:test", "needs ops signoff", now, 300)
+            .unwrap();
+        let pending_for_freeze = approvals
+            .submit_request(
+                [0x33u8; 32],
+                "fs_write:freeze",
+                "needs ops signoff before freeze",
+                now,
+                300,
+            )
             .unwrap();
         let crl = CrlStore::open(&crl_path).unwrap();
 
@@ -2213,13 +2404,13 @@ workspace_write = ["."]
             revocation_list: None,
             budgets: None,
             session_state: None,
-            wal: None,
+            wal: Some(WalWriter::new(&log_path, None, 1).unwrap()),
             cert_root_pubkey: Some(root.public_key_bytes()),
             require_cert: true,
         })
         .with_require_holder_pop(true);
 
-        // 1. Cert-less requests fail closed for all 3 IPC operations.
+        // 1. Cert-less requests fail closed for all control IPC operations.
         assert!(matches!(
             engine.handle_request(GuardRequest::ConsoleSnapshot { cert_chain: None }),
             GuardResponse::Denied { .. }
@@ -2234,22 +2425,74 @@ workspace_write = ["."]
             GuardResponse::Denied { .. }
         ));
         assert!(matches!(
+            engine.handle_request(GuardRequest::PolicyReload { cert_chain: None }),
+            GuardResponse::Denied { .. }
+        ));
+        assert!(matches!(
             engine.handle_request(GuardRequest::CertRevokeList { cert_chain: None }),
             GuardResponse::Denied { .. }
         ));
 
-        // 2. Cert-bearing requests without Ed25519 Holder PoP fail closed for all 3 IPC operations.
+        // 2. Non-admin agent certs (FsRead, FsWrite, Exec, empty scopes) WITH valid Ed25519 PoP
+        //    MUST be DENIED on both ApprovalDecide and PolicyReload!
+        for (label, agent_cert) in &agent_certs {
+            let agent_leaf_id = agent_cert.nodes[0].claim.cert_id;
+
+            let agent_decide = GuardRequest::ApprovalDecide {
+                ticket_id: pending.ticket_id,
+                approve: true,
+                approver: Some("spoofed-human".into()),
+                cert_chain: Some(agent_cert.clone()),
+            };
+            let decide_digest = compute_request_pop_digest(&agent_decide).unwrap();
+            let decide_proof = agent_holder.sign_request_proof(agent_leaf_id, &decide_digest, now);
+            let resp = engine.handle_request(GuardRequest::Authenticated {
+                request: Box::new(agent_decide),
+                cert_proof: decide_proof,
+            });
+            assert!(
+                matches!(resp, GuardResponse::Denied { .. }),
+                "non-admin agent cert ({label}) with valid PoP MUST be denied on ApprovalDecide, got {resp:?}"
+            );
+
+            let agent_reload = GuardRequest::PolicyReload {
+                cert_chain: Some(agent_cert.clone()),
+            };
+            let reload_digest = compute_request_pop_digest(&agent_reload).unwrap();
+            let reload_proof = agent_holder.sign_request_proof(agent_leaf_id, &reload_digest, now);
+            let r_resp = engine.handle_request(GuardRequest::Authenticated {
+                request: Box::new(agent_reload),
+                cert_proof: reload_proof,
+            });
+            assert!(
+                matches!(r_resp, GuardResponse::Denied { .. }),
+                "non-admin agent cert ({label}) with valid PoP MUST be denied on PolicyReload, got {r_resp:?}"
+            );
+        }
+        assert_eq!(
+            ApprovalStore::open(&approvals_path)
+                .unwrap()
+                .get(pending.ticket_id)
+                .unwrap()
+                .status,
+            ApprovalStatus::Pending
+        );
+
+        // 3. OperatorAdmin cert without Ed25519 Holder PoP fails closed.
         let snap_req = GuardRequest::ConsoleSnapshot {
-            cert_chain: Some(cert.clone()),
+            cert_chain: Some(operator_cert.clone()),
         };
         let decide_req = GuardRequest::ApprovalDecide {
             ticket_id: pending.ticket_id,
             approve: true,
-            approver: None,
-            cert_chain: Some(cert.clone()),
+            approver: Some("spoofed-human".into()),
+            cert_chain: Some(operator_cert.clone()),
+        };
+        let reload_req = GuardRequest::PolicyReload {
+            cert_chain: Some(operator_cert.clone()),
         };
         let crl_req = GuardRequest::CertRevokeList {
-            cert_chain: Some(cert),
+            cert_chain: Some(operator_cert.clone()),
         };
         assert!(matches!(
             engine.handle_request(snap_req.clone()),
@@ -2260,13 +2503,17 @@ workspace_write = ["."]
             GuardResponse::Denied { .. }
         ));
         assert!(matches!(
+            engine.handle_request(reload_req.clone()),
+            GuardResponse::Denied { .. }
+        ));
+        assert!(matches!(
             engine.handle_request(crl_req.clone()),
             GuardResponse::Denied { .. }
         ));
 
-        // 3. Wrong holder key PoP fails closed.
+        // 4. Wrong holder key PoP fails closed.
         let bad_digest = compute_request_pop_digest(&snap_req).unwrap();
-        let bad_proof = wrong_holder.sign_request_proof(leaf_id, &bad_digest, now);
+        let bad_proof = wrong_holder.sign_request_proof(admin_leaf_id, &bad_digest, now);
         assert!(matches!(
             engine.handle_request(GuardRequest::Authenticated {
                 request: Box::new(snap_req.clone()),
@@ -2275,9 +2522,10 @@ workspace_write = ["."]
             GuardResponse::Denied { .. }
         ));
 
-        // 4. Valid holder PoP succeeds for all 3 operations, and nonce replay is denied!
+        // 5. Valid OperatorAdmin holder PoP succeeds for ConsoleSnapshot (and nonce replay denied),
+        //    CertRevokeList, PolicyReload, and ApprovalDecide!
         let snap_digest = compute_request_pop_digest(&snap_req).unwrap();
-        let snap_proof = holder.sign_request_proof(leaf_id, &snap_digest, now);
+        let snap_proof = admin_holder.sign_request_proof(admin_leaf_id, &snap_digest, now);
         let auth_snap = GuardRequest::Authenticated {
             request: Box::new(snap_req),
             cert_proof: snap_proof,
@@ -2292,7 +2540,7 @@ workspace_write = ["."]
         ));
 
         let crl_digest = compute_request_pop_digest(&crl_req).unwrap();
-        let crl_proof = holder.sign_request_proof(leaf_id, &crl_digest, now);
+        let crl_proof = admin_holder.sign_request_proof(admin_leaf_id, &crl_digest, now);
         assert!(matches!(
             engine.handle_request(GuardRequest::Authenticated {
                 request: Box::new(crl_req),
@@ -2301,8 +2549,18 @@ workspace_write = ["."]
             GuardResponse::Ok { .. }
         ));
 
+        let reload_digest = compute_request_pop_digest(&reload_req).unwrap();
+        let reload_proof = admin_holder.sign_request_proof(admin_leaf_id, &reload_digest, now);
+        assert!(matches!(
+            engine.handle_request(GuardRequest::Authenticated {
+                request: Box::new(reload_req),
+                cert_proof: reload_proof,
+            }),
+            GuardResponse::Ok { .. }
+        ));
+
         let decide_digest = compute_request_pop_digest(&decide_req).unwrap();
-        let decide_proof = holder.sign_request_proof(leaf_id, &decide_digest, now);
+        let decide_proof = admin_holder.sign_request_proof(admin_leaf_id, &decide_digest, now);
         let decided_payload: ApprovalDecidePayload =
             match engine.handle_request(GuardRequest::Authenticated {
                 request: Box::new(decide_req),
@@ -2311,14 +2569,71 @@ workspace_write = ["."]
                 GuardResponse::Ok { payload } => serde_json::from_value(payload).unwrap(),
                 other => panic!("expected Authenticated ApprovalDecide Ok, got {other:?}"),
             };
-        // Default approver falls back to verified cert subject when approver=None.
+        // Verified cert subject MUST unconditionally bind approver, ignoring spoofed caller approver!
         assert_eq!(decided_payload.approver, "org/ops/console-admin");
         assert_eq!(decided_payload.decision, "approved");
 
         let store_check = ApprovalStore::open(&approvals_path).unwrap();
+        let approved_ticket = store_check.get(pending.ticket_id).unwrap();
+        assert_eq!(approved_ticket.status, ApprovalStatus::Approved);
         assert_eq!(
-            store_check.get(pending.ticket_id).unwrap().status,
-            ApprovalStatus::Approved
+            approved_ticket.decided_by.as_deref(),
+            Some("org/ops/console-admin")
+        );
+
+        // Verify both ActionIntent + PolicyDecision WAL records were written and ordered properly.
+        let frames = read_log_frames(&log_path).unwrap();
+        let expected_act = format!("approval_decide:{}", pending.ticket_id);
+        let intent_idx = frames.iter().position(|f| {
+            matches!(
+                &f.event,
+                AuditEvent::ActionIntent { action, cert_subject, .. }
+                    if *action == expected_act
+                        && cert_subject.as_deref() == Some("org/ops/console-admin")
+            )
+        });
+        let decision_idx = frames.iter().position(|f| {
+            matches!(
+                &f.event,
+                AuditEvent::PolicyDecision { action, decision, reason, .. }
+                    if *action == expected_act
+                        && decision == "approved"
+                        && reason.contains("org/ops/console-admin")
+                        && !reason.contains("spoofed-human")
+            )
+        });
+        assert!(
+            matches!((intent_idx, decision_idx), (Some(i), Some(d)) if i < d),
+            "expected ActionIntent before PolicyDecision bound to cert subject"
+        );
+        assert!(verify_log_file(&log_path, None).unwrap().valid);
+
+        // 6. Even an OperatorAdmin cert with valid PoP MUST be DENIED when WAL is panic-frozen!
+        let wal_freezer = WalWriter::new(&log_path, None, 1).unwrap();
+        trigger_panic_freeze(&wal_freezer, unix_now_ms(), "freeze before admin approve").unwrap();
+
+        let frozen_decide_req = GuardRequest::ApprovalDecide {
+            ticket_id: pending_for_freeze.ticket_id,
+            approve: true,
+            approver: None,
+            cert_chain: Some(operator_cert),
+        };
+        let frozen_digest = compute_request_pop_digest(&frozen_decide_req).unwrap();
+        let frozen_proof = admin_holder.sign_request_proof(admin_leaf_id, &frozen_digest, now);
+        let frozen_resp = engine.handle_request(GuardRequest::Authenticated {
+            request: Box::new(frozen_decide_req),
+            cert_proof: frozen_proof,
+        });
+        assert!(
+            matches!(frozen_resp, GuardResponse::Denied { .. }),
+            "OperatorAdmin cert MUST still be denied on ApprovalDecide when WAL is panic-frozen, got {frozen_resp:?}"
+        );
+        assert_eq!(
+            store_check
+                .get(pending_for_freeze.ticket_id)
+                .unwrap()
+                .status,
+            ApprovalStatus::Pending
         );
 
         drop(engine);

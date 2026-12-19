@@ -9,9 +9,10 @@ use wardline_core::NetMethod;
 use wardline_vault::SecretBytes;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::budgets::{BudgetStore, InFlightBudgetGuard, GLOBAL_BUDGET_KEY};
 use crate::client::{
-    parse_content_length_strict, validate_response_encoding_headers, EgressClient, EgressRequest,
-    TransportStream,
+    is_valid_http_header_name, parse_content_length_strict, validate_response_encoding_headers,
+    EgressClient, EgressRequest, TransportStream,
 };
 use crate::EgressError;
 
@@ -33,6 +34,8 @@ pub struct StreamScrubber {
     secrets: Vec<Zeroizing<Vec<u8>>>,
     max_secret_len: usize,
     pending: Zeroizing<Vec<u8>>,
+    redacted_prefix: usize,
+    in_redacted_span: bool,
     hits: usize,
 }
 
@@ -42,6 +45,7 @@ impl std::fmt::Debug for StreamScrubber {
             .field("secret_count", &self.secrets.len())
             .field("max_secret_len", &self.max_secret_len)
             .field("pending_len", &self.pending.len())
+            .field("in_redacted_span", &self.in_redacted_span)
             .field("hits", &self.hits)
             .finish()
     }
@@ -50,6 +54,8 @@ impl std::fmt::Debug for StreamScrubber {
 impl Drop for StreamScrubber {
     fn drop(&mut self) {
         self.pending.zeroize();
+        self.redacted_prefix = 0;
+        self.in_redacted_span = false;
         for secret in &mut self.secrets {
             secret.zeroize();
         }
@@ -105,6 +111,8 @@ impl StreamScrubber {
             secrets: filtered,
             max_secret_len,
             pending: Zeroizing::new(Vec::new()),
+            redacted_prefix: 0,
+            in_redacted_span: false,
             hits: 0,
         }
     }
@@ -150,12 +158,18 @@ impl StreamScrubber {
 
     fn drain(&mut self, final_flush: bool) -> Vec<u8> {
         if self.pending.is_empty() {
+            if final_flush {
+                self.redacted_prefix = 0;
+                self.in_redacted_span = false;
+            }
             return Vec::new();
         }
         if self.secrets.is_empty() {
             let out = self.pending.to_vec();
             self.pending.zeroize();
             self.pending.clear();
+            self.redacted_prefix = 0;
+            self.in_redacted_span = false;
             return out;
         }
 
@@ -171,6 +185,10 @@ impl StreamScrubber {
         }
 
         let mut spans: Vec<(usize, usize)> = Vec::new();
+        let active_prefix = self.redacted_prefix.min(buf_len);
+        if active_prefix > 0 {
+            spans.push((0, active_prefix));
+        }
         for secret in &self.secrets {
             let needle = secret.as_slice();
             if needle.is_empty() || needle.len() > buf_len {
@@ -180,10 +198,8 @@ impl StreamScrubber {
             while pos + needle.len() <= buf_len {
                 if &self.pending[pos..pos + needle.len()] == needle {
                     spans.push((pos, pos + needle.len()));
-                    pos += 1;
-                } else {
-                    pos += 1;
                 }
+                pos += 1;
             }
         }
 
@@ -201,40 +217,43 @@ impl StreamScrubber {
             merged.push((s, e));
         }
 
-        // Hold back any merged span extending past `safe_limit` during streaming so an overlapping
-        // longer secret spanning into the next chunk can never leak its tail.
-        let mut emit_until = if final_flush { buf_len } else { safe_limit };
-        if !final_flush {
-            for &(s, e) in &merged {
-                if s < emit_until && e > safe_limit {
-                    emit_until = s;
-                    break;
-                }
-            }
-        }
-
-        let mut out = Vec::with_capacity(emit_until);
+        let mut out = Vec::with_capacity(safe_limit);
         let mut cursor = 0usize;
+        let mut next_redacted_prefix = 0usize;
+        let mut next_in_redacted_span = false;
+
         for (s, e) in merged {
-            if s >= emit_until {
+            if s >= safe_limit {
                 break;
             }
             if s > cursor {
                 out.extend_from_slice(&self.pending[cursor..s]);
             }
-            out.extend_from_slice(REDACTED_MARKER.as_bytes());
-            self.hits = self.hits.saturating_add(1);
+            let is_continuation = s == 0 && self.in_redacted_span && active_prefix > 0;
+            if !is_continuation {
+                out.extend_from_slice(REDACTED_MARKER.as_bytes());
+                self.hits = self.hits.saturating_add(1);
+            }
+            if !final_flush && e > safe_limit {
+                cursor = safe_limit;
+                next_redacted_prefix = e - safe_limit;
+                next_in_redacted_span = true;
+                break;
+            }
             cursor = e.max(cursor);
         }
-        if cursor < emit_until {
-            out.extend_from_slice(&self.pending[cursor..emit_until]);
-            cursor = emit_until;
+
+        if cursor < safe_limit {
+            out.extend_from_slice(&self.pending[cursor..safe_limit]);
+            cursor = safe_limit;
         }
 
         if cursor > 0 {
             self.pending[..cursor].zeroize();
             self.pending.drain(0..cursor);
         }
+        self.redacted_prefix = if final_flush { 0 } else { next_redacted_prefix };
+        self.in_redacted_span = !final_flush && next_in_redacted_span;
         out
     }
 }
@@ -537,20 +556,28 @@ impl IncrementalChunkedDecoder {
                     }
                     let b = input[idx];
                     idx += 1;
+                    if line.last() == Some(&b'\r') && b != b'\n' {
+                        return Err(EgressError::Transport(
+                            "malformed chunked size line: bare CR without LF".into(),
+                        ));
+                    }
                     line.push(b);
                     if line.ends_with(b"\r\n") {
                         let size_raw =
                             std::str::from_utf8(&line[..line.len() - 2]).map_err(|_| {
                                 EgressError::Transport("non-UTF8 chunked size line".into())
                             })?;
-                        let size_hex = size_raw.split(';').next().unwrap_or("").trim();
+                        // Per RFC 9112 §7.1: reject leading whitespace before hex digits; only
+                        // trim trailing ASCII OWS before an optional `;` chunk-ext or CRLF.
+                        let before_ext = size_raw.split(';').next().unwrap_or("");
+                        let size_hex = before_ext.trim_end_matches([' ', '\t']);
                         if size_hex.is_empty() || !size_hex.bytes().all(|c| c.is_ascii_hexdigit()) {
-                            return Err(EgressError::Transport(format!(
-                                "invalid HTTP chunk size '{size_hex}'"
-                            )));
+                            return Err(EgressError::Transport(
+                                "invalid upstream HTTP chunk size".into(),
+                            ));
                         }
                         let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|_| {
-                            EgressError::Transport(format!("invalid HTTP chunk size '{size_hex}'"))
+                            EgressError::Transport("invalid upstream HTTP chunk size".into())
                         })?;
                         if chunk_len == 0 {
                             self.state = ChunkState::ReadTrailers {
@@ -607,11 +634,32 @@ impl IncrementalChunkedDecoder {
                     }
                     let b = input[idx];
                     idx += 1;
+                    if line.last() == Some(&b'\r') && b != b'\n' {
+                        return Err(EgressError::Transport(
+                            "malformed chunked trailer: bare CR without LF".into(),
+                        ));
+                    }
                     line.push(b);
                     if line.ends_with(b"\r\n") {
                         if line.len() == 2 {
                             self.state = ChunkState::Done;
                         } else {
+                            let trailer_content = &line[..line.len() - 2];
+                            let Some(colon) = trailer_content.iter().position(|&c| c == b':')
+                            else {
+                                return Err(EgressError::Transport(
+                                    "malformed chunked trailer line".into(),
+                                ));
+                            };
+                            let name =
+                                std::str::from_utf8(&trailer_content[..colon]).map_err(|_| {
+                                    EgressError::Transport("malformed chunked trailer line".into())
+                                })?;
+                            if !is_valid_http_header_name(name) || trailer_content.contains(&0) {
+                                return Err(EgressError::Transport(
+                                    "malformed chunked trailer line".into(),
+                                ));
+                            }
                             line.clear();
                         }
                     } else if b == b'\n' {
@@ -633,7 +681,7 @@ impl IncrementalChunkedDecoder {
 
 pub(crate) struct ParsedResponseHead {
     pub(crate) status: u16,
-    pub(crate) raw_headers: Vec<(String, Vec<u8>)>,
+    pub(crate) raw_headers: Vec<(String, Zeroizing<Vec<u8>>)>,
     pub(crate) is_chunked: bool,
     pub(crate) content_length: Option<u64>,
     pub(crate) initial_body: Zeroizing<Vec<u8>>,
@@ -649,6 +697,7 @@ pub(crate) fn read_response_head_streaming(
     stream: &mut TransportStream,
     live_cap: u64,
     deadline: Instant,
+    in_flight: &mut InFlightBudgetGuard<&BudgetStore>,
 ) -> Result<ParsedResponseHead, HeadReadFailure> {
     let mut header_buf = Zeroizing::new(Vec::with_capacity(1024));
     let mut scratch = Zeroizing::new([0u8; 4096]);
@@ -683,7 +732,7 @@ pub(crate) fn read_response_head_streaming(
             });
         }
         total_read = total_read.saturating_add(n as u64);
-        if total_read > live_cap {
+        if total_read > live_cap || in_flight.consume(n as u64).is_err() {
             scratch.zeroize();
             return Err(HeadReadFailure::BudgetTripped { total_read });
         }
@@ -711,7 +760,7 @@ pub(crate) fn read_response_head_streaming(
                 let raw_headers = parsed
                     .headers
                     .iter()
-                    .map(|h| (h.name.to_string(), h.value.to_vec()))
+                    .map(|h| (h.name.to_string(), Zeroizing::new(h.value.to_vec())))
                     .collect();
                 let initial_body = Zeroizing::new(header_buf[body_offset..].to_vec());
                 scratch.zeroize();
@@ -748,7 +797,7 @@ pub(crate) fn read_response_head_streaming(
 }
 
 pub(crate) fn scrub_headers(
-    raw_headers: &[(String, Vec<u8>)],
+    raw_headers: &[(String, Zeroizing<Vec<u8>>)],
     secrets: &[(String, SecretBytes)],
 ) -> (Vec<(String, String)>, usize) {
     let mut scrubber = StreamScrubber::from_labeled_secrets(secrets);
@@ -759,7 +808,7 @@ pub(crate) fn scrub_headers(
         let scrubbed_name = String::from_utf8_lossy(&scrubbed_name_bytes).into_owned();
         scrubbed_name_bytes.zeroize();
 
-        let mut scrubbed_val_bytes = scrubber.push(value);
+        let mut scrubbed_val_bytes = scrubber.push(value.as_slice());
         scrubbed_val_bytes.extend_from_slice(&scrubber.flush());
         let scrubbed_val = String::from_utf8_lossy(&scrubbed_val_bytes).into_owned();
         scrubbed_val_bytes.zeroize();
@@ -811,33 +860,46 @@ impl EgressClient {
         on_event: &mut dyn FnMut(&SseEvent),
     ) -> Result<SseFetchResult, EgressError> {
         let mut opened = self.open_upstream(req, true)?;
+        let mut in_flight = InFlightBudgetGuard::new(
+            self.budgets(),
+            &[
+                (opened.budget_key.as_str(), opened.host_max_bytes),
+                (GLOBAL_BUDGET_KEY, opened.global_max_bytes),
+            ],
+        );
 
         let head = match read_response_head_streaming(
             &mut opened.stream,
             opened.live_cap,
             opened.deadline,
+            &mut in_flight,
         ) {
             Ok(h) => h,
             Err(HeadReadFailure::BudgetTripped { total_read }) => {
-                self.record_stream_bytes(
+                let res = self.record_stream_bytes(
                     &opened.budget_key,
                     opened.host_max_bytes,
                     opened.global_max_bytes,
                     total_read,
                     true,
                     opened.live_cap,
-                )?;
+                );
+                in_flight.release_all();
+                res?;
                 return Err(EgressError::ByteBudgetExceeded(opened.live_cap));
             }
             Err(HeadReadFailure::Error { err, total_read }) => {
-                let _ = self.record_stream_bytes(
-                    &opened.budget_key,
-                    opened.host_max_bytes,
-                    opened.global_max_bytes,
-                    total_read,
-                    false,
-                    opened.live_cap,
-                );
+                if total_read > 0 {
+                    let _ = self.record_stream_bytes(
+                        &opened.budget_key,
+                        opened.host_max_bytes,
+                        opened.global_max_bytes,
+                        total_read,
+                        false,
+                        opened.live_cap,
+                    );
+                }
+                in_flight.release_all();
                 return Err(err);
             }
         };
@@ -858,23 +920,64 @@ impl EgressClient {
         };
 
         let mut budget_tripped = false;
-        if expect_body {
-            let initial_slice: &[u8] = if let Some(cl) = head.content_length {
-                let take = usize::try_from(cl)
-                    .unwrap_or(usize::MAX)
-                    .min(head.initial_body.len());
-                &head.initial_body[..take]
-            } else {
-                head.initial_body.as_slice()
-            };
-            process_sse_wire_body(
-                initial_slice,
+        if !expect_body {
+            if !head.initial_body.is_empty() {
+                if total_read > 0 {
+                    let _ = self.record_stream_bytes(
+                        &opened.budget_key,
+                        opened.host_max_bytes,
+                        opened.global_max_bytes,
+                        total_read,
+                        false,
+                        opened.live_cap,
+                    );
+                }
+                in_flight.release_all();
+                return Err(EgressError::Transport(
+                    "unexpected response body on bodyless HTTP response".into(),
+                ));
+            }
+        } else {
+            if let Some(cl) = head.content_length {
+                if body_wire_read > cl {
+                    if total_read > 0 {
+                        let _ = self.record_stream_bytes(
+                            &opened.budget_key,
+                            opened.host_max_bytes,
+                            opened.global_max_bytes,
+                            total_read,
+                            false,
+                            opened.live_cap,
+                        );
+                    }
+                    in_flight.release_all();
+                    return Err(EgressError::Transport(
+                        "unexpected trailing bytes after upstream Content-Length".into(),
+                    ));
+                }
+            }
+
+            if let Err(err) = process_sse_wire_body(
+                head.initial_body.as_slice(),
                 &mut chunk_decoder,
                 &mut body_scrubber,
                 &mut parser,
                 &mut events,
                 &mut *on_event,
-            )?;
+            ) {
+                if total_read > 0 {
+                    let _ = self.record_stream_bytes(
+                        &opened.budget_key,
+                        opened.host_max_bytes,
+                        opened.global_max_bytes,
+                        total_read,
+                        false,
+                        opened.live_cap,
+                    );
+                }
+                in_flight.release_all();
+                return Err(err);
+            }
 
             let mut need_more = !chunk_decoder
                 .as_ref()
@@ -890,14 +993,17 @@ impl EgressClient {
                 let now = Instant::now();
                 if now >= opened.deadline {
                     scratch.zeroize();
-                    let _ = self.record_stream_bytes(
-                        &opened.budget_key,
-                        opened.host_max_bytes,
-                        opened.global_max_bytes,
-                        total_read,
-                        false,
-                        opened.live_cap,
-                    );
+                    if total_read > 0 {
+                        let _ = self.record_stream_bytes(
+                            &opened.budget_key,
+                            opened.host_max_bytes,
+                            opened.global_max_bytes,
+                            total_read,
+                            false,
+                            opened.live_cap,
+                        );
+                    }
+                    in_flight.release_all();
                     return Err(EgressError::Transport("SSE stream read timed out".into()));
                 }
                 let _ = opened
@@ -908,6 +1014,60 @@ impl EgressClient {
                     Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                     Err(e) => {
                         scratch.zeroize();
+                        if total_read > 0 {
+                            let _ = self.record_stream_bytes(
+                                &opened.budget_key,
+                                opened.host_max_bytes,
+                                opened.global_max_bytes,
+                                total_read,
+                                false,
+                                opened.live_cap,
+                            );
+                        }
+                        in_flight.release_all();
+                        return Err(EgressError::Transport(e.to_string()));
+                    }
+                };
+                if n == 0 {
+                    break;
+                }
+                total_read = total_read.saturating_add(n as u64);
+                if total_read > opened.live_cap || in_flight.consume(n as u64).is_err() {
+                    budget_tripped = true;
+                    break;
+                }
+
+                body_wire_read = body_wire_read.saturating_add(n as u64);
+                if let Some(cl) = head.content_length {
+                    if body_wire_read > cl {
+                        scratch.zeroize();
+                        if total_read > 0 {
+                            let _ = self.record_stream_bytes(
+                                &opened.budget_key,
+                                opened.host_max_bytes,
+                                opened.global_max_bytes,
+                                total_read,
+                                false,
+                                opened.live_cap,
+                            );
+                        }
+                        in_flight.release_all();
+                        return Err(EgressError::Transport(
+                            "unexpected trailing bytes after upstream Content-Length".into(),
+                        ));
+                    }
+                }
+
+                if let Err(err) = process_sse_wire_body(
+                    &scratch[..n],
+                    &mut chunk_decoder,
+                    &mut body_scrubber,
+                    &mut parser,
+                    &mut events,
+                    &mut *on_event,
+                ) {
+                    scratch.zeroize();
+                    if total_read > 0 {
                         let _ = self.record_stream_bytes(
                             &opened.budget_key,
                             opened.host_max_bytes,
@@ -916,44 +1076,8 @@ impl EgressClient {
                             false,
                             opened.live_cap,
                         );
-                        return Err(EgressError::Transport(e.to_string()));
                     }
-                };
-                if n == 0 {
-                    break;
-                }
-                total_read = total_read.saturating_add(n as u64);
-                if total_read > opened.live_cap {
-                    budget_tripped = true;
-                    break;
-                }
-
-                let slice_end = if let Some(cl) = head.content_length {
-                    let rem =
-                        usize::try_from(cl.saturating_sub(body_wire_read)).unwrap_or(usize::MAX);
-                    n.min(rem)
-                } else {
-                    n
-                };
-                body_wire_read = body_wire_read.saturating_add(n as u64);
-
-                if let Err(err) = process_sse_wire_body(
-                    &scratch[..slice_end],
-                    &mut chunk_decoder,
-                    &mut body_scrubber,
-                    &mut parser,
-                    &mut events,
-                    &mut *on_event,
-                ) {
-                    scratch.zeroize();
-                    let _ = self.record_stream_bytes(
-                        &opened.budget_key,
-                        opened.host_max_bytes,
-                        opened.global_max_bytes,
-                        total_read,
-                        false,
-                        opened.live_cap,
-                    );
+                    in_flight.release_all();
                     return Err(err);
                 }
 
@@ -971,20 +1095,29 @@ impl EgressClient {
             scratch.zeroize();
         }
 
-        self.record_stream_bytes(
+        let rec_res = self.record_stream_bytes(
             &opened.budget_key,
             opened.host_max_bytes,
             opened.global_max_bytes,
             total_read,
             budget_tripped,
             opened.live_cap,
-        )?;
+        );
+        in_flight.release_all();
+        rec_res?;
 
         if expect_body {
             if let Some(ref dec) = chunk_decoder {
                 if !dec.is_done() {
                     return Err(EgressError::Transport(
                         "truncated chunked HTTP SSE response body".into(),
+                    ));
+                }
+            }
+            if let Some(cl) = head.content_length {
+                if body_wire_read < cl {
+                    return Err(EgressError::Transport(
+                        "truncated upstream HTTP SSE response body before Content-Length".into(),
                     ));
                 }
             }

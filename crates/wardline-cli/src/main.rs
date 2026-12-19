@@ -1,12 +1,16 @@
 #![forbid(unsafe_code)]
 
+mod console;
+mod init;
+mod integrate;
+
 use std::collections::BTreeSet;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
@@ -29,6 +33,8 @@ use wardline_core::{
     detect_host_platform_profile, ActionRequest, Decision, IsolationLevel, NetMethod, TargetArch,
     TargetOs,
 };
+use wardline_egress::proxy::{start_egress_proxy, ProxyConfig};
+use wardline_egress::BudgetStore;
 use wardline_guard::{
     compute_request_pop_digest, decode_hex_32, init_guard_engine, send_pipe_request,
     serve_hardened_pipe, GuardInitOptions, GuardRequest, GuardResponse, DEFAULT_PIPE_NAME,
@@ -36,12 +42,14 @@ use wardline_guard::{
 use wardline_log::{
     compute_stats, create_signed_checkpoint, export_events_filtered, query_events, read_log_frames,
     tail_audit_log, trigger_panic_freeze, verify_log_file, write_checkpoint_file, AuditEvent,
-    EventFilter, ExportFormat, MerkleTree, TailOptions, WalWriter,
+    AuditFrame, EventFilter, ExportFormat, MerkleTree, TailOptions, WalWriter,
 };
+use wardline_mcp::http::{start_mcp_http_server, McpHttpConfig, MCP_HTTP_PROTOCOL_VERSION};
 use wardline_mcp::learn::LearnRecorder;
 use wardline_mcp::registry::{check_server_entry, McpRegistry, McpServerEntry};
 use wardline_mcp::wrap::{WrapConfig, WrappedMcpProxy};
 use wardline_mcp::{McpServer, NamedPipeTransport};
+use wardline_policy::replay::{replay_records, semantic_diff_policies, ReplayAction, ReplayRecord};
 use wardline_policy::{
     diff_policies, evaluate_action, evaluate_action_explained, generate_policy_schema_json,
     generate_starter_policy, render_policy_summary, validate_toml_against_schema, CompiledPolicy,
@@ -123,8 +131,84 @@ enum CliArchConstraint {
     Arm64,
 }
 
+#[derive(Debug, Clone, clap::Args)]
+struct ProxyArgs {
+    #[arg(long, default_value = "schemas/wardline.v1.toml")]
+    policy: PathBuf,
+    #[arg(long, default_value = "127.0.0.1:8787")]
+    bind: String,
+    #[arg(long)]
+    token: Option<String>,
+    #[arg(long)]
+    vault: Option<PathBuf>,
+    #[arg(long)]
+    budgets: Option<PathBuf>,
+    #[arg(long, default_value_t = false, conflicts_with = "no_connect")]
+    allow_connect: bool,
+    #[arg(long, default_value_t = false, conflicts_with = "allow_connect")]
+    no_connect: bool,
+    #[arg(long)]
+    json: bool,
+    #[arg(long, default_value_t = false)]
+    once_check: bool,
+}
+
+#[derive(Debug, Clone, clap::Args)]
+struct ConsoleArgs {
+    #[arg(long, default_value = "127.0.0.1:8789")]
+    bind: String,
+    #[arg(long, default_value = DEFAULT_PIPE_NAME)]
+    pipe: String,
+    #[arg(long, default_value = ".wardline/audit.wlog")]
+    log: PathBuf,
+    #[arg(long)]
+    token: Option<String>,
+    #[arg(long)]
+    cert: Option<PathBuf>,
+    #[arg(long)]
+    holder_key: Option<PathBuf>,
+    #[arg(long, default_value_t = false)]
+    tui: bool,
+    #[arg(long, default_value_t = 1000)]
+    refresh_ms: u64,
+    #[arg(long, default_value_t = false)]
+    once: bool,
+}
+
+#[derive(Debug, Clone, clap::Args)]
+struct McpServeHttpArgs {
+    #[arg(long, default_value = "127.0.0.1:8788")]
+    bind: String,
+    #[arg(long, default_value = DEFAULT_PIPE_NAME)]
+    pipe: String,
+    #[arg(long)]
+    token: Option<String>,
+    #[arg(long = "allow-origin")]
+    allow_origin: Vec<String>,
+    #[arg(long, default_value_t = 2 * 1024 * 1024)]
+    max_body_bytes: usize,
+    #[arg(long, default_value_t = 15_000)]
+    io_timeout_ms: u64,
+    #[arg(long)]
+    cert: Option<PathBuf>,
+    #[arg(long)]
+    holder_key: Option<PathBuf>,
+    #[arg(long, default_value_t = false)]
+    once_check: bool,
+    #[arg(long)]
+    json: bool,
+}
+
 #[derive(Subcommand)]
 enum Commands {
+    /// Scan a workspace and host capabilities to generate a tailored, self-validated wardline.v1.toml policy.
+    Init(Box<init::InitArgs>),
+    /// Generate verified drop-in integration configs for Claude Code, Cursor, VS Code, Windsurf, or Codex.
+    Integrate(Box<integrate::IntegrateArgs>),
+    /// Start the transparent HTTP/HTTPS/SSE egress proxy with SSRF pinning, vault injection, and scrubbing.
+    Proxy(Box<ProxyArgs>),
+    /// Launch the live Wardline Operator Console (HTTP web UI or terminal ANSI dashboard).
+    Console(Box<ConsoleArgs>),
     /// Inspect host CPU architecture, Windows mitigations, and per-arch Zig engine ABI.
     Doctor {
         #[arg(long)]
@@ -426,12 +510,51 @@ enum PolicyCmd {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Compare two TOML policy manifests and detect monotonic security weakenings.
+    /// Compare two TOML policy manifests and detect monotonic or semantic security weakenings.
     Diff {
-        old: PathBuf,
-        new: PathBuf,
+        #[arg(
+            value_name = "OLD",
+            required_unless_present = "old_flag",
+            conflicts_with = "old_flag"
+        )]
+        old: Option<PathBuf>,
+        #[arg(
+            value_name = "NEW",
+            required_unless_present = "new_flag",
+            conflicts_with = "new_flag"
+        )]
+        new: Option<PathBuf>,
+        #[arg(
+            long = "old",
+            value_name = "OLD",
+            required_unless_present = "old",
+            conflicts_with = "old"
+        )]
+        old_flag: Option<PathBuf>,
+        #[arg(
+            long = "new",
+            value_name = "NEW",
+            required_unless_present = "new",
+            conflicts_with = "new"
+        )]
+        new_flag: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        semantic: bool,
+        #[arg(long, default_value_t = false)]
+        fail_on_loosened: bool,
         #[arg(long)]
         json: bool,
+    },
+    /// Counterfactually replay verified WAL audit events against a candidate policy manifest.
+    Replay {
+        #[arg(long)]
+        log: PathBuf,
+        #[arg(long)]
+        policy: PathBuf,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = false)]
+        fail_on_newly_denied: bool,
     },
     /// Trigger a fail-closed policy hot-reload on a running Guard daemon.
     Reload {
@@ -870,6 +993,8 @@ enum McpSubcommand {
         #[arg(long)]
         learn_out: Option<PathBuf>,
     },
+    /// Serve the MCP Streamable HTTP (2025-03-26) transport backed by the Guard daemon.
+    ServeHttp(Box<McpServeHttpArgs>),
     /// Wrap a third-party stdio MCP server inside Wardline policy and sandbox gating.
     Wrap {
         #[arg(long)]
@@ -1222,6 +1347,12 @@ fn parse_scope_spec_with_methods(
     spec: &str,
     default_methods: &[NetMethod],
 ) -> Result<CapabilityScope> {
+    if matches!(
+        spec.trim(),
+        "operator:admin" | "operator-admin" | "operator_admin"
+    ) {
+        return Ok(CapabilityScope::OperatorAdmin);
+    }
     if let Some(root) = spec.strip_prefix("fs-read:") {
         return Ok(CapabilityScope::FsRead {
             root: root.to_string(),
@@ -1903,16 +2034,70 @@ fn handle_policy(cmd: PolicyCmd) -> Result<()> {
                 print!("{rendered}");
             }
         }
-        PolicyCmd::Diff { old, new, json } => {
-            let old_p = CompiledPolicy::from_toml_str(&std::fs::read_to_string(&old)?)?;
-            let new_p = CompiledPolicy::from_toml_str(&std::fs::read_to_string(&new)?)?;
-            let diff = diff_policies(&old_p, &new_p);
-            if json {
-                println!("{}", serde_json::to_string_pretty(&diff)?);
+        PolicyCmd::Diff {
+            old,
+            new,
+            old_flag,
+            new_flag,
+            semantic,
+            fail_on_loosened,
+            json,
+        } => {
+            let old_path = old
+                .or(old_flag)
+                .ok_or_else(|| anyhow::anyhow!("missing old policy path"))?;
+            let new_path = new
+                .or(new_flag)
+                .ok_or_else(|| anyhow::anyhow!("missing new policy path"))?;
+            let old_p = CompiledPolicy::from_toml_str(&std::fs::read_to_string(&old_path)?)?;
+            let new_p = CompiledPolicy::from_toml_str(&std::fs::read_to_string(&new_path)?)?;
+            if semantic {
+                let sdiff = semantic_diff_policies(&old_p, &new_p);
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&sdiff)?);
+                } else {
+                    print!("{}", sdiff.render_text());
+                }
+                if fail_on_loosened && sdiff.has_loosened() {
+                    flush_stdio();
+                    std::process::exit(EXIT_DENIED);
+                }
             } else {
-                print!("{}", diff.render_text());
+                let diff = diff_policies(&old_p, &new_p);
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&diff)?);
+                } else {
+                    print!("{}", diff.render_text());
+                }
+                let loosened =
+                    fail_on_loosened && semantic_diff_policies(&old_p, &new_p).has_loosened();
+                if !diff.is_monotonic_safe() || loosened {
+                    flush_stdio();
+                    std::process::exit(EXIT_DENIED);
+                }
             }
-            if !diff.is_monotonic_safe() {
+        }
+        PolicyCmd::Replay {
+            log,
+            policy,
+            json,
+            fail_on_newly_denied,
+        } => {
+            wardline_verify::verify_path_with_hex_key(&log, None)
+                .with_context(|| format!("verifying audit log '{}'", log.display()))?;
+            let frames = read_log_frames(&log)?;
+            let candidate = CompiledPolicy::from_toml_str(
+                &std::fs::read_to_string(&policy)
+                    .with_context(|| format!("reading candidate policy '{}'", policy.display()))?,
+            )?;
+            let records = frames_to_replay_records(&frames);
+            let report = replay_records(&candidate, &records);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", report.render_text());
+            }
+            if fail_on_newly_denied && report.newly_denied > 0 {
                 flush_stdio();
                 std::process::exit(EXIT_DENIED);
             }
@@ -3270,6 +3455,7 @@ fn handle_mcp(
             policy,
             learn_out,
         }) => run_native_serve(pipe, cert, holder_key, learn, policy, learn_out),
+        Some(McpSubcommand::ServeHttp(args)) => handle_mcp_serve_http(*args),
         Some(McpSubcommand::Wrap {
             name,
             policy,
@@ -3432,6 +3618,375 @@ fn handle_mcp(
             }
         },
     }
+}
+
+fn bind_addr_is_loopback(bind: &str) -> bool {
+    use std::net::{SocketAddr, ToSocketAddrs};
+
+    let trimmed = bind.trim();
+    if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+        return sa.ip().is_loopback();
+    }
+    trimmed
+        .to_socket_addrs()
+        .ok()
+        .map(|addrs| {
+            let mut any = false;
+            for sa in addrs {
+                any = true;
+                if !sa.ip().is_loopback() {
+                    return false;
+                }
+            }
+            any
+        })
+        .unwrap_or(false)
+}
+
+fn wait_until_interrupted_or_stdin_eof() {
+    let mut buf = [0u8; 64];
+    let mut stdin = std::io::stdin();
+    while matches!(std::io::Read::read(&mut stdin, &mut buf), Ok(n) if n > 0) {}
+}
+
+fn normalize_http_destination_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        || trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
+        Some(trimmed.to_string())
+    } else {
+        Some(format!("https://{trimmed}"))
+    }
+}
+
+fn parse_replay_action(raw_action: &str) -> Option<ReplayAction> {
+    let trimmed = raw_action.trim();
+    if let Some(rest) = trimmed.strip_prefix("exec:") {
+        let exe = rest.trim();
+        if exe.is_empty() {
+            return None;
+        }
+        return Some(ReplayAction::Exec {
+            executable: exe.to_string(),
+            args: Vec::new(),
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix("fs_read:") {
+        let path = rest.trim();
+        if path.is_empty() {
+            return None;
+        }
+        return Some(ReplayAction::FsRead {
+            path: path.to_string(),
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix("fs_write:") {
+        let path = rest.trim();
+        if path.is_empty() {
+            return None;
+        }
+        return Some(ReplayAction::FsWrite {
+            path: path.to_string(),
+        });
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("net:")
+        .or_else(|| trimmed.strip_prefix("http:"))
+    {
+        let rest = rest.trim();
+        if rest.is_empty() {
+            return None;
+        }
+        if rest
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+            || rest
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        {
+            return Some(ReplayAction::Http {
+                method: NetMethod::Get,
+                url: rest.to_string(),
+            });
+        }
+        if let Some((method_part, url_part)) = rest.split_once(':') {
+            if let Ok(method) = parse_net_method_token(method_part) {
+                if let Some(url) = normalize_http_destination_url(url_part) {
+                    return Some(ReplayAction::Http { method, url });
+                }
+            }
+        }
+        return normalize_http_destination_url(rest).map(|url| ReplayAction::Http {
+            method: NetMethod::Get,
+            url,
+        });
+    }
+    None
+}
+
+fn action_targets_match(a: &str, b: &str) -> bool {
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    for prefix in ["fs_read:", "fs_write:"] {
+        if let (Some(pa), Some(pb)) = (a.strip_prefix(prefix), b.strip_prefix(prefix)) {
+            let na = pa.replace('\\', "/").to_ascii_lowercase();
+            let nb = pb.replace('\\', "/").to_ascii_lowercase();
+            let na = na.trim_start_matches("./");
+            let nb = nb.trim_start_matches("./");
+            if na == nb || nb.ends_with(&format!("/{na}")) || na.ends_with(&format!("/{nb}")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn frames_to_replay_records(frames: &[AuditFrame]) -> Vec<ReplayRecord> {
+    let mut records = Vec::new();
+    for (idx, frame) in frames.iter().enumerate() {
+        match &frame.event {
+            AuditEvent::PolicyDecision {
+                action, decision, ..
+            } => {
+                if let Some(replay_action) = parse_replay_action(action) {
+                    records.push(ReplayRecord {
+                        seq: frame.seq,
+                        timestamp_unix_ms: frame.timestamp_unix_ms,
+                        action: replay_action,
+                        original_decision: decision.clone(),
+                    });
+                }
+            }
+            AuditEvent::ActionOutcome {
+                action, decision, ..
+            } => {
+                if decision.eq_ignore_ascii_case("error") {
+                    continue;
+                }
+                let dup_prev = idx > 0
+                    && matches!(
+                        &frames[idx - 1].event,
+                        AuditEvent::PolicyDecision {
+                            action: prev_act,
+                            decision: prev_dec,
+                            ..
+                        } if prev_dec.eq_ignore_ascii_case(decision)
+                            && action_targets_match(action, prev_act)
+                    );
+                let dup_next = frames.get(idx + 1).is_some_and(|next| match &next.event {
+                    AuditEvent::PolicyDecision {
+                        action: next_act,
+                        decision: next_dec,
+                        ..
+                    } => {
+                        next_dec.eq_ignore_ascii_case(decision)
+                            && action_targets_match(action, next_act)
+                    }
+                    AuditEvent::EgressRequest { destination, .. } => {
+                        decision.eq_ignore_ascii_case("allow")
+                            && action
+                                .strip_prefix("net:")
+                                .is_some_and(|u| u.eq_ignore_ascii_case(destination))
+                    }
+                    _ => false,
+                });
+                if dup_prev || dup_next {
+                    continue;
+                }
+                if let Some(replay_action) = parse_replay_action(action) {
+                    records.push(ReplayRecord {
+                        seq: frame.seq,
+                        timestamp_unix_ms: frame.timestamp_unix_ms,
+                        action: replay_action,
+                        original_decision: decision.clone(),
+                    });
+                }
+            }
+            AuditEvent::EgressRequest {
+                method,
+                destination,
+                ..
+            } => {
+                let parsed_method = parse_net_method_token(method).unwrap_or(NetMethod::Get);
+                if let Some(url) = normalize_http_destination_url(destination) {
+                    records.push(ReplayRecord {
+                        seq: frame.seq,
+                        timestamp_unix_ms: frame.timestamp_unix_ms,
+                        action: ReplayAction::Http {
+                            method: parsed_method,
+                            url,
+                        },
+                        original_decision: "allow".to_string(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    records
+}
+
+fn handle_proxy(args: ProxyArgs) -> Result<()> {
+    let raw = std::fs::read_to_string(&args.policy)
+        .with_context(|| format!("reading policy '{}'", args.policy.display()))?;
+    let compiled = CompiledPolicy::from_toml_str(&raw)?;
+    let policy_name = compiled.manifest.name.clone();
+
+    let vault = args
+        .vault
+        .as_deref()
+        .map(VaultStore::open)
+        .transpose()?
+        .map(Arc::new);
+    let budgets = args
+        .budgets
+        .as_deref()
+        .map(BudgetStore::open)
+        .transpose()?
+        .map(Arc::new);
+
+    let allow_connect_tunnel = args.allow_connect || !args.no_connect;
+    let (auth_token, token_generated) = match args.token {
+        Some(tok) => (Some(tok), false),
+        None if bind_addr_is_loopback(&args.bind) => {
+            use rand::RngCore;
+            let mut bytes = [0u8; 32];
+            rand::rngs::OsRng.fill_bytes(&mut bytes);
+            (Some(hex::encode(bytes)), true)
+        }
+        None => (None, false),
+    };
+
+    let cfg = ProxyConfig {
+        bind_addr: args.bind,
+        auth_token,
+        allow_connect_tunnel,
+        ..ProxyConfig::default()
+    };
+
+    let handle = start_egress_proxy(Arc::new(compiled), vault, budgets, cfg)?;
+    let bound = handle.bind_addr();
+    let active_token = handle.auth_token().map(ToOwned::to_owned);
+    let proxy_url = match &active_token {
+        Some(tok) => format!("http://wardline:{tok}@{bound}"),
+        None => format!("http://{bound}"),
+    };
+    let reverse_proxy_url = format!("http://{bound}/proxy/<alias>/...");
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "status": "listening",
+                "policy_name": policy_name,
+                "bind_addr": bound.to_string(),
+                "http_proxy": proxy_url,
+                "https_proxy": proxy_url,
+                "reverse_proxy_url": reverse_proxy_url,
+                "bearer_token": active_token,
+                "token_generated": token_generated,
+                "allow_connect_tunnel": allow_connect_tunnel,
+                "once_check": args.once_check,
+            }))?
+        );
+    } else {
+        println!(
+            "Wardline egress proxy listening on http://{bound} (policy={policy_name}, connect_tunnel={allow_connect_tunnel})"
+        );
+        println!("  export HTTP_PROXY=\"{proxy_url}\"");
+        println!("  export HTTPS_PROXY=\"{proxy_url}\"");
+        println!("  reverse_proxy: {reverse_proxy_url}");
+        if let Some(ref tok) = active_token {
+            println!(
+                "  bearer_token: {tok}{}",
+                if token_generated { " (generated)" } else { "" }
+            );
+        }
+    }
+    flush_stdio();
+
+    if args.once_check {
+        handle.join();
+        return Ok(());
+    }
+    wait_until_interrupted_or_stdin_eof();
+    handle.join();
+    Ok(())
+}
+
+fn handle_mcp_serve_http(args: McpServeHttpArgs) -> Result<()> {
+    let (operator_cert, holder_seed) =
+        load_operator_cert_and_seed(args.cert.as_deref(), args.holder_key.as_deref())?;
+    let mut server = McpServer::new(NamedPipeTransport::new(args.pipe.clone()));
+    if let Some(chain) = operator_cert {
+        server = server.with_operator_cert(chain, holder_seed);
+    }
+
+    let mut allowed_origins = McpHttpConfig::default().allowed_origins;
+    for origin in args.allow_origin {
+        if !allowed_origins
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&origin))
+        {
+            allowed_origins.push(origin);
+        }
+    }
+
+    #[allow(clippy::needless_update)]
+    let http_cfg = McpHttpConfig {
+        bind_addr: args.bind,
+        auth_token: args.token,
+        allowed_origins,
+        max_body_bytes: args.max_body_bytes,
+        io_timeout_ms: args.io_timeout_ms,
+        ..McpHttpConfig::default()
+    };
+
+    let handle = start_mcp_http_server(Arc::new(Mutex::new(server)), http_cfg)
+        .map_err(anyhow::Error::msg)?;
+    let bound = handle.bind_addr();
+    let url = format!("http://{bound}/mcp");
+    let bearer = handle.auth_token().to_string();
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "status": "listening",
+                "bind_addr": bound.to_string(),
+                "url": url,
+                "protocol_version": MCP_HTTP_PROTOCOL_VERSION,
+                "protocol_header": format!("MCP-Protocol-Version: {MCP_HTTP_PROTOCOL_VERSION}"),
+                "auth_token": bearer,
+                "pipe": args.pipe,
+                "once_check": args.once_check,
+            }))?
+        );
+    } else {
+        println!("Wardline MCP Streamable HTTP listening on {url}");
+        println!("  MCP-Protocol-Version: {MCP_HTTP_PROTOCOL_VERSION}");
+        println!("  Authorization: Bearer {bearer}");
+    }
+    flush_stdio();
+
+    if args.once_check {
+        handle.shutdown();
+        handle.join();
+        return Ok(());
+    }
+    wait_until_interrupted_or_stdin_eof();
+    handle.shutdown();
+    handle.join();
+    Ok(())
 }
 
 fn handle_demo(json_out: bool) -> Result<()> {
@@ -3674,6 +4229,26 @@ fn main() {
 fn run_main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
+        Commands::Init(args) => init::run_init(*args)?,
+        Commands::Integrate(args) => integrate::run_integrate(*args)?,
+        Commands::Proxy(args) => handle_proxy(*args)?,
+        Commands::Console(args) => {
+            let args = *args;
+            let (cert_chain, holder_seed) =
+                load_operator_cert_and_seed(args.cert.as_deref(), args.holder_key.as_deref())?;
+            let cfg = console::ConsoleConfig {
+                bind_addr: args.bind,
+                pipe_name: args.pipe,
+                log_path: args.log,
+                auth_token: args.token,
+                cert_chain,
+                holder_seed,
+                tui_mode: args.tui,
+                refresh_ms: args.refresh_ms,
+                once: args.once,
+            };
+            console::run_console(cfg)?;
+        }
         Commands::Doctor { json } => handle_doctor(json)?,
         Commands::Run {
             policy,
@@ -4724,5 +5299,223 @@ workspace_write = ["."]
             .contains("--holder-key requires --cert"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_parses_v1_init_integrate_proxy_replay_http_and_console_subcommands() {
+        for argv in [
+            vec![
+                "wardline",
+                "init",
+                "--workspace",
+                ".",
+                "--out",
+                "out.toml",
+                "--profile",
+                "strict",
+                "--dry-run",
+                "--json",
+            ],
+            vec![
+                "wardline",
+                "integrate",
+                "claude-code",
+                "--policy",
+                "p.toml",
+                "--json",
+            ],
+            vec![
+                "wardline",
+                "integrate",
+                "--agent",
+                "cursor",
+                "--policy",
+                "p.toml",
+                "--write",
+                ".cursor/mcp.json",
+            ],
+            vec!["wardline", "integrate", "vscode", "--policy", "p.toml"],
+            vec!["wardline", "integrate", "windsurf", "--policy", "p.toml"],
+            vec!["wardline", "integrate", "codex", "--policy", "p.toml"],
+            vec![
+                "wardline",
+                "proxy",
+                "--policy",
+                "p.toml",
+                "--bind",
+                "127.0.0.1:0",
+                "--no-connect",
+                "--once-check",
+                "--json",
+            ],
+            vec![
+                "wardline",
+                "policy",
+                "diff",
+                "--old",
+                "old.toml",
+                "--new",
+                "new.toml",
+                "--semantic",
+                "--fail-on-loosened",
+                "--json",
+            ],
+            vec![
+                "wardline",
+                "policy",
+                "replay",
+                "--log",
+                "audit.wlog",
+                "--policy",
+                "candidate.toml",
+                "--fail-on-newly-denied",
+                "--json",
+            ],
+            vec![
+                "wardline",
+                "mcp",
+                "serve-http",
+                "--bind",
+                "127.0.0.1:0",
+                "--allow-origin",
+                "http://localhost:3000",
+                "--once-check",
+                "--json",
+            ],
+            vec![
+                "wardline",
+                "console",
+                "--tui",
+                "--once",
+                "--log",
+                "audit.wlog",
+                "--refresh-ms",
+                "500",
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(argv.clone()).is_ok(),
+                "failed parsing {argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn replay_frame_converter_parses_actions_and_deduplicates_paired_daemon_events() {
+        let mk_frame = |seq: u64, event: AuditEvent| AuditFrame {
+            seq,
+            prev_hash: [0u8; 32],
+            timestamp_unix_ms: 1_700_000_000_000 + seq,
+            arch: TargetArch::host(),
+            event,
+            record_hash: [0u8; 32],
+            seal_signature: None,
+        };
+
+        let frames = vec![
+            mk_frame(
+                0,
+                AuditEvent::PolicyDecision {
+                    action: "exec:powershell.exe".into(),
+                    decision: "deny".into(),
+                    reason: "lolbin".into(),
+                    rule_id: None,
+                    cert_id: None,
+                },
+            ),
+            // Duplicate daemon outcome immediately following PolicyDecision -> deduplicated.
+            mk_frame(
+                1,
+                AuditEvent::ActionOutcome {
+                    action_id: "a1".into(),
+                    session_id: "s1".into(),
+                    action: "exec:powershell.exe".into(),
+                    decision: "deny".into(),
+                    reason: "lolbin".into(),
+                    exit_code: None,
+                    rule_id: None,
+                    cert_id: None,
+                },
+            ),
+            // Standalone allowed exec outcome -> kept.
+            mk_frame(
+                2,
+                AuditEvent::ActionOutcome {
+                    action_id: "a2".into(),
+                    session_id: "s1".into(),
+                    action: "exec:cargo".into(),
+                    decision: "allow".into(),
+                    reason: "ok".into(),
+                    exit_code: Some(0),
+                    rule_id: None,
+                    cert_id: None,
+                },
+            ),
+            // Paired net ActionOutcome + EgressRequest -> keep EgressRequest with exact POST method.
+            mk_frame(
+                3,
+                AuditEvent::ActionOutcome {
+                    action_id: "a3".into(),
+                    session_id: "s1".into(),
+                    action: "net:https://api.github.com/repos".into(),
+                    decision: "allow".into(),
+                    reason: "egress completed".into(),
+                    exit_code: Some(200),
+                    rule_id: None,
+                    cert_id: None,
+                },
+            ),
+            mk_frame(
+                4,
+                AuditEvent::EgressRequest {
+                    method: "Post".into(),
+                    destination: "https://api.github.com/repos".into(),
+                    status: 200,
+                    bytes_transferred: 64,
+                    rule_id: None,
+                    cert_id: None,
+                },
+            ),
+            mk_frame(
+                5,
+                AuditEvent::PolicyDecision {
+                    action: "fs_write:./out/report.txt".into(),
+                    decision: "allow".into(),
+                    reason: "ok".into(),
+                    rule_id: None,
+                    cert_id: None,
+                },
+            ),
+        ];
+
+        let records = frames_to_replay_records(&frames);
+        assert_eq!(records.len(), 4);
+        assert_eq!(
+            records[0].action,
+            ReplayAction::Exec {
+                executable: "powershell.exe".into(),
+                args: Vec::new(),
+            }
+        );
+        assert_eq!(
+            records[1].action,
+            ReplayAction::Exec {
+                executable: "cargo".into(),
+                args: Vec::new(),
+            }
+        );
+        assert_eq!(
+            records[2].action,
+            ReplayAction::Http {
+                method: NetMethod::Post,
+                url: "https://api.github.com/repos".into(),
+            }
+        );
+        assert_eq!(
+            records[3].action,
+            ReplayAction::FsWrite {
+                path: "./out/report.txt".into(),
+            }
+        );
     }
 }

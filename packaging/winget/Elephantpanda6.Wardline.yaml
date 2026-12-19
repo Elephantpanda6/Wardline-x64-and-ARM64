@@ -1,0 +1,42 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
+PackageIdentifier: Elephantpanda6.Wardline
+PackageVersion: 1.0.0
+PackageLocale: en-US
+Publisher: Elephantpanda6
+PublisherUrl: https://github.com/Elephantpanda6/Wardline-x64-and-ARM64
+PublisherSupportUrl: https://github.com/Elephantpanda6/Wardline-x64-and-ARM64/issues
+PackageName: Wardline
+PackageUrl: https://github.com/Elephantpanda6/Wardline-x64-and-ARM64
+License: MIT OR Apache-2.0
+LicenseUrl: https://github.com/Elephantpanda6/Wardline-x64-and-ARM64/blob/main/LICENSE-MIT
+ShortDescription: Zero-secret capability broker, kernel process sandbox (L0-L2), anti-SSRF egress proxy, and Merkle audit runtime for AI agents.
+Moniker: wardline
+Tags:
+  - ai-agents
+  - sandbox
+  - security
+  - mcp
+  - zero-trust
+  - proxy
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+  - RelativeFilePath: wardline.exe
+    PortableCommandAlias: wardline
+  - RelativeFilePath: wardline-guard.exe
+    PortableCommandAlias: wardline-guard
+  - RelativeFilePath: wardline-mcp.exe
+    PortableCommandAlias: wardline-mcp
+  - RelativeFilePath: wardline-verify.exe
+    PortableCommandAlias: wardline-verify
+  - RelativeFilePath: wardline-guest-agent.exe
+    PortableCommandAlias: wardline-guest-agent
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/Elephantpanda6/Wardline-x64-and-ARM64/releases/download/v1.0.0/wardline-windows-x64.zip
+    InstallerSha256: REPLACE_WITH_SHA256_WINDOWS_X64
+  - Architecture: arm64
+    InstallerUrl: https://github.com/Elephantpanda6/Wardline-x64-and-ARM64/releases/download/v1.0.0/wardline-windows-arm64.zip
+    InstallerSha256: REPLACE_WITH_SHA256_WINDOWS_ARM64
+ManifestType: singleton
+ManifestVersion: 1.6.0

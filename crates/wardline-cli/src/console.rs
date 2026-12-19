@@ -1,0 +1,2591 @@
+#![forbid(unsafe_code)]
+
+//! Live Operator Security Console (`wardline console`).
+//!
+//! Provides both:
+//! - A loopback-only hardened HTTP + Server-Sent Events (SSE) Security Operations Center (SOC)
+//!   web console with mandatory constant-time Bearer token auth, strict CSRF protection
+//!   (`Origin` + `Sec-Fetch-Site`), CSP/frame-ancestors hardening, bounded concurrency, and
+//!   real-time BLAKE3 audit WAL tamper detection.
+//! - A high-signal ANSI terminal live TUI dashboard (`tui_mode = true`).
+
+use std::fs::OpenOptions;
+use std::io::{self, Read, Write};
+use std::net::{Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{bail, Context, Result};
+use rand::rngs::OsRng;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use uuid::Uuid;
+use wardline_cert::{CertAuthority, WardCertChain};
+use wardline_guard::pipe_server::send_pipe_request;
+use wardline_guard::protocol::{
+    compute_request_pop_digest, CertRevokeListPayload, ConsoleSnapshotPayload, GuardRequest,
+    GuardResponse,
+};
+use wardline_log::query::event_metadata;
+use wardline_log::{
+    is_tainted_marker_present, read_log_frames, tainted_marker_path, trigger_panic_freeze,
+    verify_log_file, AuditEvent, AuditFrame, LogError, WalWriter,
+};
+use wardline_policy::SessionPhase;
+
+const CONSOLE_UI_HTML: &str = include_str!("console_ui.html");
+
+const MAX_CONCURRENT_CONNS: usize = 32;
+const MAX_REQUEST_BYTES: usize = 256 * 1024;
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_CHUNK_LINE_BYTES: usize = 4096;
+const MAX_RECENT_EVENTS: usize = 50;
+const IO_TIMEOUT: Duration = Duration::from_secs(15);
+const SSE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+const SECURITY_HEADERS: &[(&str, &str)] = &[
+    ("X-Content-Type-Options", "nosniff"),
+    ("X-Frame-Options", "DENY"),
+    ("Referrer-Policy", "no-referrer"),
+    ("Cache-Control", "no-store"),
+    (
+        "Content-Security-Policy",
+        "default-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+    ),
+];
+
+/// Configuration for the Wardline Live Operator Security Console.
+#[derive(Debug, Clone)]
+pub struct ConsoleConfig {
+    pub bind_addr: String,
+    pub pipe_name: String,
+    pub log_path: PathBuf,
+    pub auth_token: Option<String>,
+    pub cert_chain: Option<WardCertChain>,
+    pub holder_seed: Option<[u8; 32]>,
+    pub tui_mode: bool,
+    pub refresh_ms: u64,
+    pub once: bool,
+}
+
+/// Lifecycle handle for a running loopback HTTP/SSE security console server.
+pub struct ConsoleHandle {
+    bind_addr: SocketAddr,
+    auth_token: String,
+    shutdown: Arc<AtomicBool>,
+    join_handle: Option<JoinHandle<()>>,
+}
+
+impl ConsoleHandle {
+    /// Returns the actual bound loopback socket address.
+    pub fn bind_addr(&self) -> SocketAddr {
+        self.bind_addr
+    }
+
+    /// Returns the active Bearer authentication token required on console API routes.
+    pub fn auth_token(&self) -> &str {
+        &self.auth_token
+    }
+
+    /// Returns the base HTTP URL for the local operator console.
+    pub fn url(&self) -> String {
+        format!("http://{}", self.bind_addr())
+    }
+
+    /// Signals the accept loop and active SSE streams to shut down cleanly.
+    pub fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+    }
+
+    /// Blocks until the console server accept loop thread exits.
+    pub fn join(mut self) {
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for ConsoleHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct ConsoleRuntime {
+    config: ConsoleConfig,
+    auth_token: String,
+    bound_port: u16,
+    shutdown: Arc<AtomicBool>,
+}
+
+struct ActiveConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ConsoleWalEvent {
+    seq: u64,
+    timestamp_unix_ms: u64,
+    arch: String,
+    event_type: String,
+    action: String,
+    decision: String,
+    session_id: Option<String>,
+    rule_id: Option<String>,
+    cert_id: Option<String>,
+    reason: Option<String>,
+    record_hash_hex: String,
+    sealed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct WalSummary {
+    path: String,
+    exists: bool,
+    total_frames: u64,
+    verified_seals: u64,
+    valid: bool,
+    frozen: bool,
+    merkle_root_hex: String,
+    head_hash_hex: String,
+    tamper_error: Option<String>,
+    recent_events: Vec<ConsoleWalEvent>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ConsoleApiSnapshot {
+    timestamp_unix_ms: u64,
+    guard_connected: bool,
+    guard_error: Option<String>,
+    panic_frozen: bool,
+    guard: Option<ConsoleSnapshotPayload>,
+    revocations: Option<CertRevokeListPayload>,
+    wal: WalSummary,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApprovalDecideBody {
+    ticket_id: Uuid,
+    approve: bool,
+    #[serde(default)]
+    approver: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct EscrowCommitBody {
+    #[serde(default)]
+    approval_ticket_id: Option<Uuid>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PanicBody {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn generate_session_token() -> String {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff: u8 = u8::from(a.len() != b.len());
+    for i in 0..max_len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn session_phase_str(phase: SessionPhase) -> &'static str {
+    match phase {
+        SessionPhase::Setup => "setup",
+        SessionPhase::Run => "run",
+    }
+}
+
+fn is_transient_win_lock_error(err: &LogError) -> bool {
+    #[cfg(windows)]
+    {
+        matches!(err, LogError::Io(io_err) if matches!(io_err.raw_os_error(), Some(32 | 33)))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+fn verify_log_with_retry(
+    path: &Path,
+) -> std::result::Result<wardline_log::LogVerifyReport, LogError> {
+    for attempt in 0..10 {
+        match verify_log_file(path, None) {
+            Ok(report) => return Ok(report),
+            Err(err) if is_transient_win_lock_error(&err) && attempt < 9 => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    verify_log_file(path, None)
+}
+
+fn read_frames_with_retry(path: &Path) -> std::result::Result<Vec<AuditFrame>, LogError> {
+    for attempt in 0..10 {
+        match read_log_frames(path) {
+            Ok(frames) => return Ok(frames),
+            Err(err) if is_transient_win_lock_error(&err) && attempt < 9 => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    read_log_frames(path)
+}
+
+fn extract_event_reason(event: &AuditEvent) -> Option<String> {
+    match event {
+        AuditEvent::ActionOutcome { reason, .. }
+        | AuditEvent::PolicyDecision { reason, .. }
+        | AuditEvent::PanicFreeze { reason }
+        | AuditEvent::ProvenanceViolation { reason, .. }
+        | AuditEvent::EscrowRolledBack { reason, .. }
+        | AuditEvent::PolicyReloadRejected { reason }
+        | AuditEvent::PolicyReloadFailed { reason } => Some(reason.clone()),
+        AuditEvent::EgressRequest {
+            method,
+            status,
+            bytes_transferred,
+            ..
+        } => Some(format!(
+            "{method} status={status} bytes={bytes_transferred}"
+        )),
+        AuditEvent::SandboxExited {
+            exit_code,
+            timed_out,
+            oom_killed,
+            ..
+        } => Some(format!(
+            "exit={exit_code} timeout={timed_out} oom={oom_killed}"
+        )),
+        AuditEvent::SessionStarted {
+            policy_name,
+            distro,
+            ..
+        } => Some(format!("policy={policy_name} distro={distro}")),
+        AuditEvent::ProvenanceRatcheted {
+            integrity,
+            confidentiality,
+            ..
+        } => Some(format!(
+            "integrity={integrity} confidentiality={confidentiality}"
+        )),
+        AuditEvent::EscrowCommitted { files_changed, .. } => {
+            Some(format!("files_changed={files_changed}"))
+        }
+        AuditEvent::SessionPhaseChanged {
+            from_phase,
+            to_phase,
+            ..
+        } => Some(format!("{from_phase} -> {to_phase}")),
+        _ => None,
+    }
+}
+
+fn frame_to_console_event(frame: &AuditFrame) -> ConsoleWalEvent {
+    let (kind, action, decision, session_id) = event_metadata(&frame.event);
+    ConsoleWalEvent {
+        seq: frame.seq,
+        timestamp_unix_ms: frame.timestamp_unix_ms,
+        arch: frame.arch.distro_tag().to_string(),
+        event_type: kind.to_string(),
+        action: action.unwrap_or(kind).to_string(),
+        decision: decision.unwrap_or("-").to_string(),
+        session_id: session_id.map(ToOwned::to_owned),
+        rule_id: frame.event.rule_id().map(ToOwned::to_owned),
+        cert_id: frame.event.cert_id().map(ToOwned::to_owned),
+        reason: extract_event_reason(&frame.event),
+        record_hash_hex: hex::encode(frame.record_hash),
+        sealed: frame.seal_signature.is_some(),
+    }
+}
+
+fn inspect_wal_summary(log_path: &Path) -> WalSummary {
+    let path_str = log_path.display().to_string();
+    let tainted = is_tainted_marker_present(log_path);
+    if !log_path.exists() {
+        return WalSummary {
+            path: path_str,
+            exists: false,
+            total_frames: 0,
+            verified_seals: 0,
+            valid: true,
+            frozen: tainted,
+            merkle_root_hex: String::new(),
+            head_hash_hex: String::new(),
+            tamper_error: None,
+            recent_events: Vec::new(),
+        };
+    }
+
+    match verify_log_with_retry(log_path) {
+        Ok(report) => match read_frames_with_retry(log_path) {
+            Ok(frames) => {
+                let verified_count = usize::try_from(report.total_frames)
+                    .unwrap_or(0)
+                    .min(frames.len());
+                let verified_frames = &frames[..verified_count];
+                let start = verified_frames.len().saturating_sub(MAX_RECENT_EVENTS);
+                let recent_events = verified_frames[start..]
+                    .iter()
+                    .map(frame_to_console_event)
+                    .collect();
+                WalSummary {
+                    path: path_str,
+                    exists: true,
+                    total_frames: report.total_frames,
+                    verified_seals: report.verified_seals,
+                    valid: report.valid,
+                    frozen: report.frozen || tainted,
+                    merkle_root_hex: report.merkle_root_hex,
+                    head_hash_hex: report.head_hash_hex,
+                    tamper_error: None,
+                    recent_events,
+                }
+            }
+            Err(err) => WalSummary {
+                path: path_str,
+                exists: true,
+                total_frames: report.total_frames,
+                verified_seals: report.verified_seals,
+                valid: false,
+                frozen: report.frozen || tainted || matches!(err, LogError::PanicFrozen(_)),
+                merkle_root_hex: report.merkle_root_hex,
+                head_hash_hex: report.head_hash_hex,
+                tamper_error: Some(err.to_string()),
+                recent_events: Vec::new(),
+            },
+        },
+        Err(err) => WalSummary {
+            path: path_str,
+            exists: true,
+            total_frames: 0,
+            verified_seals: 0,
+            valid: false,
+            frozen: tainted || matches!(err, LogError::PanicFrozen(_)),
+            merkle_root_hex: String::new(),
+            head_hash_hex: String::new(),
+            tamper_error: Some(err.to_string()),
+            recent_events: Vec::new(),
+        },
+    }
+}
+
+fn attach_cert_chain(req: &mut GuardRequest, chain: Option<WardCertChain>) {
+    match req {
+        GuardRequest::ConsoleSnapshot { cert_chain }
+        | GuardRequest::CertRevokeList { cert_chain }
+        | GuardRequest::ApprovalDecide { cert_chain, .. }
+        | GuardRequest::EscrowCommit { cert_chain, .. }
+        | GuardRequest::EscrowRollback { cert_chain } => {
+            *cert_chain = chain;
+        }
+        _ => {}
+    }
+}
+
+fn send_guard_ipc(cfg: &ConsoleConfig, mut req: GuardRequest) -> Result<GuardResponse> {
+    attach_cert_chain(&mut req, cfg.cert_chain.clone());
+    let wire_req = match (&cfg.cert_chain, cfg.holder_seed) {
+        (Some(chain), Some(seed)) => {
+            let leaf = chain
+                .nodes
+                .last()
+                .ok_or_else(|| anyhow::anyhow!("operator WardCert chain is empty"))?;
+            let digest = compute_request_pop_digest(&req).map_err(|e| anyhow::anyhow!(e))?;
+            let authority = CertAuthority::from_seed(seed);
+            let proof = authority.sign_request_proof(leaf.claim.cert_id, &digest, unix_now_secs());
+            GuardRequest::Authenticated {
+                request: Box::new(req),
+                cert_proof: proof,
+            }
+        }
+        (None, Some(_)) => {
+            bail!("console holder_seed configured without cert_chain");
+        }
+        _ => req,
+    };
+    send_pipe_request(&cfg.pipe_name, &wire_req)
+        .with_context(|| format!("guard IPC request failed on pipe '{}'", cfg.pipe_name))
+}
+
+fn collect_console_snapshot(cfg: &ConsoleConfig) -> ConsoleApiSnapshot {
+    let wal = inspect_wal_summary(&cfg.log_path);
+    let mut guard_connected = false;
+    let mut guard_error: Option<String> = None;
+    let mut guard_payload: Option<ConsoleSnapshotPayload> = None;
+    let mut revocations_payload: Option<CertRevokeListPayload> = None;
+
+    match send_guard_ipc(cfg, GuardRequest::ConsoleSnapshot { cert_chain: None }) {
+        Ok(GuardResponse::Ok { payload }) => {
+            match serde_json::from_value::<ConsoleSnapshotPayload>(payload) {
+                Ok(parsed) => {
+                    guard_connected = true;
+                    guard_payload = Some(parsed);
+                }
+                Err(err) => {
+                    guard_error = Some(format!("invalid ConsoleSnapshot payload: {err}"));
+                }
+            }
+        }
+        Ok(GuardResponse::Denied { reason, .. }) => {
+            guard_error = Some(format!("guard denied ConsoleSnapshot: {reason}"));
+        }
+        Ok(GuardResponse::Error { code, message }) => {
+            guard_error = Some(format!("guard error ({code}): {message}"));
+        }
+        Ok(GuardResponse::ApprovalRequired { reason, .. }) => {
+            guard_error = Some(format!("guard requested approval: {reason}"));
+        }
+        Err(err) => {
+            guard_error = Some(err.to_string());
+        }
+    }
+
+    if guard_connected {
+        if let Ok(GuardResponse::Ok { payload }) =
+            send_guard_ipc(cfg, GuardRequest::CertRevokeList { cert_chain: None })
+        {
+            if let Ok(parsed) = serde_json::from_value::<CertRevokeListPayload>(payload) {
+                revocations_payload = Some(parsed);
+            }
+        }
+    }
+
+    let panic_frozen = wal.frozen || guard_payload.as_ref().is_some_and(|g| g.panic_frozen);
+    ConsoleApiSnapshot {
+        timestamp_unix_ms: unix_now_ms(),
+        guard_connected,
+        guard_error,
+        panic_frozen,
+        guard: guard_payload,
+        revocations: revocations_payload,
+        wal,
+    }
+}
+
+fn write_fallback_tainted_marker(log_path: &Path, ts_ms: u64, reason: &str) -> Result<PathBuf> {
+    let marker = tainted_marker_path(log_path);
+    if let Some(parent) = marker.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&marker)
+        .with_context(|| format!("creating panic freeze marker '{}'", marker.display()))?;
+    writeln!(file, "seq=fallback timestamp_ms={ts_ms} reason={reason}")?;
+    file.sync_all()?;
+    let _ = wardline_vault::protect_path_owner_only(&marker);
+    Ok(marker)
+}
+
+fn execute_panic_freeze(log_path: &Path, raw_reason: Option<&str>) -> Result<Value> {
+    let sanitized: String = raw_reason
+        .unwrap_or("operator console panic freeze")
+        .chars()
+        .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+        .take(512)
+        .collect();
+    let reason = if sanitized.trim().is_empty() {
+        "operator console panic freeze".to_string()
+    } else {
+        sanitized.trim().to_string()
+    };
+    let ts_ms = unix_now_ms();
+    let marker_path = tainted_marker_path(log_path);
+
+    match WalWriter::new(log_path, None, 1)
+        .and_then(|writer| trigger_panic_freeze(&writer, ts_ms, &reason))
+    {
+        Ok(frame) => Ok(json!({
+            "status": "ok",
+            "panic_frozen": true,
+            "already_frozen": false,
+            "seq": frame.seq,
+            "log_path": log_path.display().to_string(),
+            "tainted_marker": marker_path.display().to_string(),
+            "reason": reason,
+        })),
+        Err(LogError::PanicFrozen(_)) => {
+            if !is_tainted_marker_present(log_path) {
+                let _ = write_fallback_tainted_marker(log_path, ts_ms, &reason);
+            }
+            Ok(json!({
+                "status": "ok",
+                "panic_frozen": true,
+                "already_frozen": true,
+                "seq": Value::Null,
+                "log_path": log_path.display().to_string(),
+                "tainted_marker": marker_path.display().to_string(),
+                "reason": reason,
+            }))
+        }
+        Err(err) => {
+            let marker = write_fallback_tainted_marker(log_path, ts_ms, &reason)?;
+            Ok(json!({
+                "status": "ok",
+                "panic_frozen": true,
+                "already_frozen": false,
+                "seq": Value::Null,
+                "log_path": log_path.display().to_string(),
+                "tainted_marker": marker.display().to_string(),
+                "reason": reason,
+                "wal_append_error": err.to_string(),
+            }))
+        }
+    }
+}
+
+/// Starts the loopback-hardened HTTP + SSE operator console server on a background thread.
+///
+/// Fails closed if `config.bind_addr` resolves to any non-loopback address, if an explicit
+/// `auth_token` is empty/malformed, or if `holder_seed` is provided without `cert_chain`.
+pub fn start_console_server(config: ConsoleConfig) -> Result<ConsoleHandle> {
+    if config.holder_seed.is_some() && config.cert_chain.is_none() {
+        bail!("console holder_seed requires cert_chain");
+    }
+    if config
+        .cert_chain
+        .as_ref()
+        .is_some_and(|c| c.nodes.is_empty())
+    {
+        bail!("console cert_chain cannot be empty");
+    }
+
+    let resolved_addrs: Vec<SocketAddr> = config
+        .bind_addr
+        .to_socket_addrs()
+        .with_context(|| format!("invalid console bind_addr '{}'", config.bind_addr))?
+        .collect();
+    if resolved_addrs.is_empty() {
+        bail!(
+            "console bind_addr '{}' resolved to no socket addresses",
+            config.bind_addr
+        );
+    }
+    if let Some(non_loopback) = resolved_addrs.iter().find(|addr| !addr.ip().is_loopback()) {
+        bail!(
+            "refusing to bind Wardline operator console to non-loopback address '{non_loopback}' (only loopback 127.0.0.1 / ::1 is permitted)"
+        );
+    }
+
+    let auth_token = match config.auth_token.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                bail!("console auth_token cannot be empty");
+            }
+            if trimmed.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+                bail!("console auth_token must not contain whitespace or control characters");
+            }
+            trimmed.to_string()
+        }
+        None => generate_session_token(),
+    };
+
+    let listener = TcpListener::bind(resolved_addrs.as_slice())
+        .with_context(|| format!("failed binding console listener on '{}'", config.bind_addr))?;
+    let bind_addr = listener
+        .local_addr()
+        .context("failed querying bound console socket address")?;
+    if !bind_addr.ip().is_loopback() {
+        bail!("bound console socket '{bind_addr}' is not loopback");
+    }
+    listener
+        .set_nonblocking(true)
+        .context("failed configuring nonblocking console listener")?;
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_loop = Arc::clone(&shutdown);
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    let runtime = Arc::new(ConsoleRuntime {
+        config,
+        auth_token: auth_token.clone(),
+        bound_port: bind_addr.port(),
+        shutdown: Arc::clone(&shutdown),
+    });
+
+    let join_handle = thread::Builder::new()
+        .name("wardline-console-http".to_string())
+        .spawn(move || {
+            while !shutdown_loop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut tcp, _peer)) => {
+                        let mut cur = active_conns.load(Ordering::Acquire);
+                        let admitted = loop {
+                            if cur >= MAX_CONCURRENT_CONNS {
+                                break false;
+                            }
+                            match active_conns.compare_exchange_weak(
+                                cur,
+                                cur + 1,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            ) {
+                                Ok(_) => break true,
+                                Err(next) => cur = next,
+                            }
+                        };
+                        if !admitted {
+                            let _ = tcp.set_nonblocking(false);
+                            let _ = tcp.set_write_timeout(Some(Duration::from_secs(2)));
+                            let _ = write_json_error(
+                                &mut tcp,
+                                503,
+                                "Service Unavailable",
+                                "too many concurrent console connections",
+                            );
+                            let _ = tcp.shutdown(std::net::Shutdown::Write);
+                            continue;
+                        }
+                        let guard = ActiveConnGuard(Arc::clone(&active_conns));
+                        let rt = Arc::clone(&runtime);
+                        let _ = thread::spawn(move || {
+                            let _conn_guard = guard;
+                            handle_tcp_connection(tcp, &rt);
+                        });
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(15));
+                    }
+                    Err(_) => {
+                        if shutdown_loop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                }
+            }
+        })
+        .context("failed spawning console server thread")?;
+
+    Ok(ConsoleHandle {
+        bind_addr,
+        auth_token,
+        shutdown,
+        join_handle: Some(join_handle),
+    })
+}
+
+/// Runs the Wardline Live Operator Security Console in either ANSI TUI mode or HTTP/SSE web mode.
+pub fn run_console(config: ConsoleConfig) -> Result<()> {
+    if config.tui_mode {
+        let interval = Duration::from_millis(config.refresh_ms.max(100));
+        if config.once {
+            let frame = render_tui_frame(&config);
+            let mut stdout = io::stdout().lock();
+            writeln!(stdout, "{frame}")?;
+            stdout.flush()?;
+            return Ok(());
+        }
+        let mut stdout = io::stdout().lock();
+        loop {
+            let frame = render_tui_frame(&config);
+            writeln!(stdout, "\x1b[2J\x1b[H{frame}")?;
+            stdout.flush()?;
+            thread::sleep(interval);
+        }
+    }
+
+    let once = config.once;
+    let pipe_name = config.pipe_name.clone();
+    let log_path = config.log_path.clone();
+    let handle = start_console_server(config)?;
+    let url = handle.url();
+    let token = handle.auth_token().to_string();
+    {
+        let mut stdout = io::stdout().lock();
+        writeln!(stdout, "Wardline Live Operator Security Console")?;
+        writeln!(stdout, "  URL:           {url}")?;
+        writeln!(stdout, "  Auto-Auth URL: {url}/#token={token}")?;
+        writeln!(stdout, "  Auth Token:    {token}")?;
+        writeln!(stdout, "  Guard Pipe:    {pipe_name}")?;
+        writeln!(stdout, "  Audit WAL:     {}", log_path.display())?;
+        stdout.flush()?;
+    }
+
+    if once {
+        handle.shutdown();
+        handle.join();
+        return Ok(());
+    }
+
+    handle.join();
+    Ok(())
+}
+
+/// Renders a single ANSI terminal dashboard frame summarizing guard, escrow, approval, and WAL state.
+pub fn render_tui_frame(config: &ConsoleConfig) -> String {
+    let snap = collect_console_snapshot(config);
+    let mut out = String::with_capacity(2048);
+
+    const RESET: &str = "\x1b[0m";
+    const BOLD: &str = "\x1b[1m";
+    const DIM: &str = "\x1b[2m";
+    const RED: &str = "\x1b[31m";
+    const GREEN: &str = "\x1b[32m";
+    const YELLOW: &str = "\x1b[33m";
+    const CYAN: &str = "\x1b[36m";
+    const MAGENTA: &str = "\x1b[35m";
+
+    let guard_badge = if snap.guard_connected {
+        format!("{GREEN}{BOLD}CONNECTED{RESET}")
+    } else {
+        format!("{YELLOW}{BOLD}OFFLINE (WAL-ONLY){RESET}")
+    };
+    let freeze_badge = if snap.panic_frozen {
+        format!("{RED}{BOLD}*** PANIC FROZEN (.tainted ACTIVE) ***{RESET}")
+    } else {
+        format!("{GREEN}ACTIVE{RESET}")
+    };
+
+    out.push_str(&format!(
+        "{CYAN}{BOLD}================================================================================{RESET}\n"
+    ));
+    out.push_str(&format!(
+        "{BOLD}WARDLINE LIVE OPERATOR SECURITY CONSOLE{RESET}   ts={}ms\n",
+        snap.timestamp_unix_ms
+    ));
+    out.push_str(&format!("Guard: {guard_badge}   State: {freeze_badge}\n"));
+    out.push_str(&format!(
+        "{CYAN}--------------------------------------------------------------------------------{RESET}\n"
+    ));
+
+    if let Some(ref g) = snap.guard {
+        let phase_str = session_phase_str(g.session_phase);
+        let phase_col = match g.session_phase {
+            SessionPhase::Setup => YELLOW,
+            SessionPhase::Run => GREEN,
+        };
+        let integ_str = g.provenance.integrity.as_str();
+        let integ_col = if integ_str == "untrusted" { RED } else { GREEN };
+        let conf_str = g.provenance.confidentiality.as_str();
+        let policy_name_clean = sanitize_terminal_text(&g.policy_name);
+        let distro_clean = sanitize_terminal_text(&g.distro);
+        out.push_str(&format!(
+            "Policy: {BOLD}{policy_name_clean}{RESET} ({distro_clean})   Phase: {phase_col}{BOLD}{phase_str}{RESET}\n"
+        ));
+        out.push_str(&format!(
+            "Provenance: integrity={integ_col}{BOLD}{integ_str}{RESET} confidentiality={MAGENTA}{conf_str}{RESET} handles={}\n",
+            g.active_handles
+        ));
+        out.push_str(&format!(
+            "Revocations: certs={} prefixes={}\n",
+            g.revoked_cert_count, g.revoked_prefix_count
+        ));
+    } else {
+        let pipe_clean = sanitize_terminal_text(&config.pipe_name);
+        out.push_str(&format!(
+            "Policy: {DIM}offline{RESET}   Pipe: {DIM}{pipe_clean}{RESET}\n"
+        ));
+        if let Some(ref err) = snap.guard_error {
+            let err_clean = sanitize_terminal_text(err);
+            out.push_str(&format!("Guard Status: {YELLOW}{err_clean}{RESET}\n"));
+        }
+    }
+
+    let wal_status = if snap.wal.valid {
+        if snap.wal.exists {
+            format!("{GREEN}{BOLD}VERIFIED{RESET}")
+        } else {
+            format!("{YELLOW}EMPTY (not created){RESET}")
+        }
+    } else {
+        format!("{RED}{BOLD}TAMPER DETECTED{RESET}")
+    };
+    let merkle_clean = sanitize_terminal_text(&snap.wal.merkle_root_hex);
+    let merkle_short = truncate_str(&merkle_clean, 24);
+    out.push_str(&format!(
+        "Audit WAL: {wal_status}   frames={} seals={} merkle={merkle_short}\n",
+        snap.wal.total_frames, snap.wal.verified_seals
+    ));
+    if let Some(ref err) = snap.wal.tamper_error {
+        let err_clean = sanitize_terminal_text(err);
+        out.push_str(&format!(
+            "{RED}{BOLD}WAL TAMPER ERROR: {err_clean}{RESET}\n"
+        ));
+    }
+
+    out.push_str(&format!(
+        "{CYAN}--- PE-OCH Workspace Escrow ----------------------------------------------------{RESET}\n"
+    ));
+    if let Some(ref g) = snap.guard {
+        if g.escrow_active {
+            let tx_clean = sanitize_terminal_text(g.escrow_tx_id.as_deref().unwrap_or("-"));
+            let tx = if tx_clean.is_empty() {
+                "-"
+            } else {
+                tx_clean.as_str()
+            };
+            if let Some(ref diff) = g.escrow_diff {
+                let digest_clean = sanitize_terminal_text(&diff.diff_digest_hex);
+                out.push_str(&format!(
+                    "Active TX: {MAGENTA}{tx}{RESET}   +{} added / ~{} modified / -{} deleted   digest={}\n",
+                    diff.added.len(),
+                    diff.modified.len(),
+                    diff.deleted.len(),
+                    truncate_str(&digest_clean, 16)
+                ));
+                let mut shown = 0usize;
+                for entry in &diff.added {
+                    if shown >= 8 {
+                        break;
+                    }
+                    let rel_clean = sanitize_terminal_text(&entry.rel_path);
+                    out.push_str(&format!(
+                        "  {GREEN}+ {rel_clean} ({} B){RESET}\n",
+                        entry.size_bytes
+                    ));
+                    shown += 1;
+                }
+                for entry in &diff.modified {
+                    if shown >= 8 {
+                        break;
+                    }
+                    let rel_clean = sanitize_terminal_text(&entry.rel_path);
+                    out.push_str(&format!(
+                        "  {YELLOW}~ {rel_clean} ({} B){RESET}\n",
+                        entry.size_bytes
+                    ));
+                    shown += 1;
+                }
+                for entry in &diff.deleted {
+                    if shown >= 8 {
+                        break;
+                    }
+                    let rel_clean = sanitize_terminal_text(&entry.rel_path);
+                    out.push_str(&format!(
+                        "  {RED}- {rel_clean} ({} B){RESET}\n",
+                        entry.size_bytes
+                    ));
+                    shown += 1;
+                }
+            } else {
+                out.push_str(&format!(
+                    "Active TX: {MAGENTA}{tx}{RESET} (diff unavailable)\n"
+                ));
+            }
+        } else {
+            out.push_str("  (no active escrow transaction)\n");
+        }
+    } else {
+        out.push_str("  (guard offline)\n");
+    }
+
+    out.push_str(&format!(
+        "{CYAN}--- Pending HITL Approvals -----------------------------------------------------{RESET}\n"
+    ));
+    if let Some(ref g) = snap.guard {
+        if g.pending_approvals.is_empty() {
+            out.push_str("  (none)\n");
+        } else {
+            out.push_str(&format!(
+                "  {BOLD}{:<36}  {:<24}  {:<16}  {:<10}{RESET}\n",
+                "TICKET ID", "SCOPE", "DIGEST", "EXPIRES"
+            ));
+            for t in &g.pending_approvals {
+                let scope_clean = sanitize_terminal_text(&t.scope_key);
+                let digest_clean = sanitize_terminal_text(&t.action_digest_hex);
+                out.push_str(&format!(
+                    "  {:<36}  {:<24}  {:<16}  {}\n",
+                    t.ticket_id,
+                    truncate_str(&scope_clean, 24),
+                    truncate_str(&digest_clean, 16),
+                    t.expires_unix_s
+                ));
+            }
+        }
+    } else {
+        out.push_str("  (guard offline)\n");
+    }
+
+    out.push_str(&format!(
+        "{CYAN}--- Last 10 Audit WAL Events ---------------------------------------------------{RESET}\n"
+    ));
+    if snap.wal.recent_events.is_empty() {
+        out.push_str("  (no verified audit frames)\n");
+    } else {
+        out.push_str(&format!(
+            "  {BOLD}{:<5}  {:<22}  {:<26}  {:<16}  {:<18}{RESET}\n",
+            "SEQ", "TYPE", "ACTION", "DECISION", "RULE"
+        ));
+        let tail_start = snap.wal.recent_events.len().saturating_sub(10);
+        for ev in snap.wal.recent_events[tail_start..].iter().rev() {
+            let type_clean = sanitize_terminal_text(&ev.event_type);
+            let action_clean = sanitize_terminal_text(&ev.action);
+            let decision_clean = sanitize_terminal_text(&ev.decision);
+            let rule_clean = sanitize_terminal_text(ev.rule_id.as_deref().unwrap_or("-"));
+            let rule_display = if rule_clean.is_empty() {
+                "-"
+            } else {
+                rule_clean.as_str()
+            };
+            let dec_color = match decision_clean.as_str() {
+                "allow" | "commit" | "approved" | "mint" => GREEN,
+                "deny" | "denied" | "freeze" | "error" => RED,
+                "require_approval" | "pending" | "untrusted" => YELLOW,
+                _ => CYAN,
+            };
+            out.push_str(&format!(
+                "  {:<5}  {:<22}  {:<26}  {dec_color}{:<16}{RESET}  {rule_display}\n",
+                ev.seq,
+                truncate_str(&type_clean, 22),
+                truncate_str(&action_clean, 26),
+                truncate_str(&decision_clean, 16)
+            ));
+        }
+    }
+
+    out.push_str(&format!(
+        "{CYAN}{BOLD}================================================================================{RESET}"
+    ));
+    out
+}
+
+fn sanitize_terminal_text(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    if s.is_empty() {
+        return "-".to_string();
+    }
+    let count = s.chars().count();
+    if count <= max_chars {
+        s.to_string()
+    } else if max_chars <= 3 {
+        s.chars().take(max_chars).collect()
+    } else {
+        let mut out: String = s.chars().take(max_chars - 3).collect();
+        out.push_str("...");
+        out
+    }
+}
+
+struct ParsedHttpRequest {
+    method: String,
+    path: String,
+    query: Option<String>,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+enum HttpReadError {
+    Eof,
+    BadRequest(String),
+    HeadersTooLarge,
+    PayloadTooLarge,
+    Io,
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|pos| pos + 4)
+}
+
+fn read_chunk_line<R: Read>(
+    stream: &mut R,
+    buf: &mut Vec<u8>,
+    pos: &mut usize,
+) -> std::result::Result<String, HttpReadError> {
+    loop {
+        if let Some(rel) = buf[*pos..].windows(2).position(|w| w == b"\r\n") {
+            if rel > MAX_CHUNK_LINE_BYTES {
+                return Err(HttpReadError::BadRequest(
+                    "chunk header line too long".into(),
+                ));
+            }
+            let line = std::str::from_utf8(&buf[*pos..*pos + rel])
+                .map_err(|_| HttpReadError::BadRequest("invalid UTF-8 in chunk header".into()))?
+                .to_string();
+            *pos += rel + 2;
+            return Ok(line);
+        }
+        if buf.len().saturating_sub(*pos) > MAX_CHUNK_LINE_BYTES {
+            return Err(HttpReadError::BadRequest(
+                "chunk header line too long".into(),
+            ));
+        }
+        let mut tmp = [0u8; 4096];
+        let n = stream.read(&mut tmp).map_err(|_| HttpReadError::Io)?;
+        if n == 0 {
+            return Err(HttpReadError::BadRequest(
+                "unexpected EOF in chunked body".into(),
+            ));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+}
+
+fn read_exact_buffered<R: Read>(
+    stream: &mut R,
+    buf: &mut Vec<u8>,
+    pos: &mut usize,
+    needed: usize,
+) -> std::result::Result<Vec<u8>, HttpReadError> {
+    while buf.len().saturating_sub(*pos) < needed {
+        let mut tmp = [0u8; 8192];
+        let remaining = needed - buf.len().saturating_sub(*pos);
+        let to_read = remaining.min(tmp.len());
+        let n = stream
+            .read(&mut tmp[..to_read])
+            .map_err(|_| HttpReadError::Io)?;
+        if n == 0 {
+            return Err(HttpReadError::BadRequest(
+                "unexpected EOF while reading chunk payload".into(),
+            ));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    let out = buf[*pos..*pos + needed].to_vec();
+    *pos += needed;
+    if *pos >= 8192 {
+        buf.drain(..*pos);
+        *pos = 0;
+    }
+    Ok(out)
+}
+
+fn read_chunked_body<R: Read>(
+    stream: &mut R,
+    initial: &[u8],
+    max_body_bytes: usize,
+) -> std::result::Result<Vec<u8>, HttpReadError> {
+    let mut buf = initial.to_vec();
+    let mut pos = 0usize;
+    let mut body = Vec::new();
+
+    loop {
+        let size_line = read_chunk_line(stream, &mut buf, &mut pos)?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(HttpReadError::BadRequest("invalid chunk size".into()));
+        }
+        let chunk_size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| HttpReadError::BadRequest("chunk size overflow".into()))?;
+        if chunk_size == 0 {
+            for _ in 0..32 {
+                let trailer = read_chunk_line(stream, &mut buf, &mut pos)?;
+                if trailer.is_empty() {
+                    return Ok(body);
+                }
+            }
+            return Err(HttpReadError::BadRequest("too many chunk trailers".into()));
+        }
+        let next_len = body
+            .len()
+            .checked_add(chunk_size)
+            .ok_or(HttpReadError::PayloadTooLarge)?;
+        if next_len > max_body_bytes {
+            return Err(HttpReadError::PayloadTooLarge);
+        }
+        let chunk = read_exact_buffered(stream, &mut buf, &mut pos, chunk_size)?;
+        let crlf = read_exact_buffered(stream, &mut buf, &mut pos, 2)?;
+        if crlf != b"\r\n" {
+            return Err(HttpReadError::BadRequest(
+                "missing CRLF after chunk payload".into(),
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+}
+
+fn read_http_request<R: Read>(
+    stream: &mut R,
+) -> std::result::Result<ParsedHttpRequest, HttpReadError> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+
+    let header_end = loop {
+        if let Some(end) = find_header_end(&buf) {
+            break end;
+        }
+        if buf.len() >= MAX_HEADER_BYTES {
+            return Err(HttpReadError::HeadersTooLarge);
+        }
+        let remaining = MAX_HEADER_BYTES - buf.len();
+        let to_read = remaining.min(tmp.len());
+        let n = stream
+            .read(&mut tmp[..to_read])
+            .map_err(|_| HttpReadError::Io)?;
+        if n == 0 {
+            if buf.is_empty() {
+                return Err(HttpReadError::Eof);
+            }
+            return Err(HttpReadError::BadRequest("incomplete HTTP request".into()));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    };
+
+    let mut header_slots = [httparse::EMPTY_HEADER; 64];
+    let mut parsed = httparse::Request::new(&mut header_slots);
+    let parsed_end = match parsed.parse(&buf[..header_end]) {
+        Ok(httparse::Status::Complete(off)) => off,
+        Ok(httparse::Status::Partial) => {
+            return Err(HttpReadError::BadRequest("incomplete HTTP headers".into()));
+        }
+        Err(e) => {
+            return Err(HttpReadError::BadRequest(format!(
+                "malformed HTTP request: {e}"
+            )));
+        }
+    };
+
+    let method = parsed
+        .method
+        .ok_or_else(|| HttpReadError::BadRequest("missing HTTP method".into()))?
+        .to_string();
+    let raw_target = parsed
+        .path
+        .ok_or_else(|| HttpReadError::BadRequest("missing HTTP request target".into()))?;
+    if raw_target.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return Err(HttpReadError::BadRequest(
+            "invalid characters in request target".into(),
+        ));
+    }
+    let (path, query) = match raw_target.split_once('?') {
+        Some((p, q)) => (p.to_string(), Some(q.to_string())),
+        None => (raw_target.to_string(), None),
+    };
+
+    let mut headers = Vec::with_capacity(parsed.headers.len());
+    let mut content_length: Option<usize> = None;
+    let mut transfer_encoding: Option<String> = None;
+
+    for h in parsed.headers.iter() {
+        if h.name.is_empty() {
+            continue;
+        }
+        let val = std::str::from_utf8(h.value)
+            .map_err(|_| HttpReadError::BadRequest("non-UTF-8 HTTP header value".into()))?
+            .trim()
+            .to_string();
+        if val.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            return Err(HttpReadError::BadRequest(
+                "control byte in HTTP header value".into(),
+            ));
+        }
+        if h.name.eq_ignore_ascii_case("content-length") {
+            if content_length.is_some() {
+                return Err(HttpReadError::BadRequest(
+                    "duplicate Content-Length header rejected".into(),
+                ));
+            }
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(HttpReadError::BadRequest(
+                    "invalid Content-Length header".into(),
+                ));
+            }
+            let len = val
+                .parse::<usize>()
+                .map_err(|_| HttpReadError::PayloadTooLarge)?;
+            content_length = Some(len);
+        } else if h.name.eq_ignore_ascii_case("transfer-encoding") {
+            if transfer_encoding.is_some() {
+                return Err(HttpReadError::BadRequest(
+                    "duplicate Transfer-Encoding header rejected".into(),
+                ));
+            }
+            transfer_encoding = Some(val.clone());
+        }
+        headers.push((h.name.to_string(), val));
+    }
+
+    if content_length.is_some() && transfer_encoding.is_some() {
+        return Err(HttpReadError::BadRequest(
+            "ambiguous Content-Length and Transfer-Encoding rejected".into(),
+        ));
+    }
+
+    let max_body_bytes = MAX_REQUEST_BYTES.saturating_sub(parsed_end);
+    let initial_body = &buf[parsed_end..];
+    let body = if let Some(te) = transfer_encoding {
+        if !te.eq_ignore_ascii_case("chunked") {
+            return Err(HttpReadError::BadRequest(format!(
+                "unsupported Transfer-Encoding '{te}'"
+            )));
+        }
+        read_chunked_body(stream, initial_body, max_body_bytes)?
+    } else if let Some(len) = content_length {
+        if len > max_body_bytes {
+            return Err(HttpReadError::PayloadTooLarge);
+        }
+        let mut body = Vec::with_capacity(len.min(64 * 1024));
+        let take = initial_body.len().min(len);
+        body.extend_from_slice(&initial_body[..take]);
+        while body.len() < len {
+            let mut chunk = [0u8; 8192];
+            let want = (len - body.len()).min(chunk.len());
+            let n = stream
+                .read(&mut chunk[..want])
+                .map_err(|_| HttpReadError::Io)?;
+            if n == 0 {
+                return Err(HttpReadError::BadRequest(
+                    "unexpected EOF while reading request body".into(),
+                ));
+            }
+            body.extend_from_slice(&chunk[..n]);
+        }
+        body
+    } else {
+        Vec::new()
+    };
+
+    Ok(ParsedHttpRequest {
+        method,
+        path,
+        query,
+        headers,
+        body,
+    })
+}
+
+fn find_unique_header<'a>(
+    headers: &'a [(String, String)],
+    name: &str,
+) -> std::result::Result<Option<&'a str>, String> {
+    let mut found: Option<&'a str> = None;
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case(name) {
+            if found.is_some() {
+                return Err(format!("duplicate {name} header rejected"));
+            }
+            found = Some(v.as_str());
+        }
+    }
+    Ok(found)
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]"
+}
+
+fn parse_origin(raw: &str) -> Option<(String, String, Option<u16>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return None;
+    }
+    let (scheme_raw, rest) = trimmed.split_once("://")?;
+    let scheme = scheme_raw.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    if rest.is_empty() || rest.contains(['/', '?', '#', '@', '\\']) {
+        return None;
+    }
+    if let Some(after_bracket) = rest.strip_prefix('[') {
+        let (v6, tail) = after_bracket.split_once(']')?;
+        let ip: Ipv6Addr = v6.parse().ok()?;
+        let port = if tail.is_empty() {
+            None
+        } else {
+            let p_str = tail.strip_prefix(':')?;
+            if p_str.is_empty() {
+                return None;
+            }
+            Some(p_str.parse::<u16>().ok()?)
+        };
+        return Some((scheme, format!("[{ip}]"), port));
+    }
+    let (host_raw, port) = if let Some((h, p_str)) = rest.rsplit_once(':') {
+        if p_str.is_empty() {
+            return None;
+        }
+        (h, Some(p_str.parse::<u16>().ok()?))
+    } else {
+        (rest, None)
+    };
+    if host_raw.is_empty() || host_raw.contains(':') {
+        return None;
+    }
+    Some((scheme, host_raw.to_ascii_lowercase(), port))
+}
+
+fn is_valid_loopback_origin(origin_raw: &str, bound_port: u16) -> bool {
+    let Some((scheme, host, port)) = parse_origin(origin_raw) else {
+        return false;
+    };
+    scheme == "http" && is_loopback_host(&host) && port.unwrap_or(80) == bound_port
+}
+
+fn check_host_header(headers: &[(String, String)]) -> std::result::Result<(), String> {
+    let Some(host_val) = find_unique_header(headers, "host")? else {
+        return Ok(());
+    };
+    let trimmed = host_val.trim();
+    if trimmed.is_empty() || trimmed.contains(['/', '@', '\\', ' ']) {
+        return Err("invalid Host header".into());
+    }
+    let host_only = if let Some(after) = trimmed.strip_prefix('[') {
+        let Some((v6, tail)) = after.split_once(']') else {
+            return Err("invalid IPv6 Host header".into());
+        };
+        if !tail.is_empty() {
+            let Some(p) = tail.strip_prefix(':') else {
+                return Err("invalid IPv6 Host port".into());
+            };
+            if p.parse::<u16>().is_err() {
+                return Err("invalid Host port".into());
+            }
+        }
+        let ip: Ipv6Addr = v6
+            .parse()
+            .map_err(|_| "invalid IPv6 Host address".to_string())?;
+        format!("[{ip}]")
+    } else if let Some((h, p)) = trimmed.rsplit_once(':') {
+        if p.parse::<u16>().is_err() {
+            return Err("invalid Host port".into());
+        }
+        h.to_ascii_lowercase()
+    } else {
+        trimmed.to_ascii_lowercase()
+    };
+
+    if !is_loopback_host(&host_only) {
+        return Err("non-loopback Host header rejected".into());
+    }
+    Ok(())
+}
+
+/// Validates any present `Origin` and `Sec-Fetch-Site` headers against loopback / same-origin rules.
+fn check_present_csrf_headers(
+    headers: &[(String, String)],
+    bound_port: u16,
+) -> std::result::Result<bool, String> {
+    if let Some(sfs) = find_unique_header(headers, "sec-fetch-site")? {
+        if !sfs.eq_ignore_ascii_case("same-origin") && !sfs.eq_ignore_ascii_case("none") {
+            return Err(format!("Sec-Fetch-Site '{sfs}' rejected"));
+        }
+    }
+    match find_unique_header(headers, "origin")? {
+        Some(origin) => {
+            if !is_valid_loopback_origin(origin, bound_port) {
+                return Err("non-loopback or cross-origin Origin header rejected".into());
+            }
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+fn check_bearer_auth(headers: &[(String, String)], expected_token: &str) -> bool {
+    let Ok(Some(auth_val)) = find_unique_header(headers, "authorization") else {
+        return false;
+    };
+    let Some((scheme, rest)) = auth_val.split_once(' ') else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return false;
+    }
+    if rest.is_empty() || rest.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return false;
+    }
+    constant_time_eq(rest.as_bytes(), expected_token.as_bytes())
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_ascii(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_nibble(bytes[i + 1])?;
+            let lo = hex_nibble(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn check_query_token(query: Option<&str>, expected_token: &str) -> bool {
+    let Some(q) = query else {
+        return false;
+    };
+    let mut found: Option<String> = None;
+    for pair in q.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        if k == "token" {
+            if found.is_some() {
+                return false;
+            }
+            let Some(decoded) = percent_decode_ascii(v) else {
+                return false;
+            };
+            if decoded.is_empty() || decoded.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+                return false;
+            }
+            found = Some(decoded);
+        }
+    }
+    found
+        .as_deref()
+        .is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected_token.as_bytes()))
+}
+
+fn write_http_response<W: Write>(
+    stream: &mut W,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+) -> io::Result<()> {
+    let mut wire = Vec::with_capacity(512 + body.len());
+    write!(wire, "HTTP/1.1 {status} {reason}\r\n")?;
+    write!(wire, "Content-Type: {content_type}\r\n")?;
+    for (k, v) in SECURITY_HEADERS {
+        write!(wire, "{k}: {v}\r\n")?;
+    }
+    write!(wire, "Content-Length: {}\r\n", body.len())?;
+    write!(wire, "Connection: close\r\n\r\n")?;
+    wire.extend_from_slice(body);
+    stream.write_all(&wire)?;
+    stream.flush()
+}
+
+fn write_json_response<W: Write, T: Serialize>(
+    stream: &mut W,
+    status: u16,
+    reason: &str,
+    payload: &T,
+) -> io::Result<()> {
+    let body = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
+    write_http_response(
+        stream,
+        status,
+        reason,
+        "application/json; charset=utf-8",
+        &body,
+    )
+}
+
+fn write_json_error<W: Write>(
+    stream: &mut W,
+    status: u16,
+    reason: &str,
+    message: &str,
+) -> io::Result<()> {
+    write_json_response(
+        stream,
+        status,
+        reason,
+        &json!({ "status": "error", "error": message }),
+    )
+}
+
+fn write_guard_response<W: Write>(stream: &mut W, resp: &GuardResponse) -> io::Result<()> {
+    let (status, reason) = match resp {
+        GuardResponse::Ok { .. } => (200, "OK"),
+        GuardResponse::ApprovalRequired { .. } => (202, "Accepted"),
+        GuardResponse::Denied { .. } => (403, "Forbidden"),
+        GuardResponse::Error { .. } => (400, "Bad Request"),
+    };
+    write_json_response(stream, status, reason, resp)
+}
+
+fn write_sse_headers<W: Write>(stream: &mut W) -> io::Result<()> {
+    let mut wire = Vec::with_capacity(512);
+    write!(wire, "HTTP/1.1 200 OK\r\n")?;
+    write!(wire, "Content-Type: text/event-stream; charset=utf-8\r\n")?;
+    write!(wire, "X-Accel-Buffering: no\r\n")?;
+    for (k, v) in SECURITY_HEADERS {
+        write!(wire, "{k}: {v}\r\n")?;
+    }
+    write!(wire, "Connection: close\r\n\r\n")?;
+    stream.write_all(&wire)?;
+    stream.flush()
+}
+
+fn write_sse_event<W: Write>(
+    stream: &mut W,
+    event_name: &str,
+    id: Option<u64>,
+    payload: &Value,
+) -> io::Result<()> {
+    let data = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_string());
+    let mut wire = Vec::with_capacity(data.len() + 64);
+    writeln!(wire, "event: {event_name}")?;
+    if let Some(seq) = id {
+        writeln!(wire, "id: {seq}")?;
+    }
+    writeln!(wire, "data: {data}")?;
+    wire.push(b'\n');
+    stream.write_all(&wire)?;
+    stream.flush()
+}
+
+fn handle_sse_events(tcp: &mut TcpStream, rt: &ConsoleRuntime) {
+    let _ = tcp.set_write_timeout(Some(SSE_WRITE_TIMEOUT));
+    if write_sse_headers(tcp).is_err() {
+        return;
+    }
+
+    let poll_ms = rt.config.refresh_ms.clamp(100, 1000);
+    let snapshot_interval = Duration::from_millis(rt.config.refresh_ms.clamp(500, 5000));
+    let mut last_emitted_seq: Option<u64> = None;
+    let mut prev_total_frames: u64 = 0;
+    let mut prev_head_hash: Option<[u8; 32]> = None;
+    let mut initial_wal_sent = false;
+    let mut last_tamper_error: Option<String> = None;
+    let mut last_snapshot_at = Instant::now()
+        .checked_sub(snapshot_interval)
+        .unwrap_or_else(Instant::now);
+
+    while !rt.shutdown.load(Ordering::Acquire) {
+        let log_path = &rt.config.log_path;
+        let mut tamper_detected: Option<String> = None;
+
+        if !log_path.exists() {
+            if prev_total_frames > 0 {
+                tamper_detected = Some(format!(
+                    "audit log '{}' vanished during live stream",
+                    log_path.display()
+                ));
+            }
+        } else {
+            match verify_log_with_retry(log_path) {
+                Ok(report) => match read_frames_with_retry(log_path) {
+                    Ok(frames) => {
+                        let verified_count = usize::try_from(report.total_frames).unwrap_or(0);
+                        if frames.len() < verified_count {
+                            tamper_detected = Some(format!(
+                                "audit log shrank during verification (expected {verified_count}, read {})",
+                                frames.len()
+                            ));
+                        } else {
+                            let verified_frames = &frames[..verified_count];
+                            let actual_len = verified_frames.len() as u64;
+                            if actual_len < prev_total_frames {
+                                tamper_detected = Some(format!(
+                                    "audit log truncated from {prev_total_frames} to {actual_len} frames"
+                                ));
+                            } else if let Some(expected_prev_head) = prev_head_hash {
+                                let idx = prev_total_frames
+                                    .checked_sub(1)
+                                    .and_then(|n| usize::try_from(n).ok());
+                                if idx
+                                    .and_then(|i| verified_frames.get(i))
+                                    .map(|f| f.record_hash)
+                                    != Some(expected_prev_head)
+                                {
+                                    tamper_detected = Some(
+                                        "audit log history rewritten during live stream"
+                                            .to_string(),
+                                    );
+                                }
+                            }
+
+                            if tamper_detected.is_none() {
+                                last_tamper_error = None;
+                                prev_total_frames = actual_len;
+                                prev_head_hash = verified_frames.last().map(|f| f.record_hash);
+
+                                if !initial_wal_sent {
+                                    let start =
+                                        verified_frames.len().saturating_sub(MAX_RECENT_EVENTS);
+                                    for frame in &verified_frames[start..] {
+                                        let ev = frame_to_console_event(frame);
+                                        let val = serde_json::to_value(&ev).unwrap_or_default();
+                                        if write_sse_event(tcp, "wal", Some(frame.seq), &val)
+                                            .is_err()
+                                        {
+                                            return;
+                                        }
+                                        last_emitted_seq = Some(frame.seq);
+                                    }
+                                    initial_wal_sent = true;
+                                } else {
+                                    for frame in verified_frames {
+                                        if last_emitted_seq.is_none_or(|last| frame.seq > last) {
+                                            let ev = frame_to_console_event(frame);
+                                            let val = serde_json::to_value(&ev).unwrap_or_default();
+                                            if write_sse_event(tcp, "wal", Some(frame.seq), &val)
+                                                .is_err()
+                                            {
+                                                return;
+                                            }
+                                            last_emitted_seq = Some(frame.seq);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tamper_detected = Some(err.to_string());
+                    }
+                },
+                Err(err) => {
+                    tamper_detected = Some(err.to_string());
+                }
+            }
+        }
+
+        if let Some(err_msg) = tamper_detected {
+            if last_tamper_error.as_deref() != Some(err_msg.as_str()) {
+                let payload = json!({
+                    "error": err_msg,
+                    "log_path": log_path.display().to_string(),
+                    "timestamp_unix_ms": unix_now_ms(),
+                });
+                if write_sse_event(tcp, "tamper", None, &payload).is_err() {
+                    return;
+                }
+                last_tamper_error = Some(err_msg);
+            }
+        }
+
+        if last_snapshot_at.elapsed() >= snapshot_interval {
+            let snap = collect_console_snapshot(&rt.config);
+            let val = serde_json::to_value(&snap).unwrap_or_default();
+            if write_sse_event(tcp, "snapshot", None, &val).is_err() {
+                return;
+            }
+            last_snapshot_at = Instant::now();
+        } else if tcp
+            .write_all(b": keepalive\n\n")
+            .and_then(|()| tcp.flush())
+            .is_err()
+        {
+            return;
+        }
+
+        let mut slept = 0u64;
+        while slept < poll_ms && !rt.shutdown.load(Ordering::Acquire) {
+            let step = (poll_ms - slept).min(50);
+            thread::sleep(Duration::from_millis(step));
+            slept += step;
+        }
+    }
+}
+
+fn enforce_post_security(
+    req: &ParsedHttpRequest,
+    rt: &ConsoleRuntime,
+) -> std::result::Result<(), (u16, &'static str, String)> {
+    let has_origin = check_present_csrf_headers(&req.headers, rt.bound_port)
+        .map_err(|msg| (403, "Forbidden", msg))?;
+    if !check_bearer_auth(&req.headers, &rt.auth_token) {
+        return Err((
+            401,
+            "Unauthorized",
+            "missing or invalid Bearer authorization token".to_string(),
+        ));
+    }
+    if !has_origin {
+        return Err((
+            403,
+            "Forbidden",
+            "missing Origin header on mutating request".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn handle_tcp_connection(mut tcp: TcpStream, rt: &ConsoleRuntime) {
+    if tcp.set_nonblocking(false).is_err() {
+        return;
+    }
+    let _ = tcp.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = tcp.set_write_timeout(Some(IO_TIMEOUT));
+
+    let req = match read_http_request(&mut tcp) {
+        Ok(r) => r,
+        Err(HttpReadError::Eof) | Err(HttpReadError::Io) => return,
+        Err(HttpReadError::HeadersTooLarge) => {
+            let _ = write_json_error(
+                &mut tcp,
+                431,
+                "Request Header Fields Too Large",
+                "HTTP request headers exceed maximum permitted size",
+            );
+            let _ = tcp.shutdown(std::net::Shutdown::Write);
+            return;
+        }
+        Err(HttpReadError::PayloadTooLarge) => {
+            let _ = write_json_error(
+                &mut tcp,
+                413,
+                "Payload Too Large",
+                "HTTP request body exceeds 256 KiB limit",
+            );
+            let _ = tcp.shutdown(std::net::Shutdown::Write);
+            return;
+        }
+        Err(HttpReadError::BadRequest(msg)) => {
+            let _ = write_json_error(&mut tcp, 400, "Bad Request", &msg);
+            let _ = tcp.shutdown(std::net::Shutdown::Write);
+            return;
+        }
+    };
+
+    if let Err(msg) = check_host_header(&req.headers) {
+        let _ = write_json_error(&mut tcp, 403, "Forbidden", &msg);
+        let _ = tcp.shutdown(std::net::Shutdown::Write);
+        return;
+    }
+
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/") => {
+            let _ = write_http_response(
+                &mut tcp,
+                200,
+                "OK",
+                "text/html; charset=utf-8",
+                CONSOLE_UI_HTML.as_bytes(),
+            );
+        }
+        ("GET", "/api/health") => {
+            let _ = write_json_response(
+                &mut tcp,
+                200,
+                "OK",
+                &json!({ "status": "ok", "console": "wardline-v1" }),
+            );
+        }
+        ("GET", "/api/snapshot") => {
+            if let Err(msg) = check_present_csrf_headers(&req.headers, rt.bound_port) {
+                let _ = write_json_error(&mut tcp, 403, "Forbidden", &msg);
+            } else if !check_bearer_auth(&req.headers, &rt.auth_token) {
+                let _ = write_json_error(
+                    &mut tcp,
+                    401,
+                    "Unauthorized",
+                    "missing or invalid Bearer authorization token",
+                );
+            } else {
+                let snap = collect_console_snapshot(&rt.config);
+                let _ = write_json_response(&mut tcp, 200, "OK", &snap);
+            }
+        }
+        ("GET", "/api/events") => {
+            if let Err(msg) = check_present_csrf_headers(&req.headers, rt.bound_port) {
+                let _ = write_json_error(&mut tcp, 403, "Forbidden", &msg);
+            } else {
+                let authed = check_bearer_auth(&req.headers, &rt.auth_token)
+                    || check_query_token(req.query.as_deref(), &rt.auth_token);
+                if !authed {
+                    let _ = write_json_error(
+                        &mut tcp,
+                        401,
+                        "Unauthorized",
+                        "missing or invalid authentication token",
+                    );
+                } else {
+                    handle_sse_events(&mut tcp, rt);
+                }
+            }
+        }
+        ("POST", "/api/approvals/decide") => {
+            if let Err((code, reason, msg)) = enforce_post_security(&req, rt) {
+                let _ = write_json_error(&mut tcp, code, reason, &msg);
+            } else {
+                match serde_json::from_slice::<ApprovalDecideBody>(&req.body) {
+                    Ok(body) => {
+                        let guard_req = GuardRequest::ApprovalDecide {
+                            ticket_id: body.ticket_id,
+                            approve: body.approve,
+                            approver: body.approver,
+                            cert_chain: None,
+                        };
+                        match send_guard_ipc(&rt.config, guard_req) {
+                            Ok(resp) => {
+                                let _ = write_guard_response(&mut tcp, &resp);
+                            }
+                            Err(err) => {
+                                let _ = write_json_error(
+                                    &mut tcp,
+                                    503,
+                                    "Service Unavailable",
+                                    &err.to_string(),
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let _ = write_json_error(
+                            &mut tcp,
+                            400,
+                            "Bad Request",
+                            &format!("invalid JSON body: {err}"),
+                        );
+                    }
+                }
+            }
+        }
+        ("POST", "/api/escrow/commit") => {
+            if let Err((code, reason, msg)) = enforce_post_security(&req, rt) {
+                let _ = write_json_error(&mut tcp, code, reason, &msg);
+            } else {
+                let parsed: std::result::Result<EscrowCommitBody, _> = if req.body.is_empty() {
+                    Ok(EscrowCommitBody::default())
+                } else {
+                    serde_json::from_slice(&req.body)
+                };
+                match parsed {
+                    Ok(body) => {
+                        let guard_req = GuardRequest::EscrowCommit {
+                            approval_ticket_id: body.approval_ticket_id,
+                            cert_chain: None,
+                        };
+                        match send_guard_ipc(&rt.config, guard_req) {
+                            Ok(resp) => {
+                                let _ = write_guard_response(&mut tcp, &resp);
+                            }
+                            Err(err) => {
+                                let _ = write_json_error(
+                                    &mut tcp,
+                                    503,
+                                    "Service Unavailable",
+                                    &err.to_string(),
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let _ = write_json_error(
+                            &mut tcp,
+                            400,
+                            "Bad Request",
+                            &format!("invalid JSON body: {err}"),
+                        );
+                    }
+                }
+            }
+        }
+        ("POST", "/api/escrow/rollback") => {
+            if let Err((code, reason, msg)) = enforce_post_security(&req, rt) {
+                let _ = write_json_error(&mut tcp, code, reason, &msg);
+            } else {
+                let guard_req = GuardRequest::EscrowRollback { cert_chain: None };
+                match send_guard_ipc(&rt.config, guard_req) {
+                    Ok(resp) => {
+                        let _ = write_guard_response(&mut tcp, &resp);
+                    }
+                    Err(err) => {
+                        let _ = write_json_error(
+                            &mut tcp,
+                            503,
+                            "Service Unavailable",
+                            &err.to_string(),
+                        );
+                    }
+                }
+            }
+        }
+        ("POST", "/api/panic") => {
+            if let Err((code, reason, msg)) = enforce_post_security(&req, rt) {
+                let _ = write_json_error(&mut tcp, code, reason, &msg);
+            } else {
+                let parsed: std::result::Result<PanicBody, _> = if req.body.is_empty() {
+                    Ok(PanicBody::default())
+                } else {
+                    serde_json::from_slice(&req.body)
+                };
+                match parsed {
+                    Ok(body) => {
+                        match execute_panic_freeze(&rt.config.log_path, body.reason.as_deref()) {
+                            Ok(result) => {
+                                let _ = write_json_response(&mut tcp, 200, "OK", &result);
+                            }
+                            Err(err) => {
+                                let _ = write_json_error(
+                                    &mut tcp,
+                                    500,
+                                    "Internal Server Error",
+                                    &err.to_string(),
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let _ = write_json_error(
+                            &mut tcp,
+                            400,
+                            "Bad Request",
+                            &format!("invalid JSON body: {err}"),
+                        );
+                    }
+                }
+            }
+        }
+        (
+            _,
+            "/"
+            | "/api/health"
+            | "/api/snapshot"
+            | "/api/events"
+            | "/api/approvals/decide"
+            | "/api/escrow/commit"
+            | "/api/escrow/rollback"
+            | "/api/panic",
+        ) => {
+            let _ = write_json_error(
+                &mut tcp,
+                405,
+                "Method Not Allowed",
+                "HTTP method not allowed on this console route",
+            );
+        }
+        _ => {
+            let _ = write_json_error(&mut tcp, 404, "Not Found", "unknown console endpoint");
+        }
+    }
+
+    let _ = tcp.shutdown(std::net::Shutdown::Write);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(tag: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("wardline_console_{tag}_{}", Uuid::new_v4()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp test dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn absent_pipe_name(dir: &Path) -> String {
+        #[cfg(windows)]
+        {
+            let _ = dir;
+            format!(r"\\.\pipe\wardline_console_absent_{}", Uuid::new_v4())
+        }
+        #[cfg(unix)]
+        {
+            dir.join(format!("absent_{}.sock", Uuid::new_v4()))
+                .to_string_lossy()
+                .into_owned()
+        }
+    }
+
+    fn base_test_config(dir: &Path, log_path: PathBuf) -> ConsoleConfig {
+        ConsoleConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            pipe_name: absent_pipe_name(dir),
+            log_path,
+            auth_token: None,
+            cert_chain: None,
+            holder_seed: None,
+            tui_mode: false,
+            refresh_ms: 100,
+            once: false,
+        }
+    }
+
+    fn seed_wal(log_path: &Path) {
+        let writer = WalWriter::new(log_path, None, 1).expect("create WalWriter");
+        writer
+            .append(
+                1_700_000_000_000,
+                AuditEvent::SessionStarted {
+                    session_id: "sess-console".into(),
+                    policy_name: "console-test".into(),
+                    distro: "test-distro".into(),
+                },
+            )
+            .expect("append SessionStarted");
+        writer
+            .append(
+                1_700_000_001_000,
+                AuditEvent::PolicyDecision {
+                    action: "exec:whoami".into(),
+                    decision: "allow".into(),
+                    reason: "policy allowed".into(),
+                    rule_id: Some("exec.allow".into()),
+                    cert_id: None,
+                },
+            )
+            .expect("append PolicyDecision");
+    }
+
+    fn send_raw_http(addr: SocketAddr, request: &str) -> String {
+        let mut stream = TcpStream::connect(addr).expect("connect console");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set read timeout");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("set write timeout");
+        stream.write_all(request.as_bytes()).expect("write request");
+        stream.flush().expect("flush request");
+        let mut buf = Vec::new();
+        let _ = stream.read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    fn parse_http_response(raw: &str) -> (u16, String, String) {
+        let (head, body) = raw
+            .split_once("\r\n\r\n")
+            .unwrap_or_else(|| panic!("malformed HTTP response: {raw:?}"));
+        let status_line = head.lines().next().unwrap_or("");
+        let status = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or_else(|| panic!("invalid status line: {status_line:?}"));
+        (status, head.to_string(), body.to_string())
+    }
+
+    #[test]
+    fn non_loopback_bind_rejected_fail_closed() {
+        let dir = TempDirGuard::new("bind");
+        let mut cfg = base_test_config(dir.path(), dir.path().join("audit.wlog"));
+        cfg.bind_addr = "0.0.0.0:8788".to_string();
+        let err = start_console_server(cfg.clone())
+            .err()
+            .expect("0.0.0.0 bind must fail");
+        assert!(
+            err.to_string().contains("non-loopback"),
+            "unexpected error: {err}"
+        );
+
+        cfg.bind_addr = "[::]:8788".to_string();
+        assert!(start_console_server(cfg.clone()).is_err());
+
+        cfg.bind_addr = "127.0.0.1:0".to_string();
+        cfg.auth_token = Some("   ".to_string());
+        assert!(start_console_server(cfg).is_err());
+    }
+
+    #[test]
+    fn get_root_and_health_include_security_headers_without_leaking_token() {
+        let dir = TempDirGuard::new("root");
+        let cfg = base_test_config(dir.path(), dir.path().join("audit.wlog"));
+        let handle = start_console_server(cfg).expect("start console");
+        assert_eq!(handle.auth_token().len(), 64);
+        assert!(handle.url().starts_with("http://127.0.0.1:"));
+
+        let raw_root = send_raw_http(
+            handle.bind_addr(),
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        );
+        let (status, headers, body) = parse_http_response(&raw_root);
+        assert_eq!(status, 200);
+        assert!(headers.contains("Content-Type: text/html; charset=utf-8"));
+        assert!(headers.contains("X-Content-Type-Options: nosniff"));
+        assert!(headers.contains("X-Frame-Options: DENY"));
+        assert!(headers.contains("Referrer-Policy: no-referrer"));
+        assert!(headers.contains("Cache-Control: no-store"));
+        assert!(headers.contains(
+            "Content-Security-Policy: default-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'"
+        ));
+        assert!(body.contains("Wardline Security Console"));
+        assert!(!body.contains(handle.auth_token()));
+
+        let raw_health = send_raw_http(
+            handle.bind_addr(),
+            "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        );
+        let (h_status, _, h_body) = parse_http_response(&raw_health);
+        assert_eq!(h_status, 200);
+        assert!(!h_body.contains(handle.auth_token()));
+        let health_json: Value = serde_json::from_str(&h_body).expect("parse health JSON");
+        assert_eq!(health_json["status"], "ok");
+        assert_eq!(health_json["console"], "wardline-v1");
+
+        handle.shutdown();
+        handle.join();
+    }
+
+    #[test]
+    fn snapshot_enforces_bearer_auth_and_returns_verified_wal_summary() {
+        let dir = TempDirGuard::new("snap");
+        let log_path = dir.path().join("audit.wlog");
+        seed_wal(&log_path);
+
+        let cfg = base_test_config(dir.path(), log_path);
+        let handle = start_console_server(cfg).expect("start console");
+        let addr = handle.bind_addr();
+        let token = handle.auth_token().to_string();
+
+        // Missing token -> 401
+        let (st_missing, _, _) = parse_http_response(&send_raw_http(
+            addr,
+            "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        ));
+        assert_eq!(st_missing, 401);
+
+        // Wrong token -> 401
+        let (st_wrong, _, _) = parse_http_response(&send_raw_http(
+            addr,
+            "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer wrongtoken\r\n\r\n",
+        ));
+        assert_eq!(st_wrong, 401);
+
+        // Query token is rejected on /api/snapshot (SSE-only) -> 401
+        let (st_query, _, _) = parse_http_response(&send_raw_http(
+            addr,
+            &format!("GET /api/snapshot?token={token} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
+        ));
+        assert_eq!(st_query, 401);
+
+        // Valid Bearer token -> 200 with verified WAL frames & Merkle root
+        let (st_ok, _, body_ok) = parse_http_response(&send_raw_http(
+            addr,
+            &format!(
+                "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        ));
+        assert_eq!(st_ok, 200);
+        let snap: Value = serde_json::from_str(&body_ok).expect("parse snapshot JSON");
+        assert_eq!(snap["guard_connected"], false);
+        assert_eq!(snap["panic_frozen"], false);
+        assert_eq!(snap["wal"]["valid"], true);
+        assert_eq!(snap["wal"]["total_frames"], 2);
+        let merkle = snap["wal"]["merkle_root_hex"]
+            .as_str()
+            .expect("merkle_root_hex string");
+        assert_eq!(merkle.len(), 64);
+        let recent = snap["wal"]["recent_events"]
+            .as_array()
+            .expect("recent_events array");
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[1]["action"], "exec:whoami");
+        assert_eq!(recent[1]["decision"], "allow");
+
+        handle.shutdown();
+        handle.join();
+    }
+
+    #[test]
+    fn post_approvals_decide_enforces_csrf_and_bearer_auth() {
+        let dir = TempDirGuard::new("csrf");
+        let cfg = base_test_config(dir.path(), dir.path().join("audit.wlog"));
+        let handle = start_console_server(cfg).expect("start console");
+        let addr = handle.bind_addr();
+        let token = handle.auth_token().to_string();
+        let body = format!(
+            "{{\"ticket_id\":\"{}\",\"approve\":true,\"approver\":\"tester\"}}",
+            Uuid::new_v4()
+        );
+
+        // Cross-origin Origin -> 403
+        let req_evil_origin = format!(
+            "POST /api/approvals/decide HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {token}\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            addr.port(),
+            body.len()
+        );
+        let (st_origin, _, _) = parse_http_response(&send_raw_http(addr, &req_evil_origin));
+        assert_eq!(st_origin, 403);
+
+        // Cross-site Sec-Fetch-Site -> 403
+        let req_cross_site = format!(
+            "POST /api/approvals/decide HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {token}\r\nOrigin: http://127.0.0.1:{}\r\nSec-Fetch-Site: cross-site\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            addr.port(),
+            addr.port(),
+            body.len()
+        );
+        let (st_sfs, _, _) = parse_http_response(&send_raw_http(addr, &req_cross_site));
+        assert_eq!(st_sfs, 403);
+
+        // Missing Origin even with valid Bearer -> 403
+        let req_no_origin = format!(
+            "POST /api/approvals/decide HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            addr.port(),
+            body.len()
+        );
+        let (st_no_origin, _, _) = parse_http_response(&send_raw_http(addr, &req_no_origin));
+        assert_eq!(st_no_origin, 403);
+
+        // Missing Bearer token (with valid Origin) -> 401
+        let req_no_auth = format!(
+            "POST /api/approvals/decide HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            addr.port(),
+            addr.port(),
+            body.len()
+        );
+        let (st_no_auth, _, _) = parse_http_response(&send_raw_http(addr, &req_no_auth));
+        assert_eq!(st_no_auth, 401);
+
+        // Missing Bearer token (without Origin) -> 401
+        let req_no_auth_no_origin = format!(
+            "POST /api/approvals/decide HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            addr.port(),
+            body.len()
+        );
+        let (st_no_auth_no_origin, _, _) =
+            parse_http_response(&send_raw_http(addr, &req_no_auth_no_origin));
+        assert_eq!(st_no_auth_no_origin, 401);
+
+        // Non-loopback Host header (DNS rebinding attempt) -> 403
+        let req_evil_host = format!(
+            "POST /api/approvals/decide HTTP/1.1\r\nHost: evil.example\r\nAuthorization: Bearer {token}\r\nOrigin: http://127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            addr.port(),
+            body.len()
+        );
+        let (st_host, _, _) = parse_http_response(&send_raw_http(addr, &req_evil_host));
+        assert_eq!(st_host, 403);
+
+        // Cross-port loopback Origin -> 403
+        let wrong_port = if addr.port() == 65534 { 65533 } else { 65534 };
+        let req_wrong_port = format!(
+            "POST /api/approvals/decide HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {token}\r\nOrigin: http://127.0.0.1:{wrong_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            addr.port(),
+            body.len()
+        );
+        let (st_wrong_port, _, _) = parse_http_response(&send_raw_http(addr, &req_wrong_port));
+        assert_eq!(st_wrong_port, 403);
+
+        handle.shutdown();
+        handle.join();
+    }
+
+    #[test]
+    fn sse_events_streams_verified_wal_frames_and_detects_tamper() {
+        let dir = TempDirGuard::new("sse");
+        let log_path = dir.path().join("audit.wlog");
+        seed_wal(&log_path);
+
+        let cfg = base_test_config(dir.path(), log_path.clone());
+        let handle = start_console_server(cfg).expect("start console");
+        let addr = handle.bind_addr();
+        let token = handle.auth_token().to_string();
+
+        // Unauthenticated SSE rejected with 401
+        let (st_unauth, _, _) = parse_http_response(&send_raw_http(
+            addr,
+            "GET /api/events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        ));
+        assert_eq!(st_unauth, 401);
+
+        // Authenticated SSE via ?token= streams real `event: wal` frames
+        let mut stream = TcpStream::connect(addr).expect("connect SSE");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("set SSE timeout");
+        let req = format!(
+            "GET /api/events?token={token} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            addr.port()
+        );
+        stream.write_all(req.as_bytes()).expect("write SSE request");
+        stream.flush().expect("flush SSE request");
+
+        let mut received = String::new();
+        let mut chunk = [0u8; 4096];
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    received.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                    if received.contains("event: wal") && received.contains("exec:whoami") {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        drop(stream);
+
+        assert!(
+            received.contains("Content-Type: text/event-stream; charset=utf-8"),
+            "missing SSE content-type: {received}"
+        );
+        assert!(
+            received.contains("event: wal"),
+            "missing event: wal in SSE stream: {received}"
+        );
+        assert!(
+            received.contains("exec:whoami"),
+            "missing seeded frame payload in SSE stream: {received}"
+        );
+
+        // Tamper with the WAL and verify SSE emits `event: tamper`
+        let mut raw_wal = std::fs::read(&log_path).expect("read WAL");
+        let mid = raw_wal.len() / 2;
+        raw_wal[mid] ^= 0xFF;
+        std::fs::write(&log_path, &raw_wal).expect("write tampered WAL");
+
+        let mut tamper_stream = TcpStream::connect(addr).expect("connect tamper SSE");
+        tamper_stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("set tamper SSE timeout");
+        tamper_stream
+            .write_all(req.as_bytes())
+            .expect("write tamper SSE request");
+        tamper_stream.flush().expect("flush tamper SSE request");
+
+        let mut tamper_out = String::new();
+        let tamper_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < tamper_deadline {
+            match tamper_stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    tamper_out.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                    if tamper_out.contains("event: tamper") {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        drop(tamper_stream);
+        assert!(
+            tamper_out.contains("event: tamper"),
+            "expected event: tamper on corrupted WAL, got: {tamper_out}"
+        );
+
+        handle.shutdown();
+        handle.join();
+    }
+
+    #[test]
+    fn post_panic_triggers_tainted_freeze_and_snapshot_reports_frozen() {
+        let dir = TempDirGuard::new("panic");
+        let log_path = dir.path().join("audit.wlog");
+        seed_wal(&log_path);
+
+        let cfg = base_test_config(dir.path(), log_path.clone());
+        let handle = start_console_server(cfg).expect("start console");
+        let addr = handle.bind_addr();
+        let token = handle.auth_token().to_string();
+
+        let body = r#"{"reason":"console integration panic test"}"#;
+        let panic_req = format!(
+            "POST /api/panic HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {token}\r\nOrigin: http://127.0.0.1:{}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            addr.port(),
+            addr.port(),
+            body.len()
+        );
+        let (st, _, resp_body) = parse_http_response(&send_raw_http(addr, &panic_req));
+        assert_eq!(st, 200, "panic response body: {resp_body}");
+        let panic_json: Value = serde_json::from_str(&resp_body).expect("parse panic JSON");
+        assert_eq!(panic_json["panic_frozen"], true);
+        assert!(is_tainted_marker_present(&log_path));
+
+        let (snap_st, _, snap_body) = parse_http_response(&send_raw_http(
+            addr,
+            &format!(
+                "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        ));
+        assert_eq!(snap_st, 200);
+        let snap: Value = serde_json::from_str(&snap_body).expect("parse snapshot JSON");
+        assert_eq!(snap["panic_frozen"], true);
+        assert_eq!(snap["wal"]["frozen"], true);
+
+        handle.shutdown();
+        handle.join();
+    }
+
+    #[test]
+    fn render_tui_frame_and_run_console_once_produce_summary() {
+        let dir = TempDirGuard::new("tui");
+        let log_path = dir.path().join("audit.wlog");
+        seed_wal(&log_path);
+
+        let mut cfg = base_test_config(dir.path(), log_path);
+        cfg.tui_mode = true;
+        cfg.once = true;
+
+        let frame = render_tui_frame(&cfg);
+        assert!(frame.contains("WARDLINE LIVE OPERATOR SECURITY CONSOLE"));
+        assert!(frame.contains("VERIFIED"));
+        assert!(frame.contains("exec:whoami"));
+        assert!(frame.contains("Last 10 Audit WAL Events"));
+
+        run_console(cfg).expect("run_console tui once=true");
+    }
+
+    #[test]
+    fn f6_loopback_origin_requires_http_scheme_and_exact_bound_port() {
+        assert_eq!(
+            parse_origin("http://127.0.0.1:8788"),
+            Some(("http".to_string(), "127.0.0.1".to_string(), Some(8788)))
+        );
+        assert_eq!(
+            parse_origin("https://[::1]:8788"),
+            Some(("https".to_string(), "[::1]".to_string(), Some(8788)))
+        );
+        assert!(is_valid_loopback_origin("http://127.0.0.1:8788", 8788));
+        assert!(is_valid_loopback_origin("http://localhost:8788", 8788));
+        assert!(is_valid_loopback_origin("http://[::1]:8788", 8788));
+        assert!(is_valid_loopback_origin("http://127.0.0.1", 80));
+        assert!(!is_valid_loopback_origin("http://127.0.0.1", 8788));
+        assert!(!is_valid_loopback_origin("https://127.0.0.1:8788", 8788));
+        assert!(!is_valid_loopback_origin("https://localhost:8788", 8788));
+
+        let dir = TempDirGuard::new("f6_origin");
+        let cfg = base_test_config(dir.path(), dir.path().join("audit.wlog"));
+        let handle = start_console_server(cfg).expect("start console");
+        let addr = handle.bind_addr();
+        let token = handle.auth_token().to_string();
+        assert_ne!(addr.port(), 80, "ephemeral test port should not be 80");
+
+        let body = format!(
+            "{{\"ticket_id\":\"{}\",\"approve\":true,\"approver\":\"tester\"}}",
+            Uuid::new_v4()
+        );
+
+        // Implicit port 80 Origin on ephemeral port -> 403 Forbidden.
+        let req_implicit_port = format!(
+            "POST /api/approvals/decide HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {token}\r\nOrigin: http://127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            addr.port(),
+            body.len()
+        );
+        let (st_implicit, _, _) = parse_http_response(&send_raw_http(addr, &req_implicit_port));
+        assert_eq!(st_implicit, 403);
+
+        let snap_implicit = format!(
+            "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {token}\r\nOrigin: http://127.0.0.1\r\n\r\n",
+            addr.port()
+        );
+        let (st_snap_implicit, _, _) = parse_http_response(&send_raw_http(addr, &snap_implicit));
+        assert_eq!(st_snap_implicit, 403);
+
+        // Wrong scheme (https://) on HTTP loopback console -> 403 Forbidden.
+        let req_https = format!(
+            "POST /api/approvals/decide HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {token}\r\nOrigin: https://127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            addr.port(),
+            addr.port(),
+            body.len()
+        );
+        let (st_https, _, _) = parse_http_response(&send_raw_http(addr, &req_https));
+        assert_eq!(st_https, 403);
+
+        let snap_https = format!(
+            "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {token}\r\nOrigin: https://127.0.0.1:{}\r\n\r\n",
+            addr.port(),
+            addr.port()
+        );
+        let (st_snap_https, _, _) = parse_http_response(&send_raw_http(addr, &snap_https));
+        assert_eq!(st_snap_https, 403);
+
+        // Matching http:// + exact bound port succeeds on GET /api/snapshot.
+        let snap_ok = format!(
+            "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {token}\r\nOrigin: http://127.0.0.1:{}\r\n\r\n",
+            addr.port(),
+            addr.port()
+        );
+        let (st_snap_ok, _, _) = parse_http_response(&send_raw_http(addr, &snap_ok));
+        assert_eq!(st_snap_ok, 200);
+
+        handle.shutdown();
+        handle.join();
+    }
+
+    #[test]
+    fn f9_render_tui_frame_strips_control_and_ansi_escape_sequences() {
+        assert_eq!(
+            sanitize_terminal_text("\x1b[2J\x1b]0;pwn\x07ok\r\n\u{009b}31m\x00"),
+            "[2J]0;pwnok31m"
+        );
+
+        let dir = TempDirGuard::new("f9_ansi");
+        let log_path = dir.path().join("audit.wlog");
+        let writer = WalWriter::new(&log_path, None, 1).expect("create WalWriter");
+        writer
+            .append(
+                1_700_000_000_000,
+                AuditEvent::PolicyDecision {
+                    action: "exec:safe\x1b[2J\x1b]0;hijack\x07\r\n".into(),
+                    decision: "allow".into(),
+                    reason: "ok".into(),
+                    rule_id: Some("rule\x1b[2J\u{009b}31m".into()),
+                    cert_id: None,
+                },
+            )
+            .expect("append malicious WAL event");
+
+        let mut cfg = base_test_config(dir.path(), log_path);
+        cfg.pipe_name.push_str("\x1b[2J");
+        cfg.tui_mode = true;
+        cfg.once = true;
+
+        let frame = render_tui_frame(&cfg);
+        assert!(
+            !frame.contains("\x1b[2J"),
+            "ESC[2J clear-screen injection must be stripped: {frame:?}"
+        );
+        assert!(
+            !frame.contains("\x1b]0;"),
+            "OSC title injection must be stripped: {frame:?}"
+        );
+        assert!(!frame.contains('\x07'));
+        assert!(!frame.contains('\r'));
+        assert!(!frame.contains('\u{009b}'));
+        assert!(frame.contains("exec:safe"));
+    }
+}

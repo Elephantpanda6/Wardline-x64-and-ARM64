@@ -4,7 +4,7 @@ Wardline builds **5 zero-dependency native binaries** across Windows, Linux, mac
 
 1. `wardline` — Operator & agent CLI (`wardline.exe` on Windows)
 2. `wardline-guard` — Hardened IPC broker & sandbox daemon
-3. `wardline-mcp` — Zero-secret stdio MCP `2024-11-05` server, sandboxed streaming `wrap` proxy (+ optional pure-Rust TLS/mTLS with `--features tls`), and `servers` registry CLI
+3. `wardline-mcp` — Zero-secret stdio MCP `2024-11-05` + Streamable HTTP `2025-03-26` server, sandboxed streaming `wrap` proxy (+ optional pure-Rust TLS/mTLS with `--features tls`), and `servers` registry CLI
 4. `wardline-verify` — Independent offline audit `.wlog`, checkpoint, and Merkle proof verifier
 5. `wardline-guest-agent` — Guest init/execution responder for `L1.5`/`L2` isolated environments
 
@@ -25,11 +25,23 @@ Wardline builds **5 zero-dependency native binaries** across Windows, Linux, mac
 
 ## 1. Core `wardline` CLI Commands
 
-### Host Diagnostics, Self-Test & Shell Completions
+### Host Diagnostics, Self-Test, Onboarding & Agent Integration
 ```powershell
 wardline doctor [--json]
 wardline demo [--json]
 wardline completion <bash|zsh|fish|powershell|elvish>
+
+# Read-only workspace profiler & policy generator (enforces control-file firewall outside write roots)
+wardline init [--workspace <DIR>] [--out <TOML>] [--profile strict|balanced|ci] [--dry-run] [--force] [--json]
+
+# Generate validated MCP/hook configuration for coding agents & IDEs
+wardline integrate <claude-code|cursor|codex|vscode|windsurf> [--policy <TOML>] [--pipe <PIPE>] [--write <JSON>] [--json]
+
+# Live loopback SOC web console (HTTP + SSE WAL tailing, HITL queue, escrow diff commit/rollback, panic freeze) or ANSI TUI
+wardline console [--bind 127.0.0.1:8788] [--pipe <PIPE>] [--log <WLOG>] [--tui] [--cert <CERT> --holder-key <SEED>]
+
+# Transparent HTTP/HTTPS/CONNECT & /proxy/<alias>/ egress proxy with SSE streaming + cross-chunk secret scrubbing
+wardline proxy [--policy <TOML>] [--state-dir <DIR>] [--bind 127.0.0.1:8787] [--auth-token <TOKEN>]
 ```
 - `doctor` queries `C-ABI v4` capabilities + host `SiliconFamily`/`DeviceClass` telemetry (`appcontainer_supported`, `l2_available`, `kvm_available`, `runsc_path`, `runsc_version`, `firecracker_path`, `firecracker_version`, `seccomp_bpf`, `userns_pidns`, `landlock_abi`, `cgroup_v2`, `hcs_available`, `macos_vz`, `freebsd_bhyve`, `arm64_ext_flags` including PAC/BTI).
 - `demo` executes an offline 5-pillar sanity suite proving `L1` availability, LOLBin denial, wrapper `argv_shield` denial, IMDS SSRF denial, `WardCert` subtree revocation, and BLAKE3 Merkle inclusion verification.
@@ -59,7 +71,8 @@ wardline policy show [--policy <TOML>] [--json]
 wardline policy validate <TOML> [--json]
 wardline policy schema [generate | check <TOML> [--json]]
 wardline policy generate [--profile <NAME>] [--out <TOML>]
-wardline policy diff <OLD_TOML> <NEW_TOML> [--json]
+wardline policy diff <OLD_TOML> <NEW_TOML> [--semantic] [--fail-on-loosened] [--json]
+wardline policy replay --policy <TOML> --log <WLOG> [--json]
 wardline policy reload [--pipe <PIPE>] [--cert <FILE>] [--holder-key <FILE>] [--json]
 wardline policy eval-fs --policy <TOML> [--base-dir <DIR>] [--write] <PATH>
 wardline policy eval-exec --policy <TOML> <EXECUTABLE>
@@ -127,7 +140,7 @@ wardline guard-serve [--policy <TOML>] [--pipe <PIPE>] [--base-dir <DIR>] [--sta
 
 ---
 
-## 2. MCP Stdio Bridge, Sandboxed Streaming Wrapper & TLS (`wardline-mcp`)
+## 2. MCP Stdio & Streamable HTTP (`2025-03-26`) Bridge, Sandboxed Wrapper & TLS (`wardline-mcp`)
 
 `wardline-mcp` (and `wardline mcp`) enforce **`#![forbid(unsafe_code)]`**, **1 MiB** JSON-RPC frame limits (`MAX_RPC_FRAME_BYTES`), **256-byte** ID type bounds, silent notification handling, and mutual exclusion of `result`/`error` fields:
 
@@ -135,6 +148,10 @@ wardline guard-serve [--policy <TOML>] [--pipe <PIPE>] [--base-dir <DIR>] [--sta
 # Native zero-secret MCP stdio server forwarding to wardline-guard
 # Optional --cert + --holder-key pin an operator-bound session WardCert + Ed25519 Holder PoP
 wardline-mcp serve --pipe \\.\pipe\wardline_guard [--cert <CERT.json>] [--holder-key <SEED_FILE>] [--learn --policy schemas/wardline.v1.toml --learn-out suggested.toml]
+
+# MCP Streamable HTTP (2025-03-26) server with mandatory constant-time Bearer auth, strict Origin
+# anti-DNS-rebinding checks, optional Holder PoP, and optional pure-Rust rustls TLS/mTLS (--features tls)
+wardline mcp serve-http --bind 127.0.0.1:8790 --pipe \\.\pipe\wardline_guard [--auth-token <TOKEN>] [--allowed-origin http://127.0.0.1] [--cert <CERT.json> --holder-key <SEED_FILE>]
 
 # Wrap an arbitrary third-party stdio MCP server inside full C-ABI v4 streaming kernel containment
 wardline-mcp wrap --name github-mcp --policy schemas/wardline.v1.toml --isolation l1 --working-dir . --allow-tool search_code [--learn --learn-out diff.toml] -- <COMMAND> [ARGS...]
@@ -160,14 +177,14 @@ wardline-mcp servers check [--name <NAME>] [--registry <PATH>] [--policy <TOML>]
 
 ## 3. Polyglot Client SDKs (4-SDK Live Contract Parity)
 
-All 4 client SDKs speak framed `[u32 LE <= 16 MiB][UTF-8 JSON]` over Windows Named Pipes (`\\.\pipe\wardline_guard`) or Unix Domain Sockets (`/tmp/wardline_guard.sock`), expose full PE-OCH opaque-handle, provenance, CoW shadow-escrow, session-ratchet, and policy-reload operations, and distinguish exit code **`2`** (`DeniedError` with `reason` + `remediation`) and exit code **`3`** (`ApprovalRequiredError` with `ticket_id` & `action_digest_hex`):
+All 4 client SDKs speak framed `[u32 LE <= 16 MiB][UTF-8 JSON]` over Windows Named Pipes (`\\.\pipe\wardline_guard`) or Unix Domain Sockets (`/tmp/wardline_guard.sock`), expose full PE-OCH opaque-handle, provenance, CoW shadow-escrow, session-ratchet, policy-reload, console snapshot (`console_snapshot`), HITL approval decision (`approval_decide`), CRL inspection (`cert_revoke_list`), and Ed25519 Holder Proof-of-Possession (`send_authenticated` / `Authenticated`) operations with zero third-party SDK dependencies, and distinguish exit code **`2`** (`DeniedError` with `reason` + `remediation`) and exit code **`3`** (`ApprovalRequiredError` with `ticket_id` & `action_digest_hex`):
 
-- **Python**: [`clients/python/wardline_client/__init__.py`](../clients/python/wardline_client/__init__.py) — `WardlineClient`, `DEFAULT_PIPE_NAME`, `EXIT_APPROVAL_REQUIRED`, `ApprovalRequiredError`, `DeniedError`
-- **TypeScript**: [`clients/ts/src/index.ts`](../clients/ts/src/index.ts) — `WardlineClient`, `DEFAULT_PIPE_NAME`, `EXIT_APPROVAL_REQUIRED`, `GuardResponse`, `ApprovalRequiredError`, `DeniedError`
-- **Go**: [`clients/go/wardline/client.go`](../clients/go/wardline/client.go) — `Client`, `NewClient`, `DefaultPipeName`, `EncodeIPCFrame`, `DecodeIPCFrame`, `GuardResponse`, `ApprovalRequiredError`, `DeniedError`
-- **Rust**: [`clients/rust/wardline-client/src/lib.rs`](../clients/rust/wardline-client/src/lib.rs) — `#![forbid(unsafe_code)]`, `GuardResponse`, `ClientError`, `encode_ipc_frame`, `read_ipc_frame`, `unwrap_checked`
+- **Python**: [`clients/python/wardline_client/__init__.py`](../clients/python/wardline_client/__init__.py) & [`clients/python/wardline_client/adapters.py`](../clients/python/wardline_client/adapters.py) — `WardlineClient`, `WardlineToolWrapper` (`wrap_exec`, `wrap_fetch`, `wrap_callable` for LangChain / OpenAI Agents / Anthropic with fail-closed enforcement), `DEFAULT_PIPE_NAME`, `EXIT_APPROVAL_REQUIRED`, `ApprovalRequiredError`, `DeniedError`
+- **TypeScript**: [`clients/ts/src/index.ts`](../clients/ts/src/index.ts) — `WardlineClient`, `wrapGuardedTool`, `createWardlineToolMiddleware` (for Vercel AI SDK / OpenAI / Anthropic JS tool handlers), `CertProof`, `DEFAULT_PIPE_NAME`, `EXIT_APPROVAL_REQUIRED`, `GuardResponse`, `ApprovalRequiredError`, `DeniedError`
+- **Go**: [`clients/go/wardline/client.go`](../clients/go/wardline/client.go) — `Client`, `NewClient`, `CertProof`, `ConsoleSnapshot`, `ApprovalDecide`, `CertRevokeList`, `SendAuthenticated`, `DefaultPipeName`, `EncodeIPCFrame`, `DecodeIPCFrame`, `GuardResponse`, `ApprovalRequiredError`, `DeniedError`
+- **Rust**: [`clients/rust/wardline-client/src/lib.rs`](../clients/rust/wardline-client/src/lib.rs) — `#![forbid(unsafe_code)]`, `WardlineClient` (`console_snapshot`, `approval_decide`, `cert_revoke_list`, `send_authenticated`), `GuardResponse`, `ClientError`, `encode_ipc_frame`, `read_ipc_frame`, `unwrap_checked`
 
-Verify all 4 SDKs live against a running `wardline guard-serve` instance with:
+Verify all 4 SDKs live against a running `wardline guard-serve` instance (including `console_snapshot` and `cert_revoke_list` parity) with:
 ```powershell
 python clients/contract_test_all.py --wardline-bin target/release/wardline.exe
 ```

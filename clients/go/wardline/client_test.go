@@ -163,6 +163,30 @@ func TestWireProtocolPayloadsAndBusyDetection(t *testing.T) {
 			},
 		},
 		{"policy_reload", buildPolicyReloadRequest(), map[string]any{"op": "policy_reload"}},
+		{"console_snapshot_bare", buildConsoleSnapshotRequest(nil), map[string]any{"op": "console_snapshot"}},
+		{"console_snapshot_cert", buildConsoleSnapshotRequest(cert), map[string]any{"op": "console_snapshot", "cert_chain": cert}},
+		{
+			"approval_decide_bare",
+			buildApprovalDecideRequest("11111111-1111-1111-1111-111111111111", true, "", nil),
+			map[string]any{
+				"op":        "approval_decide",
+				"ticket_id": "11111111-1111-1111-1111-111111111111",
+				"approve":   true,
+			},
+		},
+		{
+			"approval_decide_full",
+			buildApprovalDecideRequest("22222222-2222-2222-2222-222222222222", false, "secops", cert),
+			map[string]any{
+				"op":         "approval_decide",
+				"ticket_id":  "22222222-2222-2222-2222-222222222222",
+				"approve":    false,
+				"approver":   "secops",
+				"cert_chain": cert,
+			},
+		},
+		{"cert_revoke_list_bare", buildCertRevokeListRequest(nil), map[string]any{"op": "cert_revoke_list"}},
+		{"cert_revoke_list_cert", buildCertRevokeListRequest(cert), map[string]any{"op": "cert_revoke_list", "cert_chain": cert}},
 	}
 
 	for _, tc := range cases {
@@ -201,6 +225,29 @@ func TestWireProtocolPayloadsAndBusyDetection(t *testing.T) {
 		pipeBusyBackoff(30) != 100*time.Millisecond {
 		t.Fatalf("unexpected stepped backoff values: %v, %v, %v",
 			pipeBusyBackoff(0), pipeBusyBackoff(15), pipeBusyBackoff(30))
+	}
+
+	proof := CertProof{
+		Nonce:         [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+		TimestampUnix: 1750000000,
+		Signature:     []byte{9, 8, 7, 6},
+	}
+	authReq, err := buildAuthenticatedRequest(buildConsoleSnapshotRequest(cert), proof)
+	if err != nil {
+		t.Fatalf("buildAuthenticatedRequest failed: %v", err)
+	}
+	authJSON, err := json.Marshal(authReq)
+	if err != nil {
+		t.Fatalf("marshal authenticated request failed: %v", err)
+	}
+	authStr := string(authJSON)
+	if !strings.Contains(authStr, `"op":"authenticated"`) ||
+		!strings.Contains(authStr, `"nonce":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]`) ||
+		!strings.Contains(authStr, `"signature":[9,8,7,6]`) {
+		t.Fatalf("unexpected authenticated JSON wire format: %s", authStr)
+	}
+	if _, err := buildAuthenticatedRequest(authReq, proof); err == nil {
+		t.Fatal("expected nested Authenticated request to be rejected")
 	}
 }
 
@@ -269,6 +316,30 @@ func TestLiveContractPipe(t *testing.T) {
 	}
 	if reloadResp.Status != "ok" {
 		t.Fatalf("unexpected PolicyReload status: %s", reloadResp.Status)
+	}
+
+	snapResp, err := client.ConsoleSnapshot(nil)
+	if err != nil {
+		t.Fatalf("ConsoleSnapshot failed: %v", err)
+	}
+	if snapResp.Status != "ok" {
+		t.Fatalf("unexpected ConsoleSnapshot status: %s", snapResp.Status)
+	}
+	snapMap, ok := snapResp.Payload.(map[string]any)
+	if !ok || snapMap["policy_name"] == nil {
+		t.Fatalf("unexpected ConsoleSnapshot payload: %#v", snapResp.Payload)
+	}
+
+	crlResp, err := client.CertRevokeList(nil)
+	if err != nil {
+		t.Fatalf("CertRevokeList failed: %v", err)
+	}
+	if crlResp.Status != "ok" {
+		t.Fatalf("unexpected CertRevokeList status: %s", crlResp.Status)
+	}
+	crlMap, ok := crlResp.Payload.(map[string]any)
+	if !ok || crlMap["revoked_certs"] == nil {
+		t.Fatalf("unexpected CertRevokeList payload: %#v", crlResp.Payload)
 	}
 
 	fetchTimeout := uint64(2000)

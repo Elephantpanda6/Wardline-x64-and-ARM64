@@ -54,6 +54,34 @@ type GuardResponse struct {
 	Message         string `json:"message,omitempty"`
 }
 
+// CertProof carries an Ed25519 Holder Proof-of-Possession signature matching
+// wardline_cert::CertProof's JSON wire format (nonce and signature as byte arrays).
+type CertProof struct {
+	Nonce         [16]byte
+	TimestampUnix uint64
+	Signature     []byte
+}
+
+func (p CertProof) MarshalJSON() ([]byte, error) {
+	nonceInts := make([]int, len(p.Nonce))
+	for i, b := range p.Nonce {
+		nonceInts[i] = int(b)
+	}
+	sigInts := make([]int, len(p.Signature))
+	for i, b := range p.Signature {
+		sigInts[i] = int(b)
+	}
+	return json.Marshal(struct {
+		Nonce         []int  `json:"nonce"`
+		TimestampUnix uint64 `json:"timestamp_unix"`
+		Signature     []int  `json:"signature"`
+	}{
+		Nonce:         nonceInts,
+		TimestampUnix: p.TimestampUnix,
+		Signature:     sigInts,
+	})
+}
+
 type ApprovalRequiredError struct {
 	TicketID        string
 	ActionDigestHex string
@@ -315,6 +343,45 @@ func buildPolicyReloadRequest() map[string]any {
 	return map[string]any{"op": "policy_reload"}
 }
 
+func buildConsoleSnapshotRequest(certChain map[string]any) map[string]any {
+	return withCertChain(map[string]any{"op": "console_snapshot"}, certChain)
+}
+
+func buildApprovalDecideRequest(
+	ticketID string,
+	approve bool,
+	approver string,
+	certChain map[string]any,
+) map[string]any {
+	req := map[string]any{
+		"op":        "approval_decide",
+		"ticket_id": ticketID,
+		"approve":   approve,
+	}
+	if approver != "" {
+		req["approver"] = approver
+	}
+	if certChain != nil {
+		req["cert_chain"] = certChain
+	}
+	return req
+}
+
+func buildCertRevokeListRequest(certChain map[string]any) map[string]any {
+	return withCertChain(map[string]any{"op": "cert_revoke_list"}, certChain)
+}
+
+func buildAuthenticatedRequest(innerRequest map[string]any, certProof any) (map[string]any, error) {
+	if op, ok := innerRequest["op"].(string); ok && op == "authenticated" {
+		return nil, errors.New("nested Authenticated request wrapper is not allowed")
+	}
+	return map[string]any{
+		"op":         "authenticated",
+		"request":    innerRequest,
+		"cert_proof": certProof,
+	}, nil
+}
+
 func buildFsReadRequest(path string, maxBytes *int) map[string]any {
 	req := map[string]any{
 		"op":   "broker_file_read",
@@ -481,6 +548,31 @@ func (c *Client) HttpFetch(
 
 func (c *Client) PolicyReload() (*GuardResponse, error) {
 	return c.checkedPipeRequest(buildPolicyReloadRequest())
+}
+
+func (c *Client) ConsoleSnapshot(certChain map[string]any) (*GuardResponse, error) {
+	return c.checkedPipeRequest(buildConsoleSnapshotRequest(certChain))
+}
+
+func (c *Client) ApprovalDecide(
+	ticketID string,
+	approve bool,
+	approver string,
+	certChain map[string]any,
+) (*GuardResponse, error) {
+	return c.checkedPipeRequest(buildApprovalDecideRequest(ticketID, approve, approver, certChain))
+}
+
+func (c *Client) CertRevokeList(certChain map[string]any) (*GuardResponse, error) {
+	return c.checkedPipeRequest(buildCertRevokeListRequest(certChain))
+}
+
+func (c *Client) SendAuthenticated(innerRequest map[string]any, certProof any) (*GuardResponse, error) {
+	req, err := buildAuthenticatedRequest(innerRequest, certProof)
+	if err != nil {
+		return nil, err
+	}
+	return c.checkedPipeRequest(req)
 }
 
 func (c *Client) RunCLIJSON(args ...string) (map[string]any, error) {

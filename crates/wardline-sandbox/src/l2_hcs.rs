@@ -87,6 +87,40 @@ pub fn probe_hcs_runtime() -> bool {
     }
 }
 
+/// Parses a structured JSON error payload emitted on stderr by the Windows HCS runner helper
+/// (`{"status":"error","code":"...","message":"..."}`). Returns `Some(reason)` when present so
+/// callers fail closed with `SandboxInitError::IsolationUnavailable` instead of masking VM launch
+/// failure as a normal guest exit.
+pub fn parse_hcs_runner_error_json(stderr: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(stderr).ok()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let parsed = serde_json::from_str::<Value>(text).ok().or_else(|| {
+        text.lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| line.starts_with('{'))
+            .and_then(|line| serde_json::from_str::<Value>(line).ok())
+    })?;
+    if parsed.get("status").and_then(Value::as_str) != Some("error") {
+        return None;
+    }
+    let code = parsed
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or("hcs_runner_error");
+    let msg = parsed
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("Windows Hyper-V HCS runner failed");
+    if let Some(hr) = parsed.get("hresult").and_then(Value::as_str) {
+        Some(format!("{code} ({hr}): {msg}"))
+    } else {
+        Some(format!("{code}: {msg}"))
+    }
+}
+
 /// Invokes a Windows HCS runner helper with bounded stdout/stderr draining and timeout enforcement,
 /// propagating `stdout_truncated` and `stderr_truncated` cleanly according to `cfg.max_output_bytes`.
 pub fn run_hcs_helper_capped(
@@ -105,12 +139,23 @@ pub fn run_hcs_helper_capped(
     }
     let cfg_json = serde_json::to_string(uvm_cfg)
         .map_err(|e| SandboxInitError::InvalidConfig(e.to_string()))?;
+    let exec_args: &[String] = match cfg.argv.as_deref() {
+        Some([_, rest @ ..]) => rest,
+        _ => &[],
+    };
+    let args_json = serde_json::to_string(exec_args)
+        .map_err(|e| SandboxInitError::InvalidConfig(e.to_string()))?;
+    let timeout_ms = cfg.timeout_ms.max(100);
 
     let mut child = Command::new(runner_bin)
         .arg("--hcs-config-json")
         .arg(cfg_json)
         .arg("--exec")
         .arg(&cfg.executable)
+        .arg("--args-json")
+        .arg(args_json)
+        .arg("--timeout-ms")
+        .arg(timeout_ms.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -176,6 +221,15 @@ pub fn run_hcs_helper_capped(
                 .ok()
         })
         .unwrap_or_default();
+
+    if !timed_out && exit_code != 0 && stdout.is_empty() {
+        if let Some(reason) = parse_hcs_runner_error_json(&stderr) {
+            return Err(SandboxInitError::IsolationUnavailable {
+                required: cfg.isolation,
+                reason: format!("Windows Hyper-V HCS runner failed: {reason}"),
+            });
+        }
+    }
 
     Ok(SpawnOutput {
         status: if timed_out {
