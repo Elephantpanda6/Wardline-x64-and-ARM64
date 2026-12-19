@@ -36,10 +36,13 @@ pub const WL_STREAM_FLAG_LPAC: u32 = 1 << 2;
 pub const WL_STREAM_FLAG_DEGRADED: u32 = 1 << 3;
 
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use wardline_core::{IsolationLevel, TargetArch};
+
+static DEFAULT_CONTAINER_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const TIER_BIT_L0: u32 = 0x01;
 pub const TIER_BIT_L1: u32 = 0x02;
@@ -360,12 +363,13 @@ pub struct SpawnConfig {
 
 impl Default for SpawnConfig {
     fn default() -> Self {
+        let seq = DEFAULT_CONTAINER_SEQ.fetch_add(1, Ordering::Relaxed);
         Self {
             executable: String::new(),
             cmdline: String::new(),
             working_dir: String::new(),
             env_pairs: Vec::new(),
-            container_name: "wardline.sandbox.session".to_string(),
+            container_name: format!("wardline.sandbox.session.{}.{}", std::process::id(), seq),
             rw_paths: Vec::new(),
             ro_paths: Vec::new(),
             isolation: IsolationLevel::L1,
@@ -864,5 +868,16 @@ mod abi_v4_tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn spawn_config_default_generates_unique_container_names() {
+        let a = SpawnConfig::default();
+        let b = SpawnConfig::default();
+        let prefix = format!("wardline.sandbox.session.{}.", std::process::id());
+        assert!(a.container_name.starts_with(&prefix));
+        assert!(b.container_name.starts_with(&prefix));
+        assert_ne!(a.container_name, b.container_name);
+        assert!(a.container_name.len() <= 64);
     }
 }

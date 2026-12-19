@@ -982,3 +982,133 @@ fn handler_get_file_and_put_file_reject_directories_reparse_and_unix_fifos() {
         }
     }
 }
+
+#[test]
+fn handler_exec_accepts_dot_and_null_working_dir_while_file_ops_still_reject_dot() {
+    let dir = TempDirGuard::new("exec-dot-null");
+    let mut handler = GuestAgentHandler::new(&dir.path);
+
+    let exe = if cfg!(windows) {
+        "whoami.exe"
+    } else {
+        "/usr/bin/id"
+    };
+
+    for wd in [None, Some(".".to_string())] {
+        let (resp, should_stop) = handler.handle(GuestRequest::Exec {
+            executable: exe.into(),
+            args: vec![],
+            working_dir: wd.clone(),
+            env: vec![("LANG".into(), "C".into())],
+            timeout_ms: Some(5000),
+        });
+        assert!(!should_stop);
+        assert!(
+            matches!(resp, GuestResponse::ExecResult { exit_code: 0, .. }),
+            "expected Exec with working_dir={wd:?} to succeed, got {resp:?}"
+        );
+    }
+
+    // PutFile and GetFile MUST continue rejecting "." via resolve_confined_workspace_path.
+    assert!(matches!(
+        resolve_confined_workspace_path(&dir.path, "."),
+        Err(ValidationError::PathViolation(_))
+    ));
+    let (put_dot, _) = handler.handle(GuestRequest::PutFile {
+        rel_path: ".".into(),
+        content_b64: B64.encode(b"blocked"),
+        executable: false,
+    });
+    assert!(matches!(
+        put_dot,
+        GuestResponse::Error { ref code, .. } if code == "path_violation"
+    ));
+    let (get_dot, _) = handler.handle(GuestRequest::GetFile {
+        rel_path: ".".into(),
+        max_bytes: None,
+    });
+    assert!(matches!(
+        get_dot,
+        GuestResponse::Error { ref code, .. } if code == "path_violation"
+    ));
+}
+
+#[test]
+fn serve_framed_executes_exact_l2_host_wire_format_json_with_null_and_dot_working_dir() {
+    let dir = TempDirGuard::new("l2-wire-compat");
+    let exe = if cfg!(windows) {
+        "whoami.exe"
+    } else {
+        "/usr/bin/id"
+    };
+
+    // Exact JSON payloads produced by l2_firecracker / l2_vz / l2_hcs host runners.
+    let wire_payload_null = serde_json::json!({
+        "op": "exec",
+        "executable": exe,
+        "args": [],
+        "env": [["LANG", "C"]],
+        "working_dir": serde_json::Value::Null,
+        "timeout_ms": 5000u32,
+    });
+    let wire_payload_dot = serde_json::json!({
+        "op": "exec",
+        "executable": exe,
+        "args": [],
+        "env": [["LANG", "C"]],
+        "working_dir": ".",
+        "timeout_ms": 5000u32,
+    });
+
+    let mut wire = Vec::new();
+    for payload in [&wire_payload_null, &wire_payload_dot] {
+        let body = serde_json::to_vec(payload).expect("serialize raw L2 wire JSON");
+        wire.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        wire.extend_from_slice(&body);
+    }
+
+    let mut reader = Cursor::new(wire);
+    let mut out = Vec::new();
+    let mut handler = GuestAgentHandler::new(&dir.path);
+    handler
+        .serve_framed(&mut reader, &mut out)
+        .expect("serve raw L2 wire frames");
+
+    let responses = decode_response_frames(&out);
+    assert_eq!(responses.len(), 2);
+    for (idx, resp) in responses.iter().enumerate() {
+        match resp {
+            GuestResponse::ExecResult {
+                exit_code,
+                stdout_b64,
+                timed_out,
+                ..
+            } => {
+                assert_eq!(*exit_code, 0, "frame {idx} exit_code");
+                assert!(!timed_out, "frame {idx} timed_out");
+                assert!(
+                    !B64.decode(stdout_b64).expect("decode stdout").is_empty(),
+                    "frame {idx} expected non-empty stdout"
+                );
+            }
+            other => panic!("frame {idx}: expected ExecResult, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn protocol_read_frame_rejects_truncated_max_length_frame_without_giant_allocation() {
+    // 4-byte header claiming MAX_GUEST_FRAME_BYTES (4 MiB) followed by immediate EOF.
+    let mut wire = Vec::with_capacity(4);
+    wire.extend_from_slice(&(MAX_GUEST_FRAME_BYTES as u32).to_le_bytes());
+    let err = read_guest_frame(&mut Cursor::new(wire)).expect_err("truncated 4 MiB frame");
+    assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+
+    // 4-byte header claiming MAX_GUEST_FRAME_BYTES followed by only 8 bytes then EOF.
+    let mut wire_partial = Vec::with_capacity(12);
+    wire_partial.extend_from_slice(&(MAX_GUEST_FRAME_BYTES as u32).to_le_bytes());
+    wire_partial.extend_from_slice(b"{\"op\":\"h");
+    let err_partial =
+        read_guest_frame(&mut Cursor::new(wire_partial)).expect_err("partial 4 MiB frame");
+    assert_eq!(err_partial.kind(), ErrorKind::UnexpectedEof);
+}

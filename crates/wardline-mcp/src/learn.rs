@@ -13,6 +13,9 @@ use wardline_policy::{CompiledPolicy, PolicyManifest};
 
 use crate::fs_safe::{is_symlink_or_reparse, reject_existing_non_regular_target};
 
+const MAX_LEARN_SIBLING_ARGS: usize = 1_024;
+const MAX_LEARN_EXEC_KEYS: usize = 16;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LearnDiff {
     pub new_binaries: Vec<String>,
@@ -81,18 +84,22 @@ impl LearnRecorder {
         }
     }
 
-    pub fn record_guard_request(&mut self, req: &GuardRequest) {
+    pub fn record_guard_request(&mut self, mut req: &GuardRequest) {
+        while let GuardRequest::Authenticated { request, .. }
+        | GuardRequest::Scoped { request, .. } = req
+        {
+            req = request.as_ref();
+        }
         match req {
-            GuardRequest::Authenticated { request, .. } | GuardRequest::Scoped { request, .. } => {
-                self.record_guard_request(request)
-            }
             GuardRequest::RunTool {
                 executable, args, ..
             } => self.record_executable(executable, args),
             GuardRequest::BrokerFileRead { path, .. } => self.record_read_path(path),
             GuardRequest::BrokerFileWrite { path, .. } => self.record_write_path(path),
             GuardRequest::HttpFetch { url, .. } => self.record_url(url),
-            GuardRequest::Health
+            GuardRequest::Authenticated { .. }
+            | GuardRequest::Scoped { .. }
+            | GuardRequest::Health
             | GuardRequest::CapabilityLearn
             | GuardRequest::ProvenanceStatus
             | GuardRequest::SessionAdvancePhase { .. }
@@ -120,11 +127,18 @@ impl LearnRecorder {
 
         let mut merged_args: Vec<String> = Vec::new();
         for (k, v) in map {
+            if merged_args.len() >= MAX_LEARN_SIBLING_ARGS {
+                break;
+            }
             let kl = k.to_ascii_lowercase();
             if matches!(kl.as_str(), "args" | "argv" | "arguments") {
                 if let Some(arr) = v.as_array() {
-                    merged_args
-                        .extend(arr.iter().filter_map(|i| i.as_str().map(ToOwned::to_owned)));
+                    let remaining = MAX_LEARN_SIBLING_ARGS.saturating_sub(merged_args.len());
+                    merged_args.extend(
+                        arr.iter()
+                            .filter_map(|i| i.as_str().map(ToOwned::to_owned))
+                            .take(remaining),
+                    );
                 }
             }
         }
@@ -137,21 +151,29 @@ impl LearnRecorder {
         .iter()
         .any(|kw| tl.contains(kw));
 
+        let mut exec_recorded: usize = 0;
         for (k, v) in map {
             let kl = k.to_ascii_lowercase();
             if matches!(
                 kl.as_str(),
                 "executable" | "command" | "cmd" | "binary" | "program"
             ) {
+                if exec_recorded >= MAX_LEARN_EXEC_KEYS {
+                    continue;
+                }
                 if let Some(exe) = v.as_str() {
+                    exec_recorded += 1;
                     self.record_executable(exe, &merged_args);
                 } else if let Some(arr) = v.as_array() {
                     if let Some(exe) = arr.first().and_then(Value::as_str) {
+                        exec_recorded += 1;
                         let mut cmd_args: Vec<String> = arr[1..]
                             .iter()
                             .filter_map(|i| i.as_str().map(ToOwned::to_owned))
+                            .take(MAX_LEARN_SIBLING_ARGS)
                             .collect();
-                        cmd_args.extend(merged_args.iter().cloned());
+                        let remaining = MAX_LEARN_SIBLING_ARGS.saturating_sub(cmd_args.len());
+                        cmd_args.extend(merged_args.iter().take(remaining).cloned());
                         self.record_executable(exe, &cmd_args);
                     }
                 }
@@ -166,7 +188,11 @@ impl LearnRecorder {
                         self.record_read_path(p);
                     }
                 } else if let Some(arr) = v.as_array() {
-                    for p in arr.iter().filter_map(Value::as_str) {
+                    for p in arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .take(MAX_LEARN_SIBLING_ARGS)
+                    {
                         if is_write_tool {
                             self.record_write_path(p);
                         } else {
@@ -181,7 +207,11 @@ impl LearnRecorder {
                 if let Some(u) = v.as_str() {
                     self.record_url(u);
                 } else if let Some(arr) = v.as_array() {
-                    for u in arr.iter().filter_map(Value::as_str) {
+                    for u in arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .take(MAX_LEARN_SIBLING_ARGS)
+                    {
                         self.record_url(u);
                     }
                 }
@@ -732,5 +762,63 @@ hosts = ["*"]
         .manifest;
         let diff_all = rec.diff_against_policy(&forbid_all);
         assert!(diff_all.new_destinations.is_empty());
+    }
+
+    #[test]
+    fn i5_f2_and_f7_learn_caps_case_variant_exec_keys_and_walks_deep_requests_iteratively() {
+        // 1. I5-F2: Many case-variants of exec + args keys are capped in O(1) bounded work.
+        let mut obj = serde_json::Map::new();
+        let big_args: Vec<Value> = (0..2_000)
+            .map(|i| Value::String(format!("arg{i}")))
+            .collect();
+        obj.insert("args".into(), Value::Array(big_args.clone()));
+        obj.insert("ARGS".into(), Value::Array(big_args));
+        for mask in 0usize..64 {
+            let mut key = String::with_capacity(7);
+            for (bit, ch) in "command".chars().enumerate() {
+                if (mask & (1 << bit)) != 0 {
+                    key.push(ch.to_ascii_uppercase());
+                } else {
+                    key.push(ch);
+                }
+            }
+            obj.insert(key, Value::String(format!("toolbin_{mask}")));
+        }
+        let start = std::time::Instant::now();
+        let mut rec = LearnRecorder::default();
+        rec.record_mcp_tool_call("run", &Value::Object(obj));
+        let budget = if cfg!(debug_assertions) {
+            std::time::Duration::from_secs(1)
+        } else {
+            std::time::Duration::from_millis(100)
+        };
+        assert!(
+            start.elapsed() < budget,
+            "record_mcp_tool_call took too long: {:?}",
+            start.elapsed()
+        );
+        assert!(
+            rec.observed_binaries.len() <= MAX_LEARN_EXEC_KEYS,
+            "expected <= {MAX_LEARN_EXEC_KEYS} binaries, got {}",
+            rec.observed_binaries.len()
+        );
+
+        // 2. I5-F7: Deeply nested Scoped request walked iteratively without stack recursion.
+        let mut deep_req = GuardRequest::RunTool {
+            executable: "cargo".into(),
+            args: vec!["test".into()],
+            working_dir: None,
+            env_overrides: vec![],
+            cert_chain: None,
+            approval_ticket_id: None,
+        };
+        for i in 0..500 {
+            deep_req = GuardRequest::Scoped {
+                agent_id: format!("a{i}"),
+                request: Box::new(deep_req),
+            };
+        }
+        rec.record_guard_request(&deep_req);
+        assert!(rec.observed_binaries.contains("cargo"));
     }
 }

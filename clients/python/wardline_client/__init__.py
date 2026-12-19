@@ -20,6 +20,9 @@ from typing import Any
 _WIN_PIPE_PREFIX = "\\\\.\\pipe\\"
 _WIN_PIPE_COMPONENT_RE = re.compile(r"[A-Za-z0-9._-]+", re.ASCII)
 MAX_IPC_FRAME_BYTES = 16 * 1024 * 1024
+_IPC_READ_CHUNK_BYTES = 65536
+_MAX_IPC_JSON_DEPTH = 128
+_JSON_DEPTH_TOKEN_RE = re.compile(r'\\.|["{\[\]}]')
 DEFAULT_TIMEOUT_SECS = 30.0
 ERROR_PIPE_BUSY = 231
 PIPE_BUSY_MAX_RETRIES = 40
@@ -202,6 +205,39 @@ def _run_json_cli(
         raise
 
 
+def _check_json_nesting_depth(text: str, max_depth: int = _MAX_IPC_JSON_DEPTH) -> None:
+    if text.count("{") + text.count("[") <= max_depth:
+        return
+    depth = 0
+    in_str = False
+    for match in _JSON_DEPTH_TOKEN_RE.finditer(text):
+        tok = match.group(0)
+        if in_str:
+            if tok == '"':
+                in_str = False
+        else:
+            if tok == '"':
+                in_str = True
+            elif tok == "{" or tok == "[":
+                depth += 1
+                if depth > max_depth:
+                    raise ValueError(
+                        f"IPC JSON payload exceeded maximum nesting depth ({max_depth})"
+                    )
+            elif tok == "}" or tok == "]":
+                if depth > 0:
+                    depth -= 1
+
+
+def _parse_ipc_json(raw_bytes: bytes) -> dict[str, Any]:
+    text = raw_bytes.decode("utf-8")
+    _check_json_nesting_depth(text)
+    try:
+        return json.loads(text)
+    except RecursionError as exc:
+        raise ValueError("IPC JSON payload exceeded maximum nesting depth") from exc
+
+
 def encode_ipc_frame(payload: dict[str, Any]) -> bytes:
     body = json.dumps(payload).encode("utf-8")
     if len(body) > MAX_IPC_FRAME_BYTES:
@@ -213,9 +249,16 @@ def decode_ipc_frame(buf: bytes) -> dict[str, Any]:
     if len(buf) < 4:
         raise ValueError("truncated IPC frame header")
     length = struct.unpack("<I", buf[:4])[0]
-    if length == 0 or length > MAX_IPC_FRAME_BYTES or len(buf) < 4 + length:
+    if length == 0 or length > MAX_IPC_FRAME_BYTES:
         raise ValueError(f"invalid IPC response length {length}")
-    return json.loads(buf[4 : 4 + length].decode("utf-8"))
+    expected_total = 4 + length
+    if len(buf) < expected_total:
+        raise ValueError(f"invalid IPC response length {length}")
+    if len(buf) > expected_total:
+        raise ValueError(
+            f"IPC response frame has {len(buf) - expected_total} trailing bytes after declared length {length}"
+        )
+    return _parse_ipc_json(buf[4:expected_total])
 
 
 @dataclass(frozen=True)
@@ -752,16 +795,7 @@ class WardlineClient:
                 if resp_len == 0 or resp_len > MAX_IPC_FRAME_BYTES:
                     raise ValueError(f"invalid IPC response length {resp_len}")
                 resp_bytes = _recv_exact_socket(sock, resp_len, deadline=deadline)
-                return json.loads(resp_bytes.decode("utf-8"))
-
-        def _read_exact(pipe: Any, n: int) -> bytes:
-            chunks = bytearray()
-            while len(chunks) < n:
-                chunk = pipe.read(n - len(chunks))
-                if not chunk:
-                    raise EOFError("short read on Wardline pipe frame")
-                chunks.extend(chunk)
-            return bytes(chunks)
+                return _parse_ipc_json(resp_bytes)
 
         pipe_fh = None
         wait_named_pipe = None
@@ -820,7 +854,7 @@ class WardlineClient:
             if resp_len == 0 or resp_len > MAX_IPC_FRAME_BYTES:
                 raise ValueError(f"invalid IPC response length {resp_len}")
             resp_bytes = _read_exact(pipe, resp_len)
-        return json.loads(resp_bytes.decode("utf-8"))
+        return _parse_ipc_json(resp_bytes)
 
 
 def _unwrap_checked_response(resp: Any) -> dict[str, Any]:
@@ -900,6 +934,17 @@ def _unwrap_fetch_response(resp: Any) -> dict[str, Any]:
     return _unwrap_checked_response(resp)
 
 
+def _read_exact(pipe: Any, n: int) -> bytes:
+    chunks = bytearray()
+    while len(chunks) < n:
+        want = min(_IPC_READ_CHUNK_BYTES, n - len(chunks))
+        chunk = pipe.read(want)
+        if not chunk:
+            raise EOFError("short read on Wardline pipe frame")
+        chunks.extend(chunk)
+    return bytes(chunks)
+
+
 def _recv_exact_socket(
     sock: socket.socket, n: int, deadline: float | None = None
 ) -> bytes:
@@ -910,7 +955,8 @@ def _recv_exact_socket(
             if remaining <= 0:
                 raise TimeoutError("timed out reading Wardline Unix socket frame")
             sock.settimeout(remaining)
-        chunk = sock.recv(n - len(chunks))
+        want = min(_IPC_READ_CHUNK_BYTES, n - len(chunks))
+        chunk = sock.recv(want)
         if not chunk:
             raise EOFError("short read on Wardline Unix socket frame")
         chunks.extend(chunk)

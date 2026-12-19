@@ -15,6 +15,7 @@ import {
   type GuardRequest,
   type GuardResponse,
   MAX_IPC_FRAME_BYTES,
+  MAX_TIMEOUT_MS,
   type SubagentSummary,
   unwrapCheckedResponse,
   validatePipeName,
@@ -719,9 +720,47 @@ test("S5D-M3: certChain parity on policyReload, escrowRollback, sessionAdvancePh
 });
 
 test("S5D-M1 & S5D-M2: chunked frame assembly, oversized/trailing rejection, timeout, close, and no post-connect retry", async () => {
-  // Invalid timeoutMs rejected
+  // Invalid timeoutMs rejected (<= 0, non-finite, or > 32-bit signed int max 2_147_483_647)
   assert.throws(() => new WardlineClient("wardline", undefined, { timeoutMs: 0 }), WardlineError);
   assert.throws(() => new WardlineClient("wardline", undefined, { timeoutMs: -5 }), WardlineError);
+  assert.throws(
+    () => new WardlineClient("wardline", undefined, { timeoutMs: MAX_TIMEOUT_MS + 1 }),
+    WardlineError,
+  );
+  assert.throws(
+    () => new WardlineClient("wardline", undefined, { timeoutMs: Number.MAX_SAFE_INTEGER }),
+    WardlineError,
+  );
+  assert.ok(new WardlineClient("wardline", undefined, { timeoutMs: MAX_TIMEOUT_MS }));
+  await assert.rejects(
+    () => new WardlineClient().pipeRequest({ op: "health" }, { timeoutMs: MAX_TIMEOUT_MS + 1 }),
+    WardlineError,
+  );
+
+  // 0. Invalid UTF-8 bytes in IPC response payload must fail closed (never silently insert U+FFFD)
+  {
+    const { pipePath, cleanup } = allocateTestPipe();
+    const badBody = Buffer.concat([
+      Buffer.from('{"status":"ok","payload":{"s":"', "utf8"),
+      Buffer.from([0xff, 0xfe]),
+      Buffer.from('"}}', "utf8"),
+    ]);
+    const hdr = Buffer.alloc(4);
+    hdr.writeUInt32LE(badBody.length, 0);
+    const badFrame = Buffer.concat([hdr, badBody]);
+    const server = await startPipeServer(pipePath, (sock) => {
+      sock.once("data", () => {
+        sock.write(badFrame);
+      });
+    });
+    try {
+      const client = new WardlineClient("wardline", pipePath, { timeoutMs: 5000 });
+      await assert.rejects(() => client.pipeRequest({ op: "health" }), TypeError);
+    } finally {
+      await closeServer(server);
+      cleanup();
+    }
+  }
 
   // 1. Chunked frame assembly (header split byte-by-byte + payload split across small chunks)
   {

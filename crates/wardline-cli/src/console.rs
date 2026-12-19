@@ -9,11 +9,12 @@
 //!   real-time BLAKE3 audit WAL tamper detection.
 //! - A high-signal ANSI terminal live TUI dashboard (`tui_mode = true`).
 
+use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -24,24 +25,26 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 use wardline_cert::{CertAuthority, WardCertChain};
-use wardline_guard::pipe_server::send_pipe_request;
 use wardline_guard::protocol::{
     compute_request_pop_digest, CertRevokeListPayload, ConsoleSnapshotPayload, GuardRequest,
     GuardResponse,
 };
+use wardline_guard::send_pipe_request_with_timeout;
 use wardline_log::query::event_metadata;
 use wardline_log::{
     format_frames_as_cef, format_frames_as_ocsf, format_frames_as_otlp_json,
     format_frames_as_syslog, is_tainted_marker_present, tainted_marker_path, trigger_panic_freeze,
-    verify_and_read_log_frames, verify_log_file_tail_window, write_tainted_marker_only, AuditEvent,
-    AuditFrame, LogError, LogVerifyReport, WalWriter,
+    verify_and_read_log_frames, verify_log_file_tail_window_with_checkpoint,
+    write_tainted_marker_only, AuditEvent, AuditFrame, LogError, LogVerifyReport, WalWriter,
 };
 use wardline_policy::SessionPhase;
 
 const CONSOLE_UI_HTML: &str = include_str!("console_ui.html");
 
 const MAX_CONCURRENT_CONNS: usize = 32;
+const EMERGENCY_SLOTS: usize = 4;
 const MAX_SSE_CONNS: usize = 8;
+const MAX_CONCURRENT_EXPORTS: usize = 2;
 const MAX_REQUEST_BYTES: usize = 256 * 1024;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 4096;
@@ -51,7 +54,17 @@ const MAX_RECENT_EVENTS: usize = 50;
 const MAX_SUBAGENT_ID_CHARS: usize = 128;
 const MAX_REVOKE_REASON_CHARS: usize = 512;
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
+const EMERGENCY_IO_TIMEOUT: Duration = Duration::from_secs(3);
+const READ_POLL_SLICE: Duration = Duration::from_millis(250);
 const SSE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const CONSOLE_IPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const CONSOLE_IPC_IO_TIMEOUT: Duration = Duration::from_secs(3);
+const GUARD_SNAPSHOT_CACHE_TTL: Duration = Duration::from_millis(500);
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const TRANSIENT_WIN_LOCK_ESCALATE_AFTER: Duration = Duration::from_secs(5);
+const WAL_CACHE_RACY_WINDOW: Duration = Duration::from_millis(150);
+const WAL_CACHE_RACY_TTL: Duration = Duration::from_millis(60);
+const MAX_WAL_CACHE_ENTRIES: usize = 16;
 
 const SECURITY_HEADERS: &[(&str, &str)] = &[
     ("X-Content-Type-Options", "nosniff"),
@@ -83,6 +96,8 @@ pub struct ConsoleHandle {
     bind_addr: SocketAddr,
     auth_token: String,
     shutdown: Arc<AtomicBool>,
+    active_conns: Arc<AtomicUsize>,
+    active_emergency_conns: Arc<AtomicUsize>,
     join_handle: Option<JoinHandle<()>>,
 }
 
@@ -107,10 +122,22 @@ impl ConsoleHandle {
         self.shutdown.store(true, Ordering::SeqCst);
     }
 
-    /// Blocks until the console server accept loop thread exits.
+    fn drain_active_conns(&self) {
+        let deadline = Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
+        while (self.active_conns.load(Ordering::Acquire)
+            + self.active_emergency_conns.load(Ordering::Acquire))
+            > 0
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Blocks until the console server accept loop thread exits and active connections drain.
     pub fn join(mut self) {
         if let Some(handle) = self.join_handle.take() {
             let _ = handle.join();
+            self.drain_active_conns();
         }
     }
 }
@@ -120,6 +147,7 @@ impl Drop for ConsoleHandle {
         self.shutdown();
         if let Some(handle) = self.join_handle.take() {
             let _ = handle.join();
+            self.drain_active_conns();
         }
     }
 }
@@ -130,6 +158,9 @@ struct ConsoleRuntime {
     bound_addr: SocketAddr,
     shutdown: Arc<AtomicBool>,
     active_sse_conns: Arc<AtomicUsize>,
+    active_exports: Arc<AtomicUsize>,
+    snapshot_cache: GuardSnapshotCache,
+    wal_cache: WalVerifyCache,
 }
 
 struct ActiveConnGuard(Arc<AtomicUsize>);
@@ -360,10 +391,10 @@ fn session_phase_str(phase: SessionPhase) -> &'static str {
     }
 }
 
-fn is_transient_win_lock_error(err: &LogError) -> bool {
+fn is_transient_win_io_error(err: &io::Error) -> bool {
     #[cfg(windows)]
     {
-        matches!(err, LogError::Io(io_err) if matches!(io_err.raw_os_error(), Some(32 | 33)))
+        matches!(err.raw_os_error(), Some(32 | 33))
     }
     #[cfg(not(windows))]
     {
@@ -372,36 +403,377 @@ fn is_transient_win_lock_error(err: &LogError) -> bool {
     }
 }
 
+fn is_transient_win_lock_error(err: &LogError) -> bool {
+    matches!(err, LogError::Io(io_err) if is_transient_win_io_error(io_err))
+}
+
+fn transient_lock_backoff(attempt: u32) -> Duration {
+    let base_ms = 5u64.saturating_mul(1u64 << attempt.min(5)).min(100);
+    let jitter_ms = u64::from(OsRng.next_u32() % 16);
+    Duration::from_millis(base_ms + jitter_ms)
+}
+
+fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+#[cfg(unix)]
+const fn unix_open_nofollow_nonblock_flags() -> i32 {
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        // O_NOFOLLOW (0o100000) | O_NONBLOCK (0o4000) | O_CLOEXEC (0o2000000)
+        0o100000 | 0o4000 | 0o2000000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "aarch64", target_arch = "arm"))
+    ))]
+    {
+        // O_NOFOLLOW (0o400000) | O_NONBLOCK (0o4000) | O_CLOEXEC (0o2000000)
+        0o400000 | 0o4000 | 0o2000000
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // O_NOFOLLOW (0x0100) | O_NONBLOCK (0x0004) | O_CLOEXEC (0x1000000)
+        0x0100 | 0x0004 | 0x1000000
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        // O_NOFOLLOW (0x0100) | O_NONBLOCK (0x0004) | O_CLOEXEC (0x100000)
+        0x0100 | 0x0004 | 0x100000
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+    {
+        0
+    }
+}
+
 fn verify_and_read_log_with_retry(
     path: &Path,
 ) -> std::result::Result<(LogVerifyReport, Vec<AuditFrame>), LogError> {
-    for attempt in 0..10 {
+    const MAX_ATTEMPTS: u32 = 6;
+    let mut attempt = 0u32;
+    loop {
         match verify_and_read_log_frames(path, None) {
             Ok(verified) => return Ok(verified),
-            Err(err) if is_transient_win_lock_error(&err) && attempt < 9 => {
-                thread::sleep(Duration::from_millis(5));
+            Err(err) if is_transient_win_lock_error(&err) && attempt + 1 < MAX_ATTEMPTS => {
+                thread::sleep(transient_lock_backoff(attempt));
+                attempt += 1;
             }
             Err(err) => return Err(err),
         }
     }
-    verify_and_read_log_frames(path, None)
 }
 
 fn verify_log_tail_with_retry(
     path: &Path,
     expected_seal_pubkey: Option<&[u8; 32]>,
     max_tail: usize,
+    expected_checkpoint: Option<(u64, [u8; 32])>,
+    shutdown: Option<&AtomicBool>,
 ) -> std::result::Result<(LogVerifyReport, Vec<AuditFrame>), LogError> {
-    for attempt in 0..10 {
-        match verify_log_file_tail_window(path, expected_seal_pubkey, max_tail) {
+    const MAX_ATTEMPTS: u32 = 6;
+    let mut attempt = 0u32;
+    loop {
+        match verify_log_file_tail_window_with_checkpoint(
+            path,
+            expected_seal_pubkey,
+            max_tail,
+            expected_checkpoint,
+        ) {
             Ok(verified) => return Ok(verified),
-            Err(err) if is_transient_win_lock_error(&err) && attempt < 9 => {
-                thread::sleep(Duration::from_millis(5));
+            Err(err) if is_transient_win_lock_error(&err) && attempt + 1 < MAX_ATTEMPTS => {
+                if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
+                    return Err(err);
+                }
+                thread::sleep(transient_lock_backoff(attempt));
+                attempt += 1;
             }
             Err(err) => return Err(err),
         }
     }
-    verify_log_file_tail_window(path, expected_seal_pubkey, max_tail)
+}
+
+type WalFileStamp = (u64, Option<SystemTime>);
+type WalCheckpoint = (u64, [u8; 32]);
+
+struct WalCacheEntry {
+    file_len: u64,
+    modified: Option<SystemTime>,
+    checkpoint: Option<WalCheckpoint>,
+    cached_at: Instant,
+    racy: bool,
+    report: LogVerifyReport,
+    frames: Vec<AuditFrame>,
+}
+
+struct WalCacheState {
+    generation: u64,
+    entries: Vec<WalCacheEntry>,
+}
+
+struct VerifiedWalTail {
+    report: LogVerifyReport,
+    frames: Vec<AuditFrame>,
+    racy: bool,
+}
+
+struct WalVerifyCache {
+    verify_lock: Mutex<()>,
+    state: Mutex<WalCacheState>,
+}
+
+impl WalVerifyCache {
+    fn new() -> Self {
+        Self {
+            verify_lock: Mutex::new(()),
+            state: Mutex::new(WalCacheState {
+                generation: 0,
+                entries: Vec::new(),
+            }),
+        }
+    }
+
+    fn invalidate(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.entries.clear();
+        state.generation = state.generation.wrapping_add(1);
+    }
+
+    fn lookup(
+        &self,
+        stamp: WalFileStamp,
+        expected_checkpoint: Option<WalCheckpoint>,
+    ) -> Option<VerifiedWalTail> {
+        stamp.1?;
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for entry in &state.entries {
+            if entry.file_len != stamp.0 || entry.modified != stamp.1 {
+                continue;
+            }
+            if entry.checkpoint != expected_checkpoint && expected_checkpoint.is_some() {
+                continue;
+            }
+            if entry.racy && entry.cached_at.elapsed() >= WAL_CACHE_RACY_TTL {
+                continue;
+            }
+            return Some(VerifiedWalTail {
+                report: entry.report.clone(),
+                frames: entry.frames.clone(),
+                racy: entry.racy,
+            });
+        }
+        None
+    }
+
+    fn verify_tail(
+        &self,
+        log_path: &Path,
+        stamp: WalFileStamp,
+        expected_checkpoint: Option<WalCheckpoint>,
+        shutdown: &AtomicBool,
+    ) -> std::result::Result<VerifiedWalTail, LogError> {
+        if let Some(hit) = self.lookup(stamp, expected_checkpoint) {
+            return Ok(hit);
+        }
+
+        let _verify_guard = self
+            .verify_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(hit) = self.lookup(stamp, expected_checkpoint) {
+            return Ok(hit);
+        }
+
+        let start_gen = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .generation;
+
+        let (report, frames) = verify_log_tail_with_retry(
+            log_path,
+            None,
+            MAX_RECENT_EVENTS,
+            expected_checkpoint,
+            Some(shutdown),
+        )?;
+
+        let post_stamp = std::fs::metadata(log_path)
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()));
+        let stable_stamp = post_stamp == Some(stamp) && stamp.1.is_some();
+        let racy = match (stable_stamp, stamp.1) {
+            (true, Some(mtime)) => SystemTime::now()
+                .duration_since(mtime)
+                .map_or(true, |age| age < WAL_CACHE_RACY_WINDOW),
+            _ => true,
+        };
+
+        if report.valid && stable_stamp {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.generation == start_gen {
+                state
+                    .entries
+                    .retain(|e| e.file_len == stamp.0 && e.modified == stamp.1);
+                if let Some(existing) = state
+                    .entries
+                    .iter_mut()
+                    .find(|e| e.checkpoint == expected_checkpoint)
+                {
+                    existing.cached_at = Instant::now();
+                    existing.racy = racy;
+                    existing.report = report.clone();
+                    existing.frames = frames.clone();
+                } else {
+                    if state.entries.len() >= MAX_WAL_CACHE_ENTRIES {
+                        state.entries.remove(0);
+                    }
+                    state.entries.push(WalCacheEntry {
+                        file_len: stamp.0,
+                        modified: stamp.1,
+                        checkpoint: expected_checkpoint,
+                        cached_at: Instant::now(),
+                        racy,
+                        report: report.clone(),
+                        frames: frames.clone(),
+                    });
+                }
+            }
+        }
+
+        Ok(VerifiedWalTail {
+            report,
+            frames,
+            racy,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedGuardSnapshot {
+    guard_connected: bool,
+    guard_error: Option<String>,
+    guard: Option<ConsoleSnapshotPayload>,
+    revocations: Option<CertRevokeListPayload>,
+}
+
+struct SnapshotCacheState {
+    entry: Option<(Instant, CachedGuardSnapshot)>,
+    generation: u64,
+    in_flight: bool,
+}
+
+struct GuardSnapshotCache {
+    state: Mutex<SnapshotCacheState>,
+    cond: Condvar,
+}
+
+struct SnapshotInFlightGuard<'a> {
+    cache: &'a GuardSnapshotCache,
+    armed: bool,
+}
+
+impl Drop for SnapshotInFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = self
+                .cache
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.in_flight = false;
+            self.cache.cond.notify_all();
+        }
+    }
+}
+
+impl GuardSnapshotCache {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(SnapshotCacheState {
+                entry: None,
+                generation: 0,
+                in_flight: false,
+            }),
+            cond: Condvar::new(),
+        }
+    }
+
+    fn invalidate(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.entry = None;
+        state.generation = state.generation.wrapping_add(1);
+    }
+
+    fn get_or_fetch(&self, cfg: &ConsoleConfig) -> CachedGuardSnapshot {
+        let start_gen = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            loop {
+                if let Some((fetched_at, ref cached)) = state.entry {
+                    if fetched_at.elapsed() < GUARD_SNAPSHOT_CACHE_TTL {
+                        return cached.clone();
+                    }
+                }
+                if state.in_flight {
+                    let (guard, _) = self
+                        .cond
+                        .wait_timeout(state, Duration::from_millis(250))
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state = guard;
+                    continue;
+                }
+                state.in_flight = true;
+                break state.generation;
+            }
+        };
+
+        let mut in_flight_guard = SnapshotInFlightGuard {
+            cache: self,
+            armed: true,
+        };
+        let fresh = fetch_guard_snapshot(cfg);
+
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.in_flight = false;
+            in_flight_guard.armed = false;
+            if state.generation == start_gen {
+                state.entry = Some((Instant::now(), fresh.clone()));
+            }
+            self.cond.notify_all();
+        }
+
+        fresh
+    }
 }
 
 fn extract_event_reason(event: &AuditEvent) -> Option<String> {
@@ -543,7 +915,7 @@ fn inspect_wal_summary(log_path: &Path) -> WalSummary {
         return empty_wal_summary(log_path, tainted);
     }
 
-    match verify_log_tail_with_retry(log_path, None, MAX_RECENT_EVENTS) {
+    match verify_log_tail_with_retry(log_path, None, MAX_RECENT_EVENTS, None, None) {
         Ok((report, frames)) => wal_summary_from_verified(log_path, tainted, &report, &frames),
         Err(err) => wal_summary_from_error(
             log_path,
@@ -554,20 +926,165 @@ fn inspect_wal_summary(log_path: &Path) -> WalSummary {
     }
 }
 
-fn load_verified_wal_frames(log_path: &Path) -> std::result::Result<Vec<AuditFrame>, String> {
-    if !log_path.exists() {
-        return Ok(Vec::new());
+fn inspect_wal_summary_cached(rt: &ConsoleRuntime) -> WalSummary {
+    let log_path = &rt.config.log_path;
+    let tainted = is_tainted_marker_present(log_path);
+    match std::fs::metadata(log_path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => empty_wal_summary(log_path, tainted),
+        Err(err) => wal_summary_from_error(log_path, tainted, err.to_string(), false),
+        Ok(meta) => {
+            let stamp = (meta.len(), meta.modified().ok());
+            match rt
+                .wal_cache
+                .verify_tail(log_path, stamp, None, &rt.shutdown)
+            {
+                Ok(VerifiedWalTail { report, frames, .. }) => {
+                    wal_summary_from_verified(log_path, tainted, &report, &frames)
+                }
+                Err(err) => wal_summary_from_error(
+                    log_path,
+                    tainted,
+                    err.to_string(),
+                    matches!(err, LogError::PanicFrozen(_)),
+                ),
+            }
+        }
     }
-    let (report, frames) = verify_and_read_log_with_retry(log_path).map_err(|e| e.to_string())?;
+}
+
+enum ExportWalError {
+    Oversized(u64),
+    Tamper(String),
+}
+
+fn open_export_wal_readonly_nofollow(log_path: &Path) -> io::Result<std::fs::File> {
+    const MAX_ATTEMPTS: u32 = 6;
+    let mut attempt = 0u32;
+    loop {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(unix_open_nofollow_nonblock_flags());
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        match opts.open(log_path) {
+            Ok(file) => return Ok(file),
+            Err(err) if is_transient_win_io_error(&err) && attempt + 1 < MAX_ATTEMPTS => {
+                thread::sleep(transient_lock_backoff(attempt));
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn load_verified_wal_frames_for_export(
+    log_path: &Path,
+) -> std::result::Result<Vec<AuditFrame>, ExportWalError> {
+    let sym_meta = match std::fs::symlink_metadata(log_path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(ExportWalError::Tamper(format!(
+                "inspecting audit WAL '{}': {e}",
+                log_path.display()
+            )))
+        }
+    };
+    if is_symlink_or_reparse(&sym_meta) || !sym_meta.is_file() {
+        return Err(ExportWalError::Tamper(format!(
+            "refusing SIEM export from symlink, reparse point, or non-regular file '{}'",
+            log_path.display()
+        )));
+    }
+
+    let file = match open_export_wal_readonly_nofollow(log_path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(ExportWalError::Tamper(format!(
+                "opening audit WAL '{}': {e}",
+                log_path.display()
+            )))
+        }
+    };
+    let opened_meta = file.metadata().map_err(|e| {
+        ExportWalError::Tamper(format!(
+            "inspecting opened audit WAL '{}': {e}",
+            log_path.display()
+        ))
+    })?;
+    if is_symlink_or_reparse(&opened_meta) || !opened_meta.is_file() {
+        return Err(ExportWalError::Tamper(format!(
+            "refusing SIEM export from opened symlink, reparse point, or non-regular file '{}'",
+            log_path.display()
+        )));
+    }
+    #[cfg(unix)]
+    let opened_id = {
+        use std::os::unix::fs::MetadataExt;
+        let sym_id = (sym_meta.dev(), sym_meta.ino());
+        let open_id = (opened_meta.dev(), opened_meta.ino());
+        if sym_id != open_id {
+            return Err(ExportWalError::Tamper(format!(
+                "audit WAL '{}' changed identity during open (TOCTOU rejected)",
+                log_path.display()
+            )));
+        }
+        open_id
+    };
+    if opened_meta.len() > MAX_CONSOLE_EXPORT_WAL_BYTES {
+        return Err(ExportWalError::Oversized(opened_meta.len()));
+    }
+    drop(file);
+
+    let (report, frames) = verify_and_read_log_with_retry(log_path)
+        .map_err(|e| ExportWalError::Tamper(e.to_string()))?;
+
+    let post_meta = std::fs::symlink_metadata(log_path).map_err(|e| {
+        ExportWalError::Tamper(format!(
+            "re-verifying audit WAL metadata '{}': {e}",
+            log_path.display()
+        ))
+    })?;
+    if is_symlink_or_reparse(&post_meta) || !post_meta.is_file() {
+        return Err(ExportWalError::Tamper(format!(
+            "audit WAL '{}' changed to non-regular target during export",
+            log_path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (post_meta.dev(), post_meta.ino()) != opened_id {
+            return Err(ExportWalError::Tamper(format!(
+                "audit WAL '{}' was replaced during export (TOCTOU rejected)",
+                log_path.display()
+            )));
+        }
+    }
+    if post_meta.len() > MAX_CONSOLE_EXPORT_WAL_BYTES {
+        return Err(ExportWalError::Oversized(post_meta.len()));
+    }
+
     if !report.valid {
-        return Err("audit WAL verification reported invalid state".to_string());
+        return Err(ExportWalError::Tamper(
+            "audit WAL verification reported invalid state".to_string(),
+        ));
     }
     if frames.len() as u64 != report.total_frames {
-        return Err(format!(
+        return Err(ExportWalError::Tamper(format!(
             "audit WAL frame count mismatch (report={}, frames={})",
             report.total_frames,
             frames.len()
-        ));
+        )));
     }
     Ok(frames)
 }
@@ -635,16 +1152,16 @@ fn send_guard_ipc(cfg: &ConsoleConfig, mut req: GuardRequest) -> Result<GuardRes
             return handler(decoded);
         }
     }
-    send_pipe_request(&cfg.pipe_name, &wire_req)
-        .with_context(|| format!("guard IPC request failed on pipe '{}'", cfg.pipe_name))
+    send_pipe_request_with_timeout(
+        &cfg.pipe_name,
+        &wire_req,
+        CONSOLE_IPC_CONNECT_TIMEOUT,
+        CONSOLE_IPC_IO_TIMEOUT,
+    )
+    .with_context(|| format!("guard IPC request failed on pipe '{}'", cfg.pipe_name))
 }
 
-fn collect_console_snapshot(cfg: &ConsoleConfig) -> ConsoleApiSnapshot {
-    let wal = inspect_wal_summary(&cfg.log_path);
-    collect_console_snapshot_with_wal(cfg, wal)
-}
-
-fn collect_console_snapshot_with_wal(cfg: &ConsoleConfig, wal: WalSummary) -> ConsoleApiSnapshot {
+fn fetch_guard_snapshot(cfg: &ConsoleConfig) -> CachedGuardSnapshot {
     let mut guard_connected = false;
     let mut guard_error: Option<String> = None;
     let mut guard_payload: Option<ConsoleSnapshotPayload> = None;
@@ -686,16 +1203,46 @@ fn collect_console_snapshot_with_wal(cfg: &ConsoleConfig, wal: WalSummary) -> Co
         }
     }
 
-    let panic_frozen = wal.frozen || guard_payload.as_ref().is_some_and(|g| g.panic_frozen);
-    ConsoleApiSnapshot {
-        timestamp_unix_ms: unix_now_ms(),
+    CachedGuardSnapshot {
         guard_connected,
         guard_error,
-        panic_frozen,
         guard: guard_payload,
         revocations: revocations_payload,
+    }
+}
+
+fn build_console_api_snapshot(
+    guard_snap: CachedGuardSnapshot,
+    wal: WalSummary,
+) -> ConsoleApiSnapshot {
+    let panic_frozen = wal.frozen || guard_snap.guard.as_ref().is_some_and(|g| g.panic_frozen);
+    ConsoleApiSnapshot {
+        timestamp_unix_ms: unix_now_ms(),
+        guard_connected: guard_snap.guard_connected,
+        guard_error: guard_snap.guard_error,
+        panic_frozen,
+        guard: guard_snap.guard,
+        revocations: guard_snap.revocations,
         wal,
     }
+}
+
+fn collect_console_snapshot(cfg: &ConsoleConfig) -> ConsoleApiSnapshot {
+    let wal = inspect_wal_summary(&cfg.log_path);
+    build_console_api_snapshot(fetch_guard_snapshot(cfg), wal)
+}
+
+fn collect_console_snapshot_cached(rt: &ConsoleRuntime) -> ConsoleApiSnapshot {
+    let wal = inspect_wal_summary_cached(rt);
+    collect_console_snapshot_with_wal_cached(rt, wal)
+}
+
+fn collect_console_snapshot_with_wal_cached(
+    rt: &ConsoleRuntime,
+    wal: WalSummary,
+) -> ConsoleApiSnapshot {
+    let guard_snap = rt.snapshot_cache.get_or_fetch(&rt.config);
+    build_console_api_snapshot(guard_snap, wal)
 }
 
 fn execute_panic_freeze(log_path: &Path, raw_reason: Option<&str>) -> Result<Value> {
@@ -834,13 +1381,20 @@ pub fn start_console_server(config: ConsoleConfig) -> Result<ConsoleHandle> {
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_loop = Arc::clone(&shutdown);
     let active_conns = Arc::new(AtomicUsize::new(0));
+    let active_conns_loop = Arc::clone(&active_conns);
+    let active_emergency_conns = Arc::new(AtomicUsize::new(0));
+    let active_emergency_conns_loop = Arc::clone(&active_emergency_conns);
     let active_sse_conns = Arc::new(AtomicUsize::new(0));
+    let active_exports = Arc::new(AtomicUsize::new(0));
     let runtime = Arc::new(ConsoleRuntime {
         config,
         auth_token: auth_token.clone(),
         bound_addr: bind_addr,
         shutdown: Arc::clone(&shutdown),
         active_sse_conns,
+        active_exports,
+        snapshot_cache: GuardSnapshotCache::new(),
+        wal_cache: WalVerifyCache::new(),
     });
     let busy_503_wire = build_preformatted_503_response("too many concurrent console connections");
 
@@ -850,9 +1404,13 @@ pub fn start_console_server(config: ConsoleConfig) -> Result<ConsoleHandle> {
             while !shutdown_loop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut tcp, _peer)) => {
-                        let Some(guard) =
-                            try_acquire_conn_slot(&active_conns, MAX_CONCURRENT_CONNS)
-                        else {
+                        let slot = try_acquire_conn_slot(&active_conns_loop, MAX_CONCURRENT_CONNS)
+                            .map(|guard| (guard, false))
+                            .or_else(|| {
+                                try_acquire_conn_slot(&active_emergency_conns_loop, EMERGENCY_SLOTS)
+                                    .map(|guard| (guard, true))
+                            });
+                        let Some((guard, emergency_only)) = slot else {
                             let _ = tcp.set_nonblocking(true);
                             let _ = tcp.write(&busy_503_wire);
                             drop(tcp);
@@ -863,7 +1421,7 @@ pub fn start_console_server(config: ConsoleConfig) -> Result<ConsoleHandle> {
                             .name("wardline-console-conn".to_string())
                             .spawn(move || {
                                 let _conn_guard = guard;
-                                handle_tcp_connection(tcp, &rt);
+                                handle_tcp_connection(tcp, &rt, emergency_only);
                             });
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -884,12 +1442,19 @@ pub fn start_console_server(config: ConsoleConfig) -> Result<ConsoleHandle> {
         bind_addr,
         auth_token,
         shutdown,
+        active_conns,
+        active_emergency_conns,
         join_handle: Some(join_handle),
     })
 }
 
 /// Runs the Wardline Live Operator Security Console in either ANSI TUI mode or HTTP/SSE web mode.
 pub fn run_console(config: ConsoleConfig) -> Result<()> {
+    let stop = Arc::new(AtomicBool::new(false));
+    if !config.once {
+        let _ = wardline_guard::install_shutdown_handler(Arc::clone(&stop));
+    }
+
     if config.tui_mode {
         let interval = Duration::from_millis(config.refresh_ms.max(100));
         if config.once {
@@ -900,12 +1465,19 @@ pub fn run_console(config: ConsoleConfig) -> Result<()> {
             return Ok(());
         }
         let mut stdout = io::stdout().lock();
-        loop {
+        while !stop.load(Ordering::Acquire) && !wardline_guard::shutdown_signal_received() {
             let frame = render_tui_frame(&config);
             writeln!(stdout, "\x1b[2J\x1b[H{frame}")?;
             stdout.flush()?;
-            thread::sleep(interval);
+            let step_deadline = Instant::now() + interval;
+            while Instant::now() < step_deadline
+                && !stop.load(Ordering::Acquire)
+                && !wardline_guard::shutdown_signal_received()
+            {
+                thread::sleep(Duration::from_millis(50));
+            }
         }
+        return Ok(());
     }
 
     let once = config.once;
@@ -931,6 +1503,10 @@ pub fn run_console(config: ConsoleConfig) -> Result<()> {
         return Ok(());
     }
 
+    while !stop.load(Ordering::Acquire) && !wardline_guard::shutdown_signal_received() {
+        thread::sleep(Duration::from_millis(50));
+    }
+    handle.shutdown();
     handle.join();
     Ok(())
 }
@@ -1298,12 +1874,14 @@ struct ParsedHttpRequest {
     body: Vec<u8>,
 }
 
+#[derive(Debug)]
 enum HttpReadError {
     Eof,
     RequestTimeout,
     BadRequest(String),
     HeadersTooLarge,
     PayloadTooLarge,
+    Shutdown,
     Io,
 }
 
@@ -1333,10 +1911,15 @@ fn read_with_deadline<R: DeadlineRead>(
     stream: &mut R,
     dst: &mut [u8],
     deadline: Instant,
+    shutdown: &AtomicBool,
 ) -> std::result::Result<usize, HttpReadError> {
     loop {
+        if shutdown.load(Ordering::Acquire) {
+            return Err(HttpReadError::Shutdown);
+        }
         let remaining = remaining_until(deadline)?;
-        let _ = stream.set_read_deadline_timeout(remaining);
+        let slice = remaining.min(READ_POLL_SLICE);
+        let _ = stream.set_read_deadline_timeout(slice);
         match stream.read(dst) {
             Ok(n) => return Ok(n),
             Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -1346,6 +1929,9 @@ fn read_with_deadline<R: DeadlineRead>(
                     io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
                 ) =>
             {
+                if shutdown.load(Ordering::Acquire) {
+                    return Err(HttpReadError::Shutdown);
+                }
                 if Instant::now() >= deadline {
                     return Err(HttpReadError::RequestTimeout);
                 }
@@ -1356,10 +1942,12 @@ fn read_with_deadline<R: DeadlineRead>(
     }
 }
 
-fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4)
+fn find_header_end_from(buf: &[u8], scan_from: usize) -> Option<usize> {
+    let start = scan_from.min(buf.len());
+    buf[start..]
+        .windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .map(|pos| pos + 4)
+        .map(|rel| start + rel + 4)
 }
 
 fn read_chunk_line<R: DeadlineRead>(
@@ -1368,16 +1956,34 @@ fn read_chunk_line<R: DeadlineRead>(
     pos: &mut usize,
     total_wire_bytes: &mut usize,
     deadline: Instant,
+    shutdown: &AtomicBool,
 ) -> std::result::Result<String, HttpReadError> {
+    let mut scan_from = *pos;
     loop {
+        if shutdown.load(Ordering::Acquire) {
+            return Err(HttpReadError::Shutdown);
+        }
         let _ = remaining_until(deadline)?;
-        if let Some(rel) = buf[*pos..].windows(2).position(|w| w == b"\r\n") {
+        let search_limit = buf.len().min(pos.saturating_add(MAX_CHUNK_LINE_BYTES + 2));
+        let start = scan_from.max(*pos).min(search_limit);
+        if let Some(rel_from_start) = buf[start..search_limit]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+        {
+            let crlf_abs = start + rel_from_start;
+            let rel = crlf_abs - *pos;
             if rel > MAX_CHUNK_LINE_BYTES {
                 return Err(HttpReadError::BadRequest(
                     "chunk header line too long".into(),
                 ));
             }
-            let line = std::str::from_utf8(&buf[*pos..*pos + rel])
+            let line_bytes = &buf[*pos..*pos + rel];
+            if line_bytes.iter().any(|&b| b == b'\r' || b == b'\n') {
+                return Err(HttpReadError::BadRequest(
+                    "bare CR or LF in chunk header rejected".into(),
+                ));
+            }
+            let line = std::str::from_utf8(line_bytes)
                 .map_err(|_| HttpReadError::BadRequest("invalid UTF-8 in chunk header".into()))?
                 .to_string();
             *pos += rel + 2;
@@ -1387,18 +1993,19 @@ fn read_chunk_line<R: DeadlineRead>(
             }
             return Ok(line);
         }
-        if buf.len().saturating_sub(*pos) > MAX_CHUNK_LINE_BYTES {
+        if buf.len().saturating_sub(*pos) >= MAX_CHUNK_LINE_BYTES + 2 {
             return Err(HttpReadError::BadRequest(
                 "chunk header line too long".into(),
             ));
         }
+        scan_from = search_limit.saturating_sub(1).max(*pos);
         if *total_wire_bytes >= MAX_REQUEST_BYTES {
             return Err(HttpReadError::PayloadTooLarge);
         }
         let mut tmp = [0u8; 4096];
         let remaining_wire = MAX_REQUEST_BYTES - *total_wire_bytes;
         let to_read = tmp.len().min(remaining_wire);
-        let n = read_with_deadline(stream, &mut tmp[..to_read], deadline)?;
+        let n = read_with_deadline(stream, &mut tmp[..to_read], deadline, shutdown)?;
         if n == 0 {
             return Err(HttpReadError::BadRequest(
                 "unexpected EOF in chunked body".into(),
@@ -1418,8 +2025,12 @@ fn read_exact_buffered<R: DeadlineRead>(
     needed: usize,
     total_wire_bytes: &mut usize,
     deadline: Instant,
+    shutdown: &AtomicBool,
 ) -> std::result::Result<Vec<u8>, HttpReadError> {
     while buf.len().saturating_sub(*pos) < needed {
+        if shutdown.load(Ordering::Acquire) {
+            return Err(HttpReadError::Shutdown);
+        }
         let remaining_needed = needed - buf.len().saturating_sub(*pos);
         if total_wire_bytes
             .checked_add(remaining_needed)
@@ -1429,7 +2040,7 @@ fn read_exact_buffered<R: DeadlineRead>(
         }
         let mut tmp = [0u8; 8192];
         let to_read = remaining_needed.min(tmp.len());
-        let n = read_with_deadline(stream, &mut tmp[..to_read], deadline)?;
+        let n = read_with_deadline(stream, &mut tmp[..to_read], deadline, shutdown)?;
         if n == 0 {
             return Err(HttpReadError::BadRequest(
                 "unexpected EOF while reading chunk payload".into(),
@@ -1456,6 +2067,7 @@ fn read_chunked_body<R: DeadlineRead>(
     header_wire_bytes: usize,
     max_body_bytes: usize,
     deadline: Instant,
+    shutdown: &AtomicBool,
 ) -> std::result::Result<Vec<u8>, HttpReadError> {
     let mut total_wire_bytes = header_wire_bytes
         .checked_add(initial.len())
@@ -1470,8 +2082,14 @@ fn read_chunked_body<R: DeadlineRead>(
     let mut chunk_count: usize = 0;
 
     loop {
-        let size_line =
-            read_chunk_line(stream, &mut buf, &mut pos, &mut total_wire_bytes, deadline)?;
+        let size_line = read_chunk_line(
+            stream,
+            &mut buf,
+            &mut pos,
+            &mut total_wire_bytes,
+            deadline,
+            shutdown,
+        )?;
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
         if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(HttpReadError::BadRequest("invalid chunk size".into()));
@@ -1480,8 +2098,14 @@ fn read_chunked_body<R: DeadlineRead>(
             .map_err(|_| HttpReadError::BadRequest("chunk size overflow".into()))?;
         if chunk_size == 0 {
             for _ in 0..32 {
-                let trailer =
-                    read_chunk_line(stream, &mut buf, &mut pos, &mut total_wire_bytes, deadline)?;
+                let trailer = read_chunk_line(
+                    stream,
+                    &mut buf,
+                    &mut pos,
+                    &mut total_wire_bytes,
+                    deadline,
+                    shutdown,
+                )?;
                 if trailer.is_empty() {
                     return Ok(body);
                 }
@@ -1506,6 +2130,7 @@ fn read_chunked_body<R: DeadlineRead>(
             chunk_size,
             &mut total_wire_bytes,
             deadline,
+            shutdown,
         )?;
         let crlf = read_exact_buffered(
             stream,
@@ -1514,6 +2139,7 @@ fn read_chunked_body<R: DeadlineRead>(
             2,
             &mut total_wire_bytes,
             deadline,
+            shutdown,
         )?;
         if crlf != b"\r\n" {
             return Err(HttpReadError::BadRequest(
@@ -1524,23 +2150,35 @@ fn read_chunked_body<R: DeadlineRead>(
     }
 }
 
+#[cfg(test)]
 fn read_http_request<R: DeadlineRead>(
     stream: &mut R,
     deadline: Instant,
 ) -> std::result::Result<ParsedHttpRequest, HttpReadError> {
+    let shutdown = AtomicBool::new(false);
+    read_http_request_with_shutdown(stream, deadline, &shutdown)
+}
+
+fn read_http_request_with_shutdown<R: DeadlineRead>(
+    stream: &mut R,
+    deadline: Instant,
+    shutdown: &AtomicBool,
+) -> std::result::Result<ParsedHttpRequest, HttpReadError> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
+    let mut scan_from = 0usize;
 
     let header_end = loop {
-        if let Some(end) = find_header_end(&buf) {
+        if let Some(end) = find_header_end_from(&buf, scan_from) {
             break end;
         }
         if buf.len() >= MAX_HEADER_BYTES {
             return Err(HttpReadError::HeadersTooLarge);
         }
+        scan_from = buf.len().saturating_sub(3);
         let remaining = MAX_HEADER_BYTES - buf.len();
         let to_read = remaining.min(tmp.len());
-        let n = read_with_deadline(stream, &mut tmp[..to_read], deadline)?;
+        let n = read_with_deadline(stream, &mut tmp[..to_read], deadline, shutdown)?;
         if n == 0 {
             if buf.is_empty() {
                 return Err(HttpReadError::Eof);
@@ -1550,9 +2188,25 @@ fn read_http_request<R: DeadlineRead>(
         buf.extend_from_slice(&tmp[..n]);
     };
 
+    // Reject any bare CR (not followed by LF) or bare LF (not preceded by CR) inside the
+    // header block to prevent HTTP/1.1 bare-LF / bare-CR request smuggling (RFC 9112 §2.2).
+    let header_bytes = &buf[..header_end];
+    for (idx, &b) in header_bytes.iter().enumerate() {
+        if b == b'\r' && header_bytes.get(idx + 1) != Some(&b'\n') {
+            return Err(HttpReadError::BadRequest(
+                "bare CR in HTTP headers rejected".into(),
+            ));
+        }
+        if b == b'\n' && (idx == 0 || header_bytes[idx - 1] != b'\r') {
+            return Err(HttpReadError::BadRequest(
+                "bare LF in HTTP headers rejected".into(),
+            ));
+        }
+    }
+
     let mut header_slots = [httparse::EMPTY_HEADER; 64];
     let mut parsed = httparse::Request::new(&mut header_slots);
-    let parsed_end = match parsed.parse(&buf[..header_end]) {
+    let parsed_end = match parsed.parse(header_bytes) {
         Ok(httparse::Status::Complete(off)) => off,
         Ok(httparse::Status::Partial) => {
             return Err(HttpReadError::BadRequest("incomplete HTTP headers".into()));
@@ -1563,6 +2217,11 @@ fn read_http_request<R: DeadlineRead>(
             )));
         }
     };
+    if parsed_end != header_end {
+        return Err(HttpReadError::BadRequest(
+            "HTTP header boundary mismatch rejected".into(),
+        ));
+    }
 
     let http_version = parsed.version.unwrap_or(1);
     let method = parsed
@@ -1639,7 +2298,14 @@ fn read_http_request<R: DeadlineRead>(
                 "unsupported Transfer-Encoding '{te}'"
             )));
         }
-        read_chunked_body(stream, initial_body, parsed_end, max_body_bytes, deadline)?
+        read_chunked_body(
+            stream,
+            initial_body,
+            parsed_end,
+            max_body_bytes,
+            deadline,
+            shutdown,
+        )?
     } else if let Some(len) = content_length {
         if len > max_body_bytes {
             return Err(HttpReadError::PayloadTooLarge);
@@ -1650,7 +2316,7 @@ fn read_http_request<R: DeadlineRead>(
         while body.len() < len {
             let mut chunk = [0u8; 8192];
             let want = (len - body.len()).min(chunk.len());
-            let n = read_with_deadline(stream, &mut chunk[..want], deadline)?;
+            let n = read_with_deadline(stream, &mut chunk[..want], deadline, shutdown)?;
             if n == 0 {
                 return Err(HttpReadError::BadRequest(
                     "unexpected EOF while reading request body".into(),
@@ -2005,10 +2671,13 @@ fn handle_sse_events(tcp: &mut TcpStream, rt: &ConsoleRuntime) {
     let snapshot_interval = Duration::from_millis(rt.config.refresh_ms.clamp(500, 5000));
     let mut last_emitted_seq: Option<u64> = None;
     let mut prev_total_frames: u64 = 0;
-    let mut prev_head_hash: Option<[u8; 32]> = None;
+    let mut prev_checkpoint: Option<WalCheckpoint> = None;
     let mut initial_wal_sent = false;
     let mut last_tamper_error: Option<String> = None;
-    let mut last_wal_stamp: Option<(u64, Option<SystemTime>)> = None;
+    let mut last_wal_stamp: Option<WalFileStamp> = None;
+    let mut last_wal_racy = false;
+    let mut transient_lock_since: Option<Instant> = None;
+    let mut next_wal_retry_at: Option<Instant> = None;
     let mut cached_wal = empty_wal_summary(
         &rt.config.log_path,
         is_tainted_marker_present(&rt.config.log_path),
@@ -2022,100 +2691,108 @@ fn handle_sse_events(tcp: &mut TcpStream, rt: &ConsoleRuntime) {
         let tainted = is_tainted_marker_present(log_path);
         let mut tamper_detected: Option<String> = None;
 
-        match std::fs::metadata(log_path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                last_wal_stamp = None;
-                if prev_total_frames > 0 {
-                    let msg = format!(
-                        "audit log '{}' vanished during live stream",
-                        log_path.display()
-                    );
-                    cached_wal = wal_summary_from_error(log_path, tainted, msg.clone(), false);
-                    cached_wal.exists = false;
-                    tamper_detected = Some(msg);
-                } else {
-                    cached_wal = empty_wal_summary(log_path, tainted);
+        if next_wal_retry_at.is_some_and(|until| Instant::now() < until) {
+            if tainted && !cached_wal.frozen {
+                cached_wal.frozen = true;
+            }
+        } else {
+            next_wal_retry_at = None;
+            match std::fs::metadata(log_path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    transient_lock_since = None;
+                    last_wal_stamp = None;
+                    last_wal_racy = false;
+                    if prev_total_frames > 0 {
+                        let msg = format!(
+                            "audit log '{}' vanished during live stream",
+                            log_path.display()
+                        );
+                        cached_wal = wal_summary_from_error(log_path, tainted, msg.clone(), false);
+                        cached_wal.exists = false;
+                        tamper_detected = Some(msg);
+                    } else {
+                        cached_wal = empty_wal_summary(log_path, tainted);
+                    }
                 }
-            }
-            Err(err) => {
-                last_wal_stamp = None;
-                let msg = err.to_string();
-                cached_wal = wal_summary_from_error(log_path, tainted, msg.clone(), false);
-                tamper_detected = Some(msg);
-            }
-            Ok(meta) => {
-                let stamp = (meta.len(), meta.modified().ok());
-                if last_wal_stamp != Some(stamp) {
-                    match verify_log_tail_with_retry(log_path, None, MAX_RECENT_EVENTS) {
-                        Ok((report, _)) if !report.valid => {
-                            last_wal_stamp = Some(stamp);
-                            let msg = "audit WAL verification reported invalid state".to_string();
-                            cached_wal = wal_summary_from_error(
-                                log_path,
-                                tainted,
-                                msg.clone(),
-                                report.frozen,
-                            );
-                            tamper_detected = Some(msg);
-                        }
-                        Ok((report, frames)) => {
-                            let actual_len = report.total_frames;
-                            if actual_len < prev_total_frames {
-                                tamper_detected = Some(format!(
-                                    "audit log truncated from {prev_total_frames} to {actual_len} frames"
-                                ));
-                            } else if let Some(expected_prev_head) = prev_head_hash {
-                                if prev_total_frames > 0 {
-                                    let prev_last_seq = prev_total_frames - 1;
-                                    let history_ok = if let Some(prev_frame) =
-                                        frames.iter().find(|f| f.seq == prev_last_seq)
-                                    {
-                                        prev_frame.record_hash == expected_prev_head
-                                    } else if let Some(first_tail) = frames.first() {
-                                        first_tail.seq != prev_total_frames
-                                            || first_tail.prev_hash == expected_prev_head
-                                    } else {
-                                        false
-                                    };
-                                    if !history_ok {
-                                        tamper_detected = Some(
-                                            "audit log history rewritten during live stream"
-                                                .to_string(),
-                                        );
-                                    }
-                                }
-                            }
-
-                            last_wal_stamp = Some(stamp);
-                            if let Some(ref msg) = tamper_detected {
+                Err(err) if is_transient_win_io_error(&err) => {
+                    let started = *transient_lock_since.get_or_insert_with(Instant::now);
+                    let retry_delay =
+                        Duration::from_millis(250 + u64::from(OsRng.next_u32() % 250));
+                    next_wal_retry_at = Some(Instant::now() + retry_delay);
+                    if started.elapsed() > TRANSIENT_WIN_LOCK_ESCALATE_AFTER {
+                        let msg = format!(
+                            "persistent audit WAL lock error for >{}s: {err}",
+                            TRANSIENT_WIN_LOCK_ESCALATE_AFTER.as_secs()
+                        );
+                        cached_wal = wal_summary_from_error(log_path, tainted, msg.clone(), false);
+                        tamper_detected = Some(msg);
+                    } else if tainted && !cached_wal.frozen {
+                        cached_wal.frozen = true;
+                    }
+                }
+                Err(err) => {
+                    transient_lock_since = None;
+                    last_wal_stamp = None;
+                    last_wal_racy = false;
+                    let msg = err.to_string();
+                    cached_wal = wal_summary_from_error(log_path, tainted, msg.clone(), false);
+                    tamper_detected = Some(msg);
+                }
+                Ok(meta) => {
+                    let stamp = (meta.len(), meta.modified().ok());
+                    if last_wal_stamp != Some(stamp) || last_wal_racy {
+                        match rt.wal_cache.verify_tail(
+                            log_path,
+                            stamp,
+                            prev_checkpoint,
+                            &rt.shutdown,
+                        ) {
+                            Ok(VerifiedWalTail { report, .. }) if !report.valid => {
+                                transient_lock_since = None;
+                                last_wal_stamp = Some(stamp);
+                                last_wal_racy = false;
+                                let msg =
+                                    "audit WAL verification reported invalid state".to_string();
                                 cached_wal = wal_summary_from_error(
                                     log_path,
                                     tainted,
                                     msg.clone(),
                                     report.frozen,
                                 );
-                            } else {
-                                last_tamper_error = None;
-                                prev_total_frames = actual_len;
-                                prev_head_hash = frames.last().map(|f| f.record_hash);
-                                cached_wal =
-                                    wal_summary_from_verified(log_path, tainted, &report, &frames);
+                                tamper_detected = Some(msg);
+                            }
+                            Ok(VerifiedWalTail {
+                                report,
+                                frames,
+                                racy: is_racy,
+                            }) => {
+                                transient_lock_since = None;
+                                let actual_len = report.total_frames;
+                                if actual_len < prev_total_frames {
+                                    tamper_detected = Some(format!(
+                                        "audit log truncated from {prev_total_frames} to {actual_len} frames"
+                                    ));
+                                }
 
-                                if !initial_wal_sent {
-                                    for frame in &frames {
-                                        let ev = frame_to_console_event(frame);
-                                        let val = serde_json::to_value(&ev).unwrap_or_default();
-                                        if write_sse_event(tcp, "wal", Some(frame.seq), &val)
-                                            .is_err()
-                                        {
-                                            return;
-                                        }
-                                        last_emitted_seq = Some(frame.seq);
-                                    }
-                                    initial_wal_sent = true;
+                                last_wal_stamp = Some(stamp);
+                                last_wal_racy = is_racy;
+                                if let Some(ref msg) = tamper_detected {
+                                    cached_wal = wal_summary_from_error(
+                                        log_path,
+                                        tainted,
+                                        msg.clone(),
+                                        report.frozen,
+                                    );
                                 } else {
-                                    for frame in &frames {
-                                        if last_emitted_seq.is_none_or(|last| frame.seq > last) {
+                                    last_tamper_error = None;
+                                    prev_total_frames = actual_len;
+                                    prev_checkpoint = frames.last().map(|f| (f.seq, f.record_hash));
+                                    cached_wal = wal_summary_from_verified(
+                                        log_path, tainted, &report, &frames,
+                                    );
+
+                                    if !initial_wal_sent {
+                                        for frame in &frames {
                                             let ev = frame_to_console_event(frame);
                                             let val = serde_json::to_value(&ev).unwrap_or_default();
                                             if write_sse_event(tcp, "wal", Some(frame.seq), &val)
@@ -2125,26 +2802,72 @@ fn handle_sse_events(tcp: &mut TcpStream, rt: &ConsoleRuntime) {
                                             }
                                             last_emitted_seq = Some(frame.seq);
                                         }
+                                        initial_wal_sent = true;
+                                    } else {
+                                        for frame in &frames {
+                                            if last_emitted_seq.is_none_or(|last| frame.seq > last)
+                                            {
+                                                let ev = frame_to_console_event(frame);
+                                                let val =
+                                                    serde_json::to_value(&ev).unwrap_or_default();
+                                                if write_sse_event(
+                                                    tcp,
+                                                    "wal",
+                                                    Some(frame.seq),
+                                                    &val,
+                                                )
+                                                .is_err()
+                                                {
+                                                    return;
+                                                }
+                                                last_emitted_seq = Some(frame.seq);
+                                            }
+                                        }
                                     }
                                 }
                             }
-                        }
-                        Err(err) => {
-                            if !is_transient_win_lock_error(&err) {
-                                last_wal_stamp = Some(stamp);
+                            Err(err) if is_transient_win_lock_error(&err) => {
+                                let started =
+                                    *transient_lock_since.get_or_insert_with(Instant::now);
+                                let retry_delay =
+                                    Duration::from_millis(250 + u64::from(OsRng.next_u32() % 250));
+                                next_wal_retry_at = Some(Instant::now() + retry_delay);
+                                if started.elapsed() > TRANSIENT_WIN_LOCK_ESCALATE_AFTER {
+                                    let msg = format!(
+                                        "persistent audit WAL lock error for >{}s: {err}",
+                                        TRANSIENT_WIN_LOCK_ESCALATE_AFTER.as_secs()
+                                    );
+                                    cached_wal = wal_summary_from_error(
+                                        log_path,
+                                        tainted,
+                                        msg.clone(),
+                                        false,
+                                    );
+                                    tamper_detected = Some(msg);
+                                } else if tainted && !cached_wal.frozen {
+                                    cached_wal.frozen = true;
+                                }
                             }
-                            let msg = err.to_string();
-                            cached_wal = wal_summary_from_error(
-                                log_path,
-                                tainted,
-                                msg.clone(),
-                                matches!(err, LogError::PanicFrozen(_)),
-                            );
-                            tamper_detected = Some(msg);
+                            Err(err) => {
+                                transient_lock_since = None;
+                                last_wal_stamp = Some(stamp);
+                                last_wal_racy = false;
+                                let msg = err.to_string();
+                                cached_wal = wal_summary_from_error(
+                                    log_path,
+                                    tainted,
+                                    msg.clone(),
+                                    matches!(err, LogError::PanicFrozen(_)),
+                                );
+                                tamper_detected = Some(msg);
+                            }
+                        }
+                    } else {
+                        transient_lock_since = None;
+                        if tainted && !cached_wal.frozen {
+                            cached_wal.frozen = true;
                         }
                     }
-                } else if tainted && !cached_wal.frozen {
-                    cached_wal.frozen = true;
                 }
             }
         }
@@ -2164,7 +2887,7 @@ fn handle_sse_events(tcp: &mut TcpStream, rt: &ConsoleRuntime) {
         }
 
         if last_snapshot_at.elapsed() >= snapshot_interval {
-            let snap = collect_console_snapshot_with_wal(&rt.config, cached_wal.clone());
+            let snap = collect_console_snapshot_with_wal_cached(rt, cached_wal.clone());
             let val = serde_json::to_value(&snap).unwrap_or_default();
             if write_sse_event(tcp, "snapshot", None, &val).is_err() {
                 return;
@@ -2210,17 +2933,22 @@ fn enforce_post_security(
     Ok(())
 }
 
-fn handle_tcp_connection(mut tcp: TcpStream, rt: &ConsoleRuntime) {
+fn handle_tcp_connection(mut tcp: TcpStream, rt: &ConsoleRuntime, emergency_only: bool) {
     if tcp.set_nonblocking(false).is_err() {
         return;
     }
-    let _ = tcp.set_read_timeout(Some(IO_TIMEOUT));
-    let _ = tcp.set_write_timeout(Some(IO_TIMEOUT));
+    let io_timeout = if emergency_only {
+        EMERGENCY_IO_TIMEOUT
+    } else {
+        IO_TIMEOUT
+    };
+    let _ = tcp.set_read_timeout(Some(io_timeout.min(READ_POLL_SLICE)));
+    let _ = tcp.set_write_timeout(Some(io_timeout));
 
-    let deadline = Instant::now() + IO_TIMEOUT;
-    let req = match read_http_request(&mut tcp, deadline) {
+    let deadline = Instant::now() + io_timeout;
+    let req = match read_http_request_with_shutdown(&mut tcp, deadline, &rt.shutdown) {
         Ok(r) => r,
-        Err(HttpReadError::Eof) | Err(HttpReadError::Io) => return,
+        Err(HttpReadError::Eof) | Err(HttpReadError::Shutdown) | Err(HttpReadError::Io) => return,
         Err(HttpReadError::RequestTimeout) => {
             let _ = tcp.set_write_timeout(Some(Duration::from_secs(2)));
             let _ = write_json_error(
@@ -2267,6 +2995,22 @@ fn handle_tcp_connection(mut tcp: TcpStream, rt: &ConsoleRuntime) {
         return;
     }
 
+    if emergency_only
+        && !matches!(
+            (req.method.as_str(), req.path.as_str()),
+            ("POST", "/api/panic") | ("GET", "/api/health")
+        )
+    {
+        let _ = write_json_error(
+            &mut tcp,
+            503,
+            "Service Unavailable",
+            "console general connection slots saturated; emergency slots only accept POST /api/panic and GET /api/health",
+        );
+        let _ = tcp.shutdown(std::net::Shutdown::Write);
+        return;
+    }
+
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") => {
             let _ = write_http_response(
@@ -2296,7 +3040,7 @@ fn handle_tcp_connection(mut tcp: TcpStream, rt: &ConsoleRuntime) {
                     "missing or invalid Bearer authorization token",
                 );
             } else {
-                let snap = collect_console_snapshot(&rt.config);
+                let snap = collect_console_snapshot_cached(rt);
                 let _ = write_json_response(&mut tcp, 200, "OK", &snap);
             }
         }
@@ -2336,24 +3080,10 @@ fn handle_tcp_connection(mut tcp: TcpStream, rt: &ConsoleRuntime) {
             } else {
                 match SiemExportFormat::parse_query(req.query.as_deref()) {
                     Ok(fmt) => {
-                        let oversized_wal = match std::fs::metadata(&rt.config.log_path) {
-                            Ok(meta) if meta.len() > MAX_CONSOLE_EXPORT_WAL_BYTES => {
-                                Some(meta.len())
-                            }
-                            _ => None,
-                        };
-                        if let Some(wal_bytes) = oversized_wal {
-                            let _ = write_json_error(
-                                &mut tcp,
-                                413,
-                                "Payload Too Large",
-                                &format!(
-                                    "audit WAL size ({wal_bytes} bytes) exceeds console export limit of {MAX_CONSOLE_EXPORT_WAL_BYTES} bytes; use CLI `wardline audit export --log {} --format ...` for large logs",
-                                    rt.config.log_path.display()
-                                ),
-                            );
-                        } else {
-                            match load_verified_wal_frames(&rt.config.log_path) {
+                        if let Some(_export_guard) =
+                            try_acquire_conn_slot(&rt.active_exports, MAX_CONCURRENT_EXPORTS)
+                        {
+                            match load_verified_wal_frames_for_export(&rt.config.log_path) {
                                 Ok(frames) => match fmt.format_frames(&frames) {
                                     Ok(exported) => {
                                         let disposition =
@@ -2376,7 +3106,18 @@ fn handle_tcp_connection(mut tcp: TcpStream, rt: &ConsoleRuntime) {
                                         );
                                     }
                                 },
-                                Err(tamper_err) => {
+                                Err(ExportWalError::Oversized(wal_bytes)) => {
+                                    let _ = write_json_error(
+                                        &mut tcp,
+                                        413,
+                                        "Payload Too Large",
+                                        &format!(
+                                            "audit WAL size ({wal_bytes} bytes) exceeds console export limit of {MAX_CONSOLE_EXPORT_WAL_BYTES} bytes; use CLI `wardline audit export --log {} --format ...` for large logs",
+                                            rt.config.log_path.display()
+                                        ),
+                                    );
+                                }
+                                Err(ExportWalError::Tamper(tamper_err)) => {
                                     let _ = write_json_response(
                                         &mut tcp,
                                         409,
@@ -2391,6 +3132,13 @@ fn handle_tcp_connection(mut tcp: TcpStream, rt: &ConsoleRuntime) {
                                     );
                                 }
                             }
+                        } else {
+                            let _ = write_json_error(
+                                &mut tcp,
+                                503,
+                                "Service Unavailable",
+                                "too many concurrent SIEM audit exports",
+                            );
                         }
                     }
                     Err(err_msg) => {
@@ -2415,6 +3163,7 @@ fn handle_tcp_connection(mut tcp: TcpStream, rt: &ConsoleRuntime) {
                             };
                             match send_guard_ipc(&rt.config, guard_req) {
                                 Ok(resp) => {
+                                    rt.snapshot_cache.invalidate();
                                     let _ = write_guard_response(&mut tcp, &resp);
                                 }
                                 Err(err) => {
@@ -2453,6 +3202,7 @@ fn handle_tcp_connection(mut tcp: TcpStream, rt: &ConsoleRuntime) {
                         };
                         match send_guard_ipc(&rt.config, guard_req) {
                             Ok(resp) => {
+                                rt.snapshot_cache.invalidate();
                                 let _ = write_guard_response(&mut tcp, &resp);
                             }
                             Err(err) => {
@@ -2493,6 +3243,7 @@ fn handle_tcp_connection(mut tcp: TcpStream, rt: &ConsoleRuntime) {
                         };
                         match send_guard_ipc(&rt.config, guard_req) {
                             Ok(resp) => {
+                                rt.snapshot_cache.invalidate();
                                 let _ = write_guard_response(&mut tcp, &resp);
                             }
                             Err(err) => {
@@ -2523,6 +3274,7 @@ fn handle_tcp_connection(mut tcp: TcpStream, rt: &ConsoleRuntime) {
                 let guard_req = GuardRequest::EscrowRollback { cert_chain: None };
                 match send_guard_ipc(&rt.config, guard_req) {
                     Ok(resp) => {
+                        rt.snapshot_cache.invalidate();
                         let _ = write_guard_response(&mut tcp, &resp);
                     }
                     Err(err) => {
@@ -2549,6 +3301,8 @@ fn handle_tcp_connection(mut tcp: TcpStream, rt: &ConsoleRuntime) {
                     Ok(body) => {
                         match execute_panic_freeze(&rt.config.log_path, body.reason.as_deref()) {
                             Ok(result) => {
+                                rt.snapshot_cache.invalidate();
+                                rt.wal_cache.invalidate();
                                 let _ = write_json_response(&mut tcp, 200, "OK", &result);
                             }
                             Err(err) => {
@@ -4289,5 +5043,454 @@ mod tests {
 
         handle.shutdown();
         handle.join();
+    }
+
+    #[test]
+    fn i4_con1_post_panic_and_health_succeed_when_all_32_general_slots_saturated() {
+        let dir = TempDirGuard::new("i4_con1_emergency");
+        let log_path = dir.path().join("audit.wlog");
+        seed_wal(&log_path);
+
+        let cfg = base_test_config(dir.path(), log_path.clone());
+        let handle = start_console_server(cfg).expect("start console");
+        let addr = handle.bind_addr();
+        let port = addr.port();
+        let token = handle.auth_token().to_string();
+
+        // Occupy all 32 general connection slots with incomplete HTTP request heads.
+        let mut parked_sockets = Vec::with_capacity(MAX_CONCURRENT_CONNS);
+        let partial_req = format!("GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n");
+        for _ in 0..MAX_CONCURRENT_CONNS {
+            let mut s = TcpStream::connect(addr).expect("connect general slot");
+            s.set_write_timeout(Some(Duration::from_secs(2)))
+                .expect("set write timeout");
+            s.write_all(partial_req.as_bytes())
+                .expect("write partial request");
+            s.flush().expect("flush partial request");
+            parked_sockets.push(s);
+        }
+
+        // Wait until all 32 general slots are actively held and a non-emergency GET /api/snapshot
+        // hits the emergency-only slot gate and returns 503 Service Unavailable.
+        let snap_req = format!(
+            "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+        );
+        let wait_deadline = Instant::now() + Duration::from_secs(4);
+        let mut saw_503 = false;
+        while Instant::now() < wait_deadline {
+            let (st, _, _) = parse_http_response(&send_raw_http(addr, &snap_req));
+            if st == 503 {
+                saw_503 = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            saw_503,
+            "expected GET /api/snapshot to receive 503 once all 32 general slots are saturated"
+        );
+
+        // Emergency slot MUST still serve GET /api/health immediately.
+        let (st_health, _, _) = parse_http_response(&send_raw_http(
+            addr,
+            &format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        ));
+        assert_eq!(
+            st_health, 200,
+            "GET /api/health must succeed via emergency slots when all 32 general slots are full"
+        );
+
+        // Emergency slot MUST still serve authenticated POST /api/panic immediately.
+        let panic_body = r#"{"reason":"emergency panic under full slot saturation"}"#;
+        let panic_req = format!(
+            "POST /api/panic HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nOrigin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{panic_body}",
+            panic_body.len()
+        );
+        let (st_panic, _, resp_panic) = parse_http_response(&send_raw_http(addr, &panic_req));
+        assert_eq!(
+            st_panic, 200,
+            "POST /api/panic must succeed even when all 32 general slots are occupied: {resp_panic}"
+        );
+        let panic_json: Value = serde_json::from_str(&resp_panic).expect("parse panic JSON");
+        assert_eq!(panic_json["panic_frozen"], true);
+        assert!(is_tainted_marker_present(&log_path));
+
+        // Verify I4-CON-5: shutdown + join drains all 32 parked readers promptly via 250ms read slices
+        // even while client sockets remain open.
+        let stop_started = Instant::now();
+        handle.shutdown();
+        handle.join();
+        assert!(
+            stop_started.elapsed() < Duration::from_secs(4),
+            "ConsoleHandle::join took too long to drain parked connections: {:?}",
+            stop_started.elapsed()
+        );
+        drop(parked_sockets);
+    }
+
+    #[test]
+    fn i4_con1_snapshot_cache_coalesces_and_invalidates_on_mutation() {
+        use wardline_core::ProvenanceLabel;
+
+        let dir = TempDirGuard::new("i4_con1_snap_cache");
+        let log_path = dir.path().join("audit.wlog");
+        seed_wal(&log_path);
+
+        let pipe_name = format!("mock://wardline_snap_cache_{}", Uuid::new_v4());
+        let snapshot_calls = Arc::new(AtomicUsize::new(0));
+        let snapshot_calls_srv = Arc::clone(&snapshot_calls);
+        let trusted_prov = ProvenanceLabel::new_trusted();
+        let trusted_digest = trusted_prov.digest_hex();
+        let snap_payload = json!({
+            "distro": "win-x64",
+            "policy_name": "cache-test",
+            "session_phase": SessionPhase::Run,
+            "provenance": &trusted_prov,
+            "provenance_digest_hex": trusted_digest,
+            "active_handles": 0,
+            "escrow_active": false,
+            "escrow_tx_id": Value::Null,
+            "escrow_diff": Value::Null,
+            "pending_approvals": [],
+            "revoked_cert_count": 0,
+            "revoked_prefix_count": 0,
+            "panic_frozen": false,
+            "subagents": [],
+            "behavioral_status": Value::Null,
+        });
+
+        let _mock_pipe = MockPipeGuard::register(pipe_name.clone(), move |req| match req {
+            GuardRequest::ConsoleSnapshot { .. } => {
+                snapshot_calls_srv.fetch_add(1, Ordering::SeqCst);
+                Ok(GuardResponse::Ok {
+                    payload: snap_payload.clone(),
+                })
+            }
+            GuardRequest::CertRevokeList { .. } => Ok(GuardResponse::Ok {
+                payload: json!({
+                    "revoked_certs": [],
+                    "revoked_prefixes": [],
+                }),
+            }),
+            GuardRequest::SubagentRevoke { .. } => Ok(GuardResponse::Ok {
+                payload: json!({
+                    "root_agent_id": "sub-1",
+                    "revoked_agent_ids": ["sub-1"],
+                    "rolled_back_escrows": 0,
+                    "purged_handles": 0,
+                }),
+            }),
+            other => Err(anyhow::anyhow!("unexpected request: {other:?}")),
+        });
+
+        let mut cfg = base_test_config(dir.path(), log_path);
+        cfg.pipe_name = pipe_name;
+        let handle = start_console_server(cfg).expect("start console");
+        let addr = handle.bind_addr();
+        let port = addr.port();
+        let token = handle.auth_token().to_string();
+
+        let snap_req = format!(
+            "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+        );
+        let t0 = Instant::now();
+        let (st1, _, _) = parse_http_response(&send_raw_http(addr, &snap_req));
+        let (st2, _, _) = parse_http_response(&send_raw_http(addr, &snap_req));
+        let elapsed = t0.elapsed();
+        assert_eq!(st1, 200);
+        assert_eq!(st2, 200);
+        let calls_before_mutate = snapshot_calls.load(Ordering::SeqCst);
+        if elapsed < Duration::from_millis(400) {
+            assert_eq!(
+                calls_before_mutate, 1,
+                "second /api/snapshot within cache TTL must reuse cached guard snapshot"
+            );
+        }
+
+        // Mutating operator POST must immediately invalidate snapshot cache.
+        let revoke_body = r#"{"agent_id":"sub-1","reason":"cache invalidation check"}"#;
+        let revoke_req = format!(
+            "POST /api/subagents/revoke HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nOrigin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{revoke_body}",
+            revoke_body.len()
+        );
+        let (st_rev, _, _) = parse_http_response(&send_raw_http(addr, &revoke_req));
+        assert_eq!(st_rev, 200);
+
+        let (st3, _, _) = parse_http_response(&send_raw_http(addr, &snap_req));
+        assert_eq!(st3, 200);
+        assert_eq!(
+            snapshot_calls.load(Ordering::SeqCst),
+            calls_before_mutate + 1,
+            "mutating operator route must invalidate cached guard snapshot"
+        );
+
+        handle.shutdown();
+        handle.join();
+    }
+
+    #[test]
+    fn i5_f6_bare_lf_bare_cr_and_smuggled_headers_rejected() {
+        struct SliceDeadlineReader<'a>(io::Cursor<&'a [u8]>);
+
+        impl Read for SliceDeadlineReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.0.read(buf)
+            }
+        }
+
+        impl DeadlineRead for SliceDeadlineReader<'_> {
+            fn set_read_deadline_timeout(&mut self, _timeout: Duration) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let malformed_cases: &[(&str, &[u8])] = &[
+            (
+                "bare LF in request line",
+                b"GET /api/health HTTP/1.1\nHost: 127.0.0.1:8789\r\n\r\n",
+            ),
+            (
+                "bare LF between headers",
+                b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:8789\nX-Smuggle: 1\r\n\r\n",
+            ),
+            (
+                "bare CR inside header",
+                b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:8789\rX-Smuggle: 1\r\n\r\n",
+            ),
+            (
+                "embedded LF-LF request smuggling before CRLF-CRLF",
+                b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:8789\n\nPOST /api/panic HTTP/1.1\r\nHost: 127.0.0.1:8789\r\n\r\n",
+            ),
+            (
+                "bare LF inside chunked size line",
+                b"POST /api/panic HTTP/1.1\r\nHost: 127.0.0.1:8789\r\nTransfer-Encoding: chunked\r\n\r\n1\n;ext\r\na\r\n0\r\n\r\n",
+            ),
+        ];
+
+        for (label, raw) in malformed_cases {
+            let mut reader = SliceDeadlineReader(io::Cursor::new(*raw));
+            let res = read_http_request(&mut reader, deadline);
+            assert!(
+                matches!(res, Err(HttpReadError::BadRequest(_))),
+                "case '{label}' must be rejected as BadRequest"
+            );
+        }
+
+        // Oversized chunk header line (> MAX_CHUNK_LINE_BYTES) is rejected cleanly.
+        let mut oversized_chunk = b"POST /api/panic HTTP/1.1\r\nHost: 127.0.0.1:8789\r\nTransfer-Encoding: chunked\r\n\r\n1;".to_vec();
+        oversized_chunk.resize(oversized_chunk.len() + MAX_CHUNK_LINE_BYTES + 16, b'x');
+        oversized_chunk.extend_from_slice(b"\r\na\r\n0\r\n\r\n");
+        let mut reader = SliceDeadlineReader(io::Cursor::new(&oversized_chunk));
+        assert!(matches!(
+            read_http_request(&mut reader, deadline),
+            Err(HttpReadError::BadRequest(_))
+        ));
+
+        // Valid CRLF request parses cleanly.
+        let valid = b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:8789\r\n\r\n";
+        let mut valid_reader = SliceDeadlineReader(io::Cursor::new(valid));
+        let parsed =
+            read_http_request(&mut valid_reader, deadline).expect("valid CRLF request must parse");
+        assert_eq!(parsed.method, "GET");
+        assert_eq!(parsed.path, "/api/health");
+
+        // End-to-end live server rejects bare-LF smuggling with 400 Bad Request.
+        let dir = TempDirGuard::new("i5_f6_live");
+        let cfg = base_test_config(dir.path(), dir.path().join("audit.wlog"));
+        let handle = start_console_server(cfg).expect("start console");
+        let addr = handle.bind_addr();
+        let port = addr.port();
+        let (st_smuggle, _, _) = parse_http_response(&send_raw_http(
+            addr,
+            &format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\nX-Smuggle: 1\r\n\r\n"),
+        ));
+        assert_eq!(st_smuggle, 400);
+
+        handle.shutdown();
+        handle.join();
+    }
+
+    #[test]
+    fn i4_con3_live_sse_detects_history_rewrite_with_over_60_forged_frames() {
+        let dir = TempDirGuard::new("i4_con3_rewrite");
+        let log_path = dir.path().join("audit.wlog");
+
+        // Seed initial valid WAL with 5 frames (seq 0..=4).
+        {
+            let writer = WalWriter::new(&log_path, None, 1).expect("create initial WalWriter");
+            for i in 0..5u64 {
+                writer
+                    .append(
+                        1_700_000_000_000 + i * 10,
+                        AuditEvent::PolicyDecision {
+                            action: format!("exec:orig-{i}"),
+                            decision: "allow".into(),
+                            reason: "original".into(),
+                            rule_id: Some("exec.orig".into()),
+                            cert_id: None,
+                        },
+                    )
+                    .expect("append initial frame");
+            }
+        }
+
+        let cfg = base_test_config(dir.path(), log_path.clone());
+        let handle = start_console_server(cfg).expect("start console");
+        let addr = handle.bind_addr();
+        let port = addr.port();
+        let token = handle.auth_token().to_string();
+
+        let mut stream = TcpStream::connect(addr).expect("connect live SSE");
+        stream
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .expect("set SSE read timeout");
+        let req = format!(
+            "GET /api/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).expect("write SSE request");
+        stream.flush().expect("flush SSE request");
+
+        // Wait until SSE has delivered initial frames up through seq 4 (checkpoint locked).
+        let mut received = String::new();
+        let mut chunk = [0u8; 4096];
+        let init_deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < init_deadline {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    received.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                    if received.contains("exec:orig-4") {
+                        break;
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(
+            received.contains("exec:orig-4"),
+            "expected initial SSE wal frames through seq 4, got: {received}"
+        );
+
+        // Replace WAL with 65 newly forged valid frames (> MAX_RECENT_EVENTS=50, so seq 4
+        // falls completely outside the 50-frame tail window [15..=64]).
+        let forged_path = dir.path().join("forged.wlog");
+        {
+            let forged_writer =
+                WalWriter::new(&forged_path, None, 1).expect("create forged WalWriter");
+            for i in 0..65u64 {
+                forged_writer
+                    .append(
+                        1_700_000_100_000 + i * 10,
+                        AuditEvent::PolicyDecision {
+                            action: format!("exec:forged-{i}"),
+                            decision: "allow".into(),
+                            reason: "forged history".into(),
+                            rule_id: Some("exec.forged".into()),
+                            cert_id: None,
+                        },
+                    )
+                    .expect("append forged frame");
+            }
+        }
+        let forged_bytes = std::fs::read(&forged_path).expect("read forged WAL bytes");
+        let mut replaced = false;
+        for _ in 0..20 {
+            if std::fs::write(&log_path, &forged_bytes).is_ok() {
+                replaced = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(replaced, "failed replacing WAL with forged history");
+
+        // Same live SSE connection MUST detect the rewritten checkpoint at seq 4 and emit event: tamper.
+        let mut after_rewrite = String::new();
+        let tamper_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < tamper_deadline {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    after_rewrite.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                    if after_rewrite.contains("event: tamper") {
+                        break;
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => break,
+            }
+        }
+        drop(stream);
+
+        assert!(
+            after_rewrite.contains("event: tamper"),
+            "expected event: tamper on >60-frame history rewrite, got: {after_rewrite}"
+        );
+
+        handle.shutdown();
+        handle.join();
+    }
+
+    #[test]
+    fn i4_con4_export_concurrency_cap_and_symlink_rejection() {
+        let active_exports = Arc::new(AtomicUsize::new(0));
+        let g1 = try_acquire_conn_slot(&active_exports, MAX_CONCURRENT_EXPORTS)
+            .expect("first export slot");
+        let g2 = try_acquire_conn_slot(&active_exports, MAX_CONCURRENT_EXPORTS)
+            .expect("second export slot");
+        assert!(
+            try_acquire_conn_slot(&active_exports, MAX_CONCURRENT_EXPORTS).is_none(),
+            "third concurrent export must be rejected"
+        );
+        drop(g1);
+        let g3 = try_acquire_conn_slot(&active_exports, MAX_CONCURRENT_EXPORTS)
+            .expect("slot released after drop");
+        drop(g2);
+        drop(g3);
+        assert_eq!(active_exports.load(Ordering::Acquire), 0);
+
+        #[cfg(unix)]
+        {
+            let dir = TempDirGuard::new("i4_con4_symlink");
+            let real_wal = dir.path().join("real.wlog");
+            seed_wal(&real_wal);
+            let sym_wal = dir.path().join("sym.wlog");
+            std::os::unix::fs::symlink(&real_wal, &sym_wal).expect("create symlink WAL");
+
+            let cfg = base_test_config(dir.path(), sym_wal);
+            let handle = start_console_server(cfg).expect("start console");
+            let addr = handle.bind_addr();
+            let port = addr.port();
+            let token = handle.auth_token().to_string();
+
+            let (st, _, body) = parse_http_response(&send_raw_http(
+                addr,
+                &format!(
+                    "GET /api/export?format=cef HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+                ),
+            ));
+            assert_eq!(
+                st, 409,
+                "symlink WAL export must fail closed with 409 Conflict: {body}"
+            );
+
+            handle.shutdown();
+            handle.join();
+        }
     }
 }

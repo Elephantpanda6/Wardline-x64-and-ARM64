@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use redb::{Database, ReadableTable, TableDefinition};
@@ -110,10 +111,17 @@ impl RevocationList {
 
 pub struct CrlStore {
     path: PathBuf,
+    io_lock: Mutex<()>,
 }
 
 impl CrlStore {
-    fn open_db(&self) -> Result<Database, CertError> {
+    fn lock_io(&self) -> Result<MutexGuard<'_, ()>, CertError> {
+        self.io_lock
+            .lock()
+            .map_err(|_| CertError::Storage("CRL store io_lock poisoned".into()))
+    }
+
+    fn open_db(&self, _io_guard: &MutexGuard<'_, ()>) -> Result<Database, CertError> {
         crate::reject_non_regular_existing_path(&self.path, "CRL database")?;
         for attempt in 0..25 {
             match Database::create(&self.path) {
@@ -136,22 +144,26 @@ impl CrlStore {
         }
         let store = Self {
             path: path.to_path_buf(),
+            io_lock: Mutex::new(()),
         };
-        let db = store.open_db()?;
-        let tx = db
-            .begin_write()
-            .map_err(|e| CertError::Storage(e.to_string()))?;
         {
-            let _ = tx
-                .open_table(REVOKED_CERTS_TABLE)
+            let io_guard = store.lock_io()?;
+            let db = store.open_db(&io_guard)?;
+            let tx = db
+                .begin_write()
                 .map_err(|e| CertError::Storage(e.to_string()))?;
-            let _ = tx
-                .open_table(REVOKED_PREFIXES_TABLE)
-                .map_err(|e| CertError::Storage(e.to_string()))?;
+            {
+                let _ = tx
+                    .open_table(REVOKED_CERTS_TABLE)
+                    .map_err(|e| CertError::Storage(e.to_string()))?;
+                let _ = tx
+                    .open_table(REVOKED_PREFIXES_TABLE)
+                    .map_err(|e| CertError::Storage(e.to_string()))?;
+            }
+            tx.commit().map_err(|e| CertError::Storage(e.to_string()))?;
+            drop(db);
+            protect_path_owner_only(path).map_err(|e| CertError::Storage(e.to_string()))?;
         }
-        tx.commit().map_err(|e| CertError::Storage(e.to_string()))?;
-        drop(db);
-        protect_path_owner_only(path).map_err(|e| CertError::Storage(e.to_string()))?;
         Ok(store)
     }
 
@@ -170,7 +182,8 @@ impl CrlStore {
         ciborium::into_writer(&entry, &mut encoded)
             .map_err(|e| CertError::Encoding(e.to_string()))?;
 
-        let db = self.open_db()?;
+        let io_guard = self.lock_io()?;
+        let db = self.open_db(&io_guard)?;
         let tx = db
             .begin_write()
             .map_err(|e| CertError::Storage(e.to_string()))?;
@@ -186,7 +199,8 @@ impl CrlStore {
     }
 
     pub fn is_revoked(&self, cert_id: Uuid) -> Result<bool, CertError> {
-        let db = self.open_db()?;
+        let io_guard = self.lock_io()?;
+        let db = self.open_db(&io_guard)?;
         let tx = db
             .begin_read()
             .map_err(|e| CertError::Storage(e.to_string()))?;
@@ -200,7 +214,8 @@ impl CrlStore {
     }
 
     pub fn list_revoked(&self) -> Result<Vec<CrlEntry>, CertError> {
-        let db = self.open_db()?;
+        let io_guard = self.lock_io()?;
+        let db = self.open_db(&io_guard)?;
         let tx = db
             .begin_read()
             .map_err(|e| CertError::Storage(e.to_string()))?;
@@ -235,7 +250,8 @@ impl CrlStore {
         ciborium::into_writer(&entry, &mut encoded)
             .map_err(|e| CertError::Encoding(e.to_string()))?;
 
-        let db = self.open_db()?;
+        let io_guard = self.lock_io()?;
+        let db = self.open_db(&io_guard)?;
         let tx = db
             .begin_write()
             .map_err(|e| CertError::Storage(e.to_string()))?;
@@ -255,7 +271,8 @@ impl CrlStore {
         if normalized_subject.is_empty() {
             return Ok(false);
         }
-        let db = self.open_db()?;
+        let io_guard = self.lock_io()?;
+        let db = self.open_db(&io_guard)?;
         let tx = db
             .begin_read()
             .map_err(|e| CertError::Storage(e.to_string()))?;
@@ -277,7 +294,8 @@ impl CrlStore {
         if nodes.is_empty() {
             return Ok(None);
         }
-        let db = self.open_db()?;
+        let io_guard = self.lock_io()?;
+        let db = self.open_db(&io_guard)?;
         let tx = db
             .begin_read()
             .map_err(|e| CertError::Storage(e.to_string()))?;
@@ -318,7 +336,8 @@ impl CrlStore {
     }
 
     pub fn list_revoked_prefixes(&self) -> Result<Vec<PrefixRevocationEntry>, CertError> {
-        let db = self.open_db()?;
+        let io_guard = self.lock_io()?;
+        let db = self.open_db(&io_guard)?;
         let tx = db
             .begin_read()
             .map_err(|e| CertError::Storage(e.to_string()))?;
@@ -585,5 +604,55 @@ mod tests {
 
         let _ = std::fs::remove_file(crl_path);
         let _ = std::fs::remove_file(rev_path);
+    }
+
+    #[test]
+    fn concurrent_16_threads_serialize_cleanly_without_database_already_open() {
+        use std::sync::{Arc, Barrier};
+
+        let crl_path = unique_db("mt16_crl");
+        let store = Arc::new(CrlStore::open(&crl_path).expect("open crl store"));
+        let thread_count = 16usize;
+        let barrier = Arc::new(Barrier::new(thread_count));
+        let mut handles = Vec::with_capacity(thread_count);
+
+        for tid in 0..thread_count {
+            let s = Arc::clone(&store);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let id = Uuid::new_v4();
+                let prefix = format!("org/team-{tid}");
+                b.wait();
+                s.revoke(id, 2000 + tid as u64, "concurrent test")
+                    .expect("revoke");
+                assert!(s.is_revoked(id).expect("is_revoked"));
+                s.revoke_prefix(&prefix, 2100 + tid as u64, "prefix test")
+                    .expect("revoke_prefix");
+                assert!(s
+                    .is_subject_revoked(&format!("{prefix}/worker"))
+                    .expect("is_subject_revoked"));
+                assert_eq!(
+                    s.find_revoked_in_chain(&[(id, "org/clean")])
+                        .expect("find_revoked_in_chain"),
+                    Some(id)
+                );
+                let _ = s.list_revoked().expect("list_revoked");
+                let _ = s.list_revoked_prefixes().expect("list_revoked_prefixes");
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("crl worker thread panicked");
+        }
+
+        assert_eq!(
+            store.list_revoked().expect("final list").len(),
+            thread_count
+        );
+        assert_eq!(
+            store.list_revoked_prefixes().expect("final prefixes").len(),
+            thread_count
+        );
+        let _ = std::fs::remove_file(crl_path);
     }
 }

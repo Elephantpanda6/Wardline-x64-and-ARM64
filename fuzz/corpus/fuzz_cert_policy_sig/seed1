@@ -1,0 +1,5 @@
+version = 1
+name = "signed-policy-seed"
+[execution]
+isolation = "L1"
+working_dir = "."

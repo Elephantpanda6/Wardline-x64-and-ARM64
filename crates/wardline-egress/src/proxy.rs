@@ -35,6 +35,15 @@ const MAX_REQUEST_HEADER_BYTES: usize = 64 * 1024;
 const MAX_CONCURRENT_CONNECTIONS: usize = 64;
 const ACCEPT_POLL_MS: u64 = 10;
 const TUNNEL_POLL_MS: u64 = 100;
+const OVERLOAD_503_RESPONSE: &[u8] = concat!(
+    "HTTP/1.1 503 Service Unavailable\r\n",
+    "Content-Type: application/json\r\n",
+    "Content-Length: 84\r\n",
+    "Connection: close\r\n",
+    "\r\n",
+    r#"{"error":"proxy_overloaded","reason":"maximum concurrent proxy connections reached"}"#,
+)
+.as_bytes();
 
 /// Configuration for the transparent Wardline HTTP/HTTPS/SSE egress proxy.
 #[derive(Clone, Serialize, Deserialize)]
@@ -309,7 +318,6 @@ pub fn start_egress_proxy(
             while !loop_shutdown.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut stream, _peer)) => {
-                        let _ = stream.set_nonblocking(false);
                         let mut cur = loop_workers.load(Ordering::Acquire);
                         let reserved = loop {
                             if cur >= MAX_CONCURRENT_CONNECTIONS {
@@ -326,16 +334,17 @@ pub fn start_egress_proxy(
                             }
                         };
                         if !reserved {
-                            let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
-                            let _ = write_json_error(
-                                &mut stream,
-                                503,
-                                "proxy_overloaded",
-                                "maximum concurrent proxy connections reached",
-                                None,
-                            );
+                            // Keep socket non-blocking on all platforms (Linux accept() returns
+                            // blocking sockets) so a stalled peer can never block the accept loop.
+                            let _ = stream.set_nonblocking(true);
+                            #[allow(clippy::unused_io_amount)]
+                            let _ = stream.write(OVERLOAD_503_RESPONSE);
+                            drop(stream);
+                            ctx.stats.requests_total.fetch_add(1, Ordering::AcqRel);
+                            ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
                             continue;
                         }
+                        let _ = stream.set_nonblocking(false);
                         let guard = ActiveWorkerGuard(Arc::clone(&loop_workers));
                         let worker_ctx = Arc::clone(&ctx);
                         let spawn_res = thread::Builder::new()
@@ -345,6 +354,7 @@ pub fn start_egress_proxy(
                                 handle_client_connection(stream, worker_ctx);
                             });
                         if spawn_res.is_err() {
+                            ctx.stats.requests_total.fetch_add(1, Ordering::AcqRel);
                             ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
                         }
                     }
@@ -1477,31 +1487,29 @@ fn handle_http_forward(
         ctx.stats.secrets_injected.fetch_add(1, Ordering::AcqRel);
     }
 
-    let mut in_flight = InFlightBudgetGuard::new(
-        ctx.budgets.as_deref(),
-        &[
-            (opened.budget_key.as_str(), opened.host_max_bytes),
-            (GLOBAL_BUDGET_KEY, opened.global_max_bytes),
-        ],
-    );
+    let mut budget_candidates: Vec<(&str, Option<u64>)> = Vec::with_capacity(2);
+    budget_candidates.push((opened.budget_key.as_str(), opened.host_max_bytes));
+    if opened.global_max_bytes.is_some() {
+        budget_candidates.push((GLOBAL_BUDGET_KEY, opened.global_max_bytes));
+    }
+    let mut in_flight = InFlightBudgetGuard::new(ctx.budgets.as_deref(), &budget_candidates);
+
+    // Cap upstream socket read slices to 250ms before reading headers or body so `proxy.join()`
+    // drains cleanly within <500ms even if an upstream hangs mid-headers or mid-body.
+    opened
+        .stream
+        .set_read_timeout_cap(Some(Duration::from_millis(250)));
 
     let head = match read_response_head_streaming(
         &mut opened.stream,
         opened.live_cap,
         opened.deadline,
         &mut in_flight,
+        Some(&ctx.shutdown),
     ) {
         Ok(h) => h,
         Err(HeadReadFailure::BudgetTripped { total_read }) => {
-            let _ = egress_client.record_stream_bytes(
-                &opened.budget_key,
-                opened.host_max_bytes,
-                opened.global_max_bytes,
-                total_read,
-                true,
-                opened.live_cap,
-            );
-            in_flight.release_all();
+            let _ = in_flight.commit_and_release(total_read);
             ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
             let _ = write_json_error(
                 &mut client,
@@ -1513,18 +1521,11 @@ fn handle_http_forward(
             return;
         }
         Err(HeadReadFailure::Error { err, total_read }) => {
-            if total_read > 0 {
-                let _ = egress_client.record_stream_bytes(
-                    &opened.budget_key,
-                    opened.host_max_bytes,
-                    opened.global_max_bytes,
-                    total_read,
-                    false,
-                    opened.live_cap,
-                );
-            }
-            in_flight.release_all();
+            let _ = in_flight.commit_and_release(total_read);
             ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
+            if ctx.shutdown.load(Ordering::Acquire) {
+                return;
+            }
             let clean_reason =
                 scrub_error_reason(&err.to_string(), Some(&opened.scrub_secrets), None);
             let _ = write_json_error(&mut client, 502, "bad_gateway", &clean_reason, None);
@@ -1573,17 +1574,7 @@ fn handle_http_forward(
     let mut body_wire_read: u64 = head.initial_body.len() as u64;
 
     if !expect_body && !head.initial_body.is_empty() {
-        if total_read > 0 {
-            let _ = egress_client.record_stream_bytes(
-                &opened.budget_key,
-                opened.host_max_bytes,
-                opened.global_max_bytes,
-                total_read,
-                false,
-                opened.live_cap,
-            );
-        }
-        in_flight.release_all();
+        let _ = in_flight.commit_and_release(total_read);
         ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
         let _ = write_json_error(
             &mut client,
@@ -1597,17 +1588,7 @@ fn handle_http_forward(
 
     if is_sse_response && expect_body {
         if head.content_length.is_some_and(|cl| body_wire_read > cl) {
-            if total_read > 0 {
-                let _ = egress_client.record_stream_bytes(
-                    &opened.budget_key,
-                    opened.host_max_bytes,
-                    opened.global_max_bytes,
-                    total_read,
-                    false,
-                    opened.live_cap,
-                );
-            }
-            in_flight.release_all();
+            let _ = in_flight.commit_and_release(total_read);
             ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
             let _ = write_json_error(
                 &mut client,
@@ -1630,17 +1611,7 @@ fn handle_http_forward(
         }
         head_wire.push_str("Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
         if client.write_all(head_wire.as_bytes()).is_err() {
-            if total_read > 0 {
-                let _ = egress_client.record_stream_bytes(
-                    &opened.budget_key,
-                    opened.host_max_bytes,
-                    opened.global_max_bytes,
-                    total_read,
-                    false,
-                    opened.live_cap,
-                );
-            }
-            in_flight.release_all();
+            let _ = in_flight.commit_and_release(total_read);
             return;
         }
         let _ = client.flush();
@@ -1684,9 +1655,6 @@ fn handle_http_forward(
             }
         }
 
-        opened
-            .stream
-            .set_read_timeout_cap(Some(Duration::from_millis(250)));
         let mut scratch = Zeroizing::new([0u8; 4096]);
         while need_more {
             if ctx.shutdown.load(Ordering::Acquire) {
@@ -1767,17 +1735,8 @@ fn handle_http_forward(
         }
         scratch.zeroize();
 
-        let budget_ok = egress_client
-            .record_stream_bytes(
-                &opened.budget_key,
-                opened.host_max_bytes,
-                opened.global_max_bytes,
-                total_read,
-                budget_tripped,
-                opened.live_cap,
-            )
-            .is_ok();
-        in_flight.release_all();
+        let rec_res = in_flight.commit_and_release(total_read);
+        let budget_ok = !budget_tripped && rec_res.is_ok();
         let chunk_complete = match chunk_decoder {
             Some(ref dec) => dec.is_done(),
             None => true,
@@ -1817,17 +1776,7 @@ fn handle_http_forward(
 
     if expect_body {
         if head.content_length.is_some_and(|cl| body_wire_read > cl) {
-            if total_read > 0 {
-                let _ = egress_client.record_stream_bytes(
-                    &opened.budget_key,
-                    opened.host_max_bytes,
-                    opened.global_max_bytes,
-                    total_read,
-                    false,
-                    opened.live_cap,
-                );
-            }
-            in_flight.release_all();
+            let _ = in_flight.commit_and_release(total_read);
             ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
             let _ = write_json_error(
                 &mut client,
@@ -1844,17 +1793,7 @@ fn handle_http_forward(
                 Some(dec) => match dec.push(head.initial_body.as_slice()) {
                     Ok(d) => Zeroizing::new(d),
                     Err(err) => {
-                        if total_read > 0 {
-                            let _ = egress_client.record_stream_bytes(
-                                &opened.budget_key,
-                                opened.host_max_bytes,
-                                opened.global_max_bytes,
-                                total_read,
-                                false,
-                                opened.live_cap,
-                            );
-                        }
-                        in_flight.release_all();
+                        let _ = in_flight.commit_and_release(total_read);
                         ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
                         let clean_reason =
                             scrub_error_reason(&err.to_string(), Some(&opened.scrub_secrets), None);
@@ -1867,17 +1806,7 @@ fn handle_http_forward(
             };
             let out = body_scrubber.push(&decoded);
             if (scrubbed_body.len().saturating_add(out.len()) as u64) > max_scrubbed_bytes {
-                if total_read > 0 {
-                    let _ = egress_client.record_stream_bytes(
-                        &opened.budget_key,
-                        opened.host_max_bytes,
-                        opened.global_max_bytes,
-                        total_read,
-                        false,
-                        opened.live_cap,
-                    );
-                }
-                in_flight.release_all();
+                let _ = in_flight.commit_and_release(total_read);
                 ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
                 let _ = write_json_error(
                     &mut client,
@@ -1902,19 +1831,15 @@ fn handle_http_forward(
 
         let mut scratch = Zeroizing::new([0u8; 8192]);
         while need_more {
+            if ctx.shutdown.load(Ordering::Acquire) {
+                scratch.zeroize();
+                let _ = in_flight.commit_and_release(total_read);
+                ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
+                return;
+            }
             if Instant::now() >= opened.deadline {
                 scratch.zeroize();
-                if total_read > 0 {
-                    let _ = egress_client.record_stream_bytes(
-                        &opened.budget_key,
-                        opened.host_max_bytes,
-                        opened.global_max_bytes,
-                        total_read,
-                        false,
-                        opened.live_cap,
-                    );
-                }
-                in_flight.release_all();
+                let _ = in_flight.commit_and_release(total_read);
                 ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
                 let _ = write_json_error(
                     &mut client,
@@ -1929,19 +1854,31 @@ fn handle_http_forward(
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    if ctx.shutdown.load(Ordering::Acquire) {
+                        scratch.zeroize();
+                        let _ = in_flight.commit_and_release(total_read);
+                        ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
+                        return;
+                    }
+                    if Instant::now() >= opened.deadline {
+                        scratch.zeroize();
+                        let _ = in_flight.commit_and_release(total_read);
+                        ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
+                        let _ = write_json_error(
+                            &mut client,
+                            504,
+                            "gateway_timeout",
+                            "upstream HTTP response timed out",
+                            None,
+                        );
+                        return;
+                    }
+                    continue;
+                }
                 Err(e) => {
                     scratch.zeroize();
-                    if total_read > 0 {
-                        let _ = egress_client.record_stream_bytes(
-                            &opened.budget_key,
-                            opened.host_max_bytes,
-                            opened.global_max_bytes,
-                            total_read,
-                            false,
-                            opened.live_cap,
-                        );
-                    }
-                    in_flight.release_all();
+                    let _ = in_flight.commit_and_release(total_read);
                     ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
                     let clean_reason =
                         scrub_error_reason(&e.to_string(), Some(&opened.scrub_secrets), None);
@@ -1957,15 +1894,7 @@ fn handle_http_forward(
             body_wire_read = body_wire_read.saturating_add(n as u64);
             if head.content_length.is_some_and(|cl| body_wire_read > cl) {
                 scratch.zeroize();
-                let _ = egress_client.record_stream_bytes(
-                    &opened.budget_key,
-                    opened.host_max_bytes,
-                    opened.global_max_bytes,
-                    total_read,
-                    false,
-                    opened.live_cap,
-                );
-                in_flight.release_all();
+                let _ = in_flight.commit_and_release(total_read);
                 ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
                 let _ = write_json_error(
                     &mut client,
@@ -1982,17 +1911,7 @@ fn handle_http_forward(
                     Ok(d) => Zeroizing::new(d),
                     Err(err) => {
                         scratch.zeroize();
-                        if total_read > 0 {
-                            let _ = egress_client.record_stream_bytes(
-                                &opened.budget_key,
-                                opened.host_max_bytes,
-                                opened.global_max_bytes,
-                                total_read,
-                                false,
-                                opened.live_cap,
-                            );
-                        }
-                        in_flight.release_all();
+                        let _ = in_flight.commit_and_release(total_read);
                         ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
                         let clean_reason =
                             scrub_error_reason(&err.to_string(), Some(&opened.scrub_secrets), None);
@@ -2006,15 +1925,7 @@ fn handle_http_forward(
             let out = body_scrubber.push(&decoded);
             if (scrubbed_body.len().saturating_add(out.len()) as u64) > max_scrubbed_bytes {
                 scratch.zeroize();
-                let _ = egress_client.record_stream_bytes(
-                    &opened.budget_key,
-                    opened.host_max_bytes,
-                    opened.global_max_bytes,
-                    total_read,
-                    false,
-                    opened.live_cap,
-                );
-                in_flight.release_all();
+                let _ = in_flight.commit_and_release(total_read);
                 ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
                 let _ = write_json_error(
                     &mut client,
@@ -2041,16 +1952,13 @@ fn handle_http_forward(
         scratch.zeroize();
     }
 
-    let rec_res = egress_client.record_stream_bytes(
-        &opened.budget_key,
-        opened.host_max_bytes,
-        opened.global_max_bytes,
-        total_read,
-        budget_tripped,
-        opened.live_cap,
-    );
-    in_flight.release_all();
-    if let Err(err) = rec_res {
+    let rec_res = in_flight.commit_and_release(total_read);
+    let final_rec = if budget_tripped {
+        Err(EgressError::ByteBudgetExceeded(opened.live_cap))
+    } else {
+        rec_res
+    };
+    if let Err(err) = final_rec {
         ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
         let clean_reason = scrub_error_reason(&err.to_string(), Some(&opened.scrub_secrets), None);
         let _ = write_json_error(
@@ -2180,7 +2088,9 @@ fn relay_one_direction(mut src: TcpStream, mut dst: TcpStream, shared: Arc<Tunne
     let mut buf = [0u8; 8192];
     loop {
         if shared.stop.load(Ordering::Acquire) || shared.shutdown.load(Ordering::Acquire) {
-            let _ = dst.shutdown(Shutdown::Write);
+            shared.stop.store(true, Ordering::Release);
+            let _ = dst.shutdown(Shutdown::Both);
+            let _ = src.shutdown(Shutdown::Both);
             break;
         }
         if Instant::now() >= shared.tunnel_deadline {
@@ -2191,6 +2101,7 @@ fn relay_one_direction(mut src: TcpStream, mut dst: TcpStream, shared: Arc<Tunne
         }
         match src.read(&mut buf) {
             Ok(0) => {
+                // Preserve TCP half-close strictly on clean EOF so unidirectional streams finish.
                 let _ = dst.shutdown(Shutdown::Write);
                 break;
             }
@@ -2216,6 +2127,7 @@ fn relay_one_direction(mut src: TcpStream, mut dst: TcpStream, shared: Arc<Tunne
                     .fetch_add(n_u64, Ordering::AcqRel);
                 if dst.write_all(&buf[..n]).is_err() {
                     shared.stop.store(true, Ordering::Release);
+                    let _ = dst.shutdown(Shutdown::Both);
                     let _ = src.shutdown(Shutdown::Both);
                     break;
                 }
@@ -2233,7 +2145,9 @@ fn relay_one_direction(mut src: TcpStream, mut dst: TcpStream, shared: Arc<Tunne
                 }
             }
             Err(_) => {
-                let _ = dst.shutdown(Shutdown::Write);
+                shared.stop.store(true, Ordering::Release);
+                let _ = dst.shutdown(Shutdown::Both);
+                let _ = src.shutdown(Shutdown::Both);
                 break;
             }
         }
@@ -2565,32 +2479,24 @@ fn handle_connect_tunnel(
 
     let mut live_cap = per_req_cap.saturating_sub(excess_len);
     if let Some(b_store) = ctx.budgets.as_deref() {
-        if let Err(err) = b_store.check_and_reserve_many(&reserve_entries) {
-            ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
-            let clean_reason = scrub_error_reason(&err.to_string(), None, ctx.vault.as_deref());
-            let _ = write_json_error(
-                &mut client,
-                403,
-                "byte_budget_exceeded",
-                &clean_reason,
-                None,
-            );
-            return;
-        }
-        match b_store.remaining_bytes(&budget_key, host_max_bytes) {
-            Ok(Some(rem)) => live_cap = live_cap.min(rem),
-            Ok(None) => {}
-            Err(err) => {
+        match b_store.check_and_reserve_many_with_remaining(&reserve_entries) {
+            Ok(remaining_list) => {
+                for rem in remaining_list.into_iter().flatten() {
+                    live_cap = live_cap.min(rem);
+                }
+            }
+            Err(err @ EgressError::ByteBudgetExceeded(_)) => {
                 ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
                 let clean_reason = scrub_error_reason(&err.to_string(), None, ctx.vault.as_deref());
-                let _ =
-                    write_json_error(&mut client, 503, "budget_store_error", &clean_reason, None);
+                let _ = write_json_error(
+                    &mut client,
+                    403,
+                    "byte_budget_exceeded",
+                    &clean_reason,
+                    None,
+                );
                 return;
             }
-        }
-        match b_store.remaining_bytes(GLOBAL_BUDGET_KEY, global_max_bytes) {
-            Ok(Some(rem_g)) => live_cap = live_cap.min(rem_g),
-            Ok(None) => {}
             Err(err) => {
                 ctx.stats.requests_denied.fetch_add(1, Ordering::AcqRel);
                 let clean_reason = scrub_error_reason(&err.to_string(), None, ctx.vault.as_deref());
@@ -2677,13 +2583,12 @@ fn handle_connect_tunnel(
     let max_tunnel_duration = io_timeout.saturating_mul(4).max(Duration::from_secs(60));
     let tunnel_start = Instant::now();
     let tunnel_deadline = compute_deadline(max_tunnel_duration);
-    let in_flight_guard = InFlightBudgetGuard::new(
-        ctx.budgets.clone(),
-        &[
-            (budget_key.as_str(), host_max_bytes),
-            (GLOBAL_BUDGET_KEY, global_max_bytes),
-        ],
-    );
+    let mut budget_candidates: Vec<(&str, Option<u64>)> = Vec::with_capacity(2);
+    budget_candidates.push((budget_key.as_str(), host_max_bytes));
+    if global_max_bytes.is_some() {
+        budget_candidates.push((GLOBAL_BUDGET_KEY, global_max_bytes));
+    }
+    let in_flight_guard = InFlightBudgetGuard::new(ctx.budgets.clone(), &budget_candidates);
 
     let shared = Arc::new(TunnelRelayShared {
         relayed_additional: Arc::clone(&relayed_additional),
@@ -2698,32 +2603,45 @@ fn handle_connect_tunnel(
         in_flight: Mutex::new(in_flight_guard),
     });
     let c2u_shared = Arc::clone(&shared);
-    let c2u_handle = thread::Builder::new()
+    let c2u_handle = match thread::Builder::new()
         .name("wardline-tunnel-c2u".to_string())
         .spawn(move || {
             relay_one_direction(client_reader, upstream_writer, c2u_shared);
-        });
+        }) {
+        Ok(h) => h,
+        Err(_) => {
+            shared.stop.store(true, Ordering::Release);
+            let _ = client.shutdown(Shutdown::Both);
+            let _ = upstream.shutdown(Shutdown::Both);
+            return;
+        }
+    };
 
     relay_one_direction(upstream, client, Arc::clone(&shared));
 
-    if let Ok(handle) = c2u_handle {
-        let _ = handle.join();
-    }
+    let _ = c2u_handle.join();
 
     let additional_bytes = relayed_additional.load(Ordering::Acquire);
-    if let Some(b_store) = ctx.budgets.as_deref() {
-        if additional_bytes > 0 {
-            let _ = b_store.record_received_bytes(&budget_key, additional_bytes, host_max_bytes);
-            if global_max_bytes.is_some() {
-                let _ = b_store.record_received_bytes(
-                    GLOBAL_BUDGET_KEY,
-                    additional_bytes,
-                    global_max_bytes,
-                );
-            }
-        }
-    }
     if let Ok(mut g) = shared.in_flight.lock() {
-        g.release_all();
+        let _ = g.commit_and_release_in_place(additional_bytes);
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overload_503_response_has_exact_content_length_and_json_body() {
+        let text = std::str::from_utf8(OVERLOAD_503_RESPONSE).expect("utf8 503 response");
+        let (head, body) = text.split_once("\r\n\r\n").expect("http header separator");
+        assert!(head.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+        let expected_cl = format!("Content-Length: {}", body.len());
+        assert!(
+            head.lines().any(|line| line == expected_cl),
+            "missing exact {expected_cl} in {head}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(body).expect("valid json body");
+        assert_eq!(parsed["error"], "proxy_overloaded");
+    }
 }

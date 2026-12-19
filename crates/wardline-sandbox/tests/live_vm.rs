@@ -710,6 +710,7 @@ fn hcs_backend_execute_rejects_missing_or_tampered_golden_image() {
         image_dir: Some(tmp.path().to_path_buf()),
         image_pubkey: Some(pk),
         runner_path: None,
+        vsock_port: DEFAULT_VSOCK_AGENT_PORT,
     };
     assert!(matches!(
         backend.execute(&cfg),
@@ -772,6 +773,8 @@ fn bhyve_boot_plan_zero_nics_ro_virtio_blk_and_virtio_console() {
         mem_size_mib: 256,
         rootfs_path: PathBuf::from("/var/db/wardline/rootfs.img"),
         console_sock: PathBuf::from("/tmp/wl-bhyve.sock"),
+        kernel_path: None,
+        bootrom_path: None,
     };
     let args = plan.build_bhyve_args();
     assert!(args
@@ -1672,6 +1675,8 @@ fn l2_helpers_fail_closed_on_truncated_json_error_forward_cmdline_args_and_propa
         mem_size_mib: 256,
         rootfs_path: tmp.path().join("rootfs.img"),
         console_sock: sock_path.clone(),
+        kernel_path: None,
+        bootrom_path: None,
     };
     assert!(matches!(
         run_bhyve_helper_capped(
@@ -1843,6 +1848,8 @@ fn l2_helpers_fail_closed_on_truncated_json_error_forward_cmdline_args_and_propa
             mem_size_mib: 256,
             rootfs_path: tmp.path().join("rootfs.img"),
             console_sock: bhyve_sock.clone(),
+            kernel_path: None,
+            bootrom_path: None,
         };
         let bhyve_out = run_bhyve_helper_capped(&nul_args_helper, &bhyve_plan, &nul_cfg)
             .expect("bhyve helper forwards cmdline NUL args and caps output");

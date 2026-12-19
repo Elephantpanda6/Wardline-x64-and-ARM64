@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, RwLock};
+use std::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -75,10 +75,17 @@ struct MasterKeyState {
 
 type CachedSecrets = ([u8; 32], [u8; 32], Vec<(String, SecretBytes)>);
 
+#[allow(dead_code)]
+enum VaultIoGuard<'a> {
+    // Fields drop in declaration order: release OS file lock BEFORE in-process RwLock.
+    Read(ExclusiveFileLock, RwLockReadGuard<'a, ()>),
+    Write(ExclusiveFileLock, RwLockWriteGuard<'a, ()>),
+}
+
 pub struct VaultStore {
     dir: PathBuf,
     master_key: RwLock<MasterKeyState>,
-    io_lock: Mutex<()>,
+    io_lock: RwLock<()>,
     scrub_cache: Mutex<Option<CachedSecrets>>,
 }
 
@@ -241,7 +248,7 @@ fn read_bounded_owner_only_file(
     Ok(raw)
 }
 
-fn acquire_vault_lock(dir: &Path) -> Result<ExclusiveFileLock, VaultError> {
+fn acquire_vault_lock_inner(dir: &Path, exclusive: bool) -> Result<ExclusiveFileLock, VaultError> {
     let lock_path = dir.join(VAULT_LOCK_FILE);
     for attempt in 0..4 {
         match std::fs::symlink_metadata(&lock_path) {
@@ -263,45 +270,67 @@ fn acquire_vault_lock(dir: &Path) -> Result<ExclusiveFileLock, VaultError> {
             Err(e) => return Err(VaultError::Io(e)),
         }
 
-        let mut create_opts = OpenOptions::new();
-        create_opts.read(true).write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            create_opts.mode(0o600).custom_flags(unix_safe_open_flags());
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-            create_opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-        }
+        let open_existing = || {
+            let mut open_opts = OpenOptions::new();
+            open_opts.read(true);
+            if exclusive {
+                open_opts.write(true);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                open_opts.custom_flags(unix_safe_open_flags());
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+                open_opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+            }
+            open_opts.open(&lock_path)
+        };
 
-        let (file, created_new) = match create_opts.open(&lock_path) {
-            Ok(f) => (f, true),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                let mut open_opts = OpenOptions::new();
-                open_opts.read(true).write(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    open_opts.custom_flags(unix_safe_open_flags());
-                }
-                #[cfg(windows)]
-                {
-                    use std::os::windows::fs::OpenOptionsExt;
-                    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-                    open_opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-                }
-                match open_opts.open(&lock_path) {
+        let create_new_lock = || {
+            let mut create_opts = OpenOptions::new();
+            create_opts.read(true).write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                create_opts.mode(0o600).custom_flags(unix_safe_open_flags());
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+                create_opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+            }
+            create_opts.open(&lock_path)
+        };
+
+        let (file, created_new) = if exclusive {
+            match create_new_lock() {
+                Ok(f) => (f, true),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => match open_existing() {
                     Ok(f) => (f, false),
                     Err(open_err) if open_err.kind() == io::ErrorKind::NotFound && attempt < 3 => {
                         continue;
                     }
                     Err(open_err) => return Err(VaultError::Io(open_err)),
-                }
+                },
+                Err(e) => return Err(VaultError::Io(e)),
             }
-            Err(e) => return Err(VaultError::Io(e)),
+        } else {
+            match open_existing() {
+                Ok(f) => (f, false),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => match create_new_lock() {
+                    Ok(f) => (f, true),
+                    Err(ce) if ce.kind() == io::ErrorKind::AlreadyExists && attempt < 3 => {
+                        continue;
+                    }
+                    Err(ce) => return Err(VaultError::Io(ce)),
+                },
+                Err(e) => return Err(VaultError::Io(e)),
+            }
         };
 
         let meta = file.metadata()?;
@@ -322,7 +351,11 @@ fn acquire_vault_lock(dir: &Path) -> Result<ExclusiveFileLock, VaultError> {
             protect_path_owner_only(&lock_path)?;
         }
 
-        let guard = ExclusiveFileLock::acquire_exclusive(file)?;
+        let guard = if exclusive {
+            ExclusiveFileLock::acquire_exclusive(file)?
+        } else {
+            ExclusiveFileLock::acquire_shared(file)?
+        };
         verify_owner_only_file(&lock_path)?;
         return Ok(guard);
     }
@@ -331,6 +364,14 @@ fn acquire_vault_lock(dir: &Path) -> Result<ExclusiveFileLock, VaultError> {
         "failed to acquire vault lock file '{}'",
         lock_path.display()
     )))
+}
+
+fn acquire_vault_lock(dir: &Path) -> Result<ExclusiveFileLock, VaultError> {
+    acquire_vault_lock_inner(dir, true)
+}
+
+fn acquire_vault_lock_shared(dir: &Path) -> Result<ExclusiveFileLock, VaultError> {
+    acquire_vault_lock_inner(dir, false)
 }
 
 fn write_owner_only_atomic(target: &Path, data: &[u8]) -> Result<(), VaultError> {
@@ -466,7 +507,7 @@ impl VaultStore {
                 key: master_key,
                 disk_hash,
             }),
-            io_lock: Mutex::new(()),
+            io_lock: RwLock::new(()),
             scrub_cache: Mutex::new(None),
         })
     }
@@ -479,24 +520,51 @@ impl VaultStore {
         self.dir.join("vault.enc")
     }
 
-    fn lock_io(&self) -> Result<MutexGuard<'_, ()>, VaultError> {
+    fn read_io(&self) -> Result<RwLockReadGuard<'_, ()>, VaultError> {
         self.io_lock
-            .lock()
+            .read()
             .map_err(|_| VaultError::Crypto("vault io lock poisoned".into()))
     }
 
+    fn write_io(&self) -> Result<RwLockWriteGuard<'_, ()>, VaultError> {
+        self.io_lock
+            .write()
+            .map_err(|_| VaultError::Crypto("vault io lock poisoned".into()))
+    }
+
+    fn has_pending_rotation(&self) -> bool {
+        self.dir.join(".rotate.pending").symlink_metadata().is_ok()
+    }
+
     fn recover_if_pending_locked(&self) -> Result<(), VaultError> {
-        if self.dir.join(".rotate.pending").symlink_metadata().is_ok() {
+        if self.has_pending_rotation() {
             recover_pending_rotation(&self.dir)?;
         }
         Ok(())
     }
 
+    /// Acquires shared in-process `io_lock` + shared `.vault.lock` for concurrent read-only
+    /// operations. If a crashed rotation journal (`.rotate.pending`) is present on disk, drops
+    /// the shared locks and recovers under exclusive locks before continuing.
+    fn lock_for_read(&self) -> Result<VaultIoGuard<'_>, VaultError> {
+        let io_guard = self.read_io()?;
+        let flock = acquire_vault_lock_shared(&self.dir)?;
+        if !self.has_pending_rotation() {
+            return Ok(VaultIoGuard::Read(flock, io_guard));
+        }
+        drop(flock);
+        drop(io_guard);
+
+        let io_guard = self.write_io()?;
+        let flock = acquire_vault_lock(&self.dir)?;
+        self.recover_if_pending_locked()?;
+        Ok(VaultIoGuard::Write(flock, io_guard))
+    }
+
     /// Checks whether `vault.key` on disk changed (e.g. rotated by another process) and reloads
     /// the in-memory master key + invalidates `scrub_cache` when out of date.
-    /// Caller MUST hold `io_lock` and `.vault.lock` (single canonical lock order).
-    fn sync_master_key_locked(&self) -> Result<[u8; 32], VaultError> {
-        self.recover_if_pending_locked()?;
+    /// Caller MUST hold `io_lock` and `.vault.lock` (shared or exclusive, after recovery).
+    fn sync_master_key_after_recovery(&self) -> Result<[u8; 32], VaultError> {
         let dpapi_blob =
             read_bounded_owner_only_file(&self.key_path(), MAX_VAULT_KEY_BYTES, "vault key")?;
         let disk_hash = *blake3::hash(&dpapi_blob).as_bytes();
@@ -513,16 +581,30 @@ impl VaultStore {
         if unsealed.as_bytes().len() != 32 {
             return Err(VaultError::Crypto("invalid master key length".into()));
         }
-        {
+        let updated = {
             let mut guard = self
                 .master_key
                 .write()
                 .map_err(|_| VaultError::Crypto("vault master_key lock poisoned".into()))?;
-            guard.key = unsealed;
-            guard.disk_hash = disk_hash;
+            if guard.disk_hash != disk_hash {
+                guard.key = unsealed;
+                guard.disk_hash = disk_hash;
+                true
+            } else {
+                false
+            }
+        };
+        if updated {
+            self.clear_scrub_cache();
         }
-        self.clear_scrub_cache();
         Ok(disk_hash)
+    }
+
+    /// Exclusive-lock helper that recovers any pending rotation journal before syncing the
+    /// in-memory master key. Caller MUST hold exclusive `io_lock` and exclusive `.vault.lock`.
+    fn sync_master_key_locked(&self) -> Result<[u8; 32], VaultError> {
+        self.recover_if_pending_locked()?;
+        self.sync_master_key_after_recovery()
     }
 
     fn reload_master_key_from_disk_locked(&self) -> Result<(), VaultError> {
@@ -648,7 +730,7 @@ impl VaultStore {
             ));
         }
         // Single canonical lock order: io_lock -> .vault.lock -> master_key
-        let _io_guard = self.lock_io()?;
+        let _io_guard = self.write_io()?;
         let _flock = acquire_vault_lock(&self.dir)?;
         self.sync_master_key_locked()?;
 
@@ -690,7 +772,7 @@ impl VaultStore {
     }
 
     pub fn revoke_secret(&self, grant_id: &str) -> Result<bool, VaultError> {
-        let _io_guard = self.lock_io()?;
+        let _io_guard = self.write_io()?;
         let _flock = acquire_vault_lock(&self.dir)?;
         self.recover_if_pending_locked()?;
         let mut vf = self.load_file()?;
@@ -709,9 +791,8 @@ impl VaultStore {
     }
 
     pub fn unseal_secret(&self, grant_id: &str) -> Result<(SecretGrant, SecretBytes), VaultError> {
-        let _io_guard = self.lock_io()?;
-        let _flock = acquire_vault_lock(&self.dir)?;
-        self.sync_master_key_locked()?;
+        let _io_guard = self.lock_for_read()?;
+        self.sync_master_key_after_recovery()?;
         let vf = self.load_file()?;
         let entry = vf
             .entries
@@ -721,17 +802,14 @@ impl VaultStore {
     }
 
     pub fn list_grants(&self) -> Result<Vec<SecretGrant>, VaultError> {
-        let _io_guard = self.lock_io()?;
-        let _flock = acquire_vault_lock(&self.dir)?;
-        self.recover_if_pending_locked()?;
+        let _io_guard = self.lock_for_read()?;
         let vf = self.load_file()?;
         Ok(vf.entries.into_values().map(|e| e.grant).collect())
     }
 
     pub fn all_secrets_for_scrubbing(&self) -> Result<Vec<(String, SecretBytes)>, VaultError> {
-        let _io_guard = self.lock_io()?;
-        let _flock = acquire_vault_lock(&self.dir)?;
-        let key_hash = self.sync_master_key_locked()?;
+        let _io_guard = self.lock_for_read()?;
+        let key_hash = self.sync_master_key_after_recovery()?;
         let db_bytes =
             read_bounded_owner_only_file(&self.db_path(), MAX_VAULT_DB_BYTES, "vault db")?;
         let db_hash = *blake3::hash(&db_bytes).as_bytes();
@@ -783,7 +861,7 @@ impl VaultStore {
     /// entries with v2 full-scope AEAD AAD and fresh nonces, and commits crash-safely via a
     /// recoverable rotation journal.
     pub fn rotate_master_key(&self) -> Result<usize, VaultError> {
-        let _io_guard = self.lock_io()?;
+        let _io_guard = self.write_io()?;
         let _flock = acquire_vault_lock(&self.dir)?;
         self.sync_master_key_locked()?;
 
@@ -1070,6 +1148,59 @@ mod tests {
             .store_secret_from_file(sample_grant("empty_file"), &empty_file)
             .unwrap_err();
         assert!(matches!(file_err, VaultError::Crypto(ref m) if m.contains("must not be empty")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_readers_and_writers_operate_safely_with_rwlock_and_shared_flock() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = std::env::temp_dir().join(format!("wardline_vault_conc_{}", Uuid::new_v4()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let vault = Arc::new(VaultStore::open(&dir).unwrap());
+        let shared_secret = concat!("wl_test_", "ConcurrentReadToken99").as_bytes();
+        let dyn_secret = concat!("wl_test_", "DynamicWriteToken42").as_bytes();
+        vault
+            .store_secret(sample_grant("shared_key"), shared_secret)
+            .unwrap();
+
+        let thread_count = 12usize;
+        let barrier = Arc::new(Barrier::new(thread_count));
+        let mut handles = Vec::with_capacity(thread_count);
+
+        for tid in 0..thread_count {
+            let v = Arc::clone(&vault);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for iter in 0..8usize {
+                    if tid == 0 && iter.is_multiple_of(4) {
+                        let gid = format!("dyn_{iter}");
+                        v.store_secret(sample_grant(&gid), dyn_secret)
+                            .expect("writer store_secret");
+                    } else {
+                        let (_, sec) = v.unseal_secret("shared_key").expect("reader unseal");
+                        assert_eq!(sec.as_bytes(), shared_secret);
+                        let grants = v.list_grants().expect("reader list_grants");
+                        assert!(grants.iter().any(|g| g.grant_id == "shared_key"));
+                        let all = v
+                            .all_secrets_for_scrubbing()
+                            .expect("reader all_secrets_for_scrubbing");
+                        assert!(
+                            all.iter()
+                                .any(|(gid, sb)| gid == "shared_key"
+                                    && sb.as_bytes() == shared_secret)
+                        );
+                    }
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("vault worker thread panicked");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

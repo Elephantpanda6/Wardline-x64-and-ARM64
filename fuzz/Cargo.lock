@@ -1334,6 +1334,7 @@ dependencies = [
  "wardline-mcp",
  "wardline-policy",
  "wardline-vault",
+ "wardline-verify",
 ]
 
 [[package]]
@@ -1474,6 +1475,22 @@ dependencies = [
  "uuid",
  "wardline-platform",
  "zeroize",
+]
+
+[[package]]
+name = "wardline-verify"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "clap",
+ "ed25519-dalek",
+ "hex",
+ "serde",
+ "serde_json",
+ "wardline-core",
+ "wardline-log",
+ "wardline-platform",
 ]
 
 [[package]]

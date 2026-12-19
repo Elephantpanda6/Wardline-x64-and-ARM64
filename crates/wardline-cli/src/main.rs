@@ -2053,6 +2053,17 @@ fn parse_cli_session_phase(raw: &str) -> Result<SessionPhase> {
     }
 }
 
+fn probe_hcs_runner_path() -> Option<String> {
+    #[cfg(windows)]
+    {
+        wardline_sandbox::l2_hcs::find_hcs_runner(None).map(|p| p.to_string_lossy().into_owned())
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 fn handle_doctor(json_out: bool) -> Result<()> {
     let (arch, abi) = wardline_sandbox::engine_identity();
     let caps = wardline_sandbox::probe_capabilities()
@@ -2071,6 +2082,7 @@ fn handle_doctor(json_out: bool) -> Result<()> {
     let cgroup_v2 = caps.cgroup_v2_available != 0 || (caps.feature_flags & FEAT_CGROUP_V2) != 0;
     let hcs_available = (caps.feature_flags & FEAT_WIN_HCS) != 0
         || (cfg!(windows) && caps.hyperv_hcs_available != 0);
+    let hcs_runner_path = probe_hcs_runner_path();
     let macos_vz = (caps.feature_flags & FEAT_MACOS_VZ) != 0;
     let freebsd_bhyve = (caps.feature_flags & FEAT_FREEBSD_BHYVE) != 0;
 
@@ -2110,6 +2122,7 @@ fn handle_doctor(json_out: bool) -> Result<()> {
                 "landlock_abi": landlock_abi,
                 "cgroup_v2": cgroup_v2,
                 "hcs_available": hcs_available,
+                "hcs_runner_path": hcs_runner_path,
                 "macos_vz": macos_vz,
                 "freebsd_bhyve": freebsd_bhyve,
                 "recommended_usecases": profile.recommended_usecases,
@@ -2137,7 +2150,7 @@ fn handle_doctor(json_out: bool) -> Result<()> {
             caps.is_wow64_emulated
         );
         println!(
-            "sandbox_probes kvm={} runsc={} runsc_version={} firecracker={} firecracker_version={} seccomp_bpf={} userns_pidns={} landlock_abi={} cgroup_v2={} hcs={} macos_vz={} freebsd_bhyve={}",
+            "sandbox_probes kvm={} runsc={} runsc_version={} firecracker={} firecracker_version={} seccomp_bpf={} userns_pidns={} landlock_abi={} cgroup_v2={} hcs={} hcs_runner_path={} macos_vz={} freebsd_bhyve={}",
             kvm_available,
             runsc_path.as_deref().unwrap_or("none"),
             runsc_version.as_deref().unwrap_or("none"),
@@ -2148,6 +2161,7 @@ fn handle_doctor(json_out: bool) -> Result<()> {
             landlock_abi,
             cgroup_v2,
             hcs_available,
+            hcs_runner_path.as_deref().unwrap_or("none"),
             macos_vz,
             freebsd_bhyve
         );

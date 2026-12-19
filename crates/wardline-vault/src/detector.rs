@@ -1206,8 +1206,11 @@ fn is_auth_header_identifier(ident: &[u8]) -> bool {
 }
 
 fn scan_high_entropy_assignments(input: &[u8], out: &mut Vec<RawFinding>) {
+    const MAX_REJECTED_PROBES_PER_UNQUOTED_RUN: u8 = 2;
     let len = input.len();
     let mut i = 0usize;
+    // Cached enclosing delimiter-free unquoted run: (run_start, run_end, rejected_probe_count).
+    let mut unquoted_run = (0usize, 0usize, 0u8);
 
     while i < len {
         if !is_word_byte(input[i]) {
@@ -1287,7 +1290,8 @@ fn scan_high_entropy_assignments(input: &[u8], out: &mut Vec<RawFinding>) {
             }
         }
 
-        let (mut val_start, val_end) = if matches!(input[cursor], b'"' | b'\'' | b'`') {
+        let (is_unquoted, mut val_start, val_end) = if matches!(input[cursor], b'"' | b'\'' | b'`')
+        {
             let quote = input[cursor];
             let start = cursor + 1;
             let limit = (start + MAX_UNQUOTED_SCAN_LEN).min(len);
@@ -1303,18 +1307,23 @@ fn scan_high_entropy_assignments(input: &[u8], out: &mut Vec<RawFinding>) {
             if !found_close {
                 continue;
             }
-            (start, end)
+            (false, start, end)
         } else {
             let start = cursor;
-            let limit = (start + MAX_UNQUOTED_SCAN_LEN).min(len);
-            let mut end = start;
-            while end < limit && !is_unquoted_value_delimiter(input[end]) {
-                end += 1;
+            if !(unquoted_run.0..unquoted_run.1).contains(&start) {
+                let mut run_end = start;
+                while run_end < len && !is_unquoted_value_delimiter(input[run_end]) {
+                    run_end += 1;
+                }
+                unquoted_run = (start, run_end, 0);
             }
+            let mut end = unquoted_run
+                .1
+                .min(start.saturating_add(MAX_UNQUOTED_SCAN_LEN));
             while end > start && input[end - 1] == b'.' {
                 end -= 1;
             }
-            (start, end)
+            (true, start, end)
         };
 
         if !saw_auth_scheme {
@@ -1333,19 +1342,20 @@ fn scan_high_entropy_assignments(input: &[u8], out: &mut Vec<RawFinding>) {
             }
         }
 
-        if is_auth_header && !saw_auth_scheme {
-            continue;
-        }
-
         let val = &input[val_start..val_end];
-        if val.len() < MIN_HIGH_ENTROPY_LEN {
-            continue;
-        }
-        let eval_slice = &val[..val.len().min(MAX_ASSIGNMENT_VALUE_LEN)];
-        if is_placeholder_or_non_secret_value(eval_slice) {
-            continue;
-        }
-        if shannon_entropy_bits(eval_slice) < MIN_HIGH_ENTROPY_BITS {
+        let accepted =
+            (!is_auth_header || saw_auth_scheme) && val.len() >= MIN_HIGH_ENTROPY_LEN && {
+                let eval_slice = &val[..val.len().min(MAX_ASSIGNMENT_VALUE_LEN)];
+                !is_placeholder_or_non_secret_value(eval_slice)
+                    && shannon_entropy_bits(eval_slice) >= MIN_HIGH_ENTROPY_BITS
+            };
+        if !accepted {
+            if is_unquoted {
+                unquoted_run.2 = unquoted_run.2.saturating_add(1);
+                if unquoted_run.2 >= MAX_REJECTED_PROBES_PER_UNQUOTED_RUN {
+                    i = i.max(unquoted_run.1);
+                }
+            }
             continue;
         }
 
@@ -1354,6 +1364,7 @@ fn scan_high_entropy_assignments(input: &[u8], out: &mut Vec<RawFinding>) {
             start: val_start,
             end: val_end,
         });
+        i = i.max(val_end);
     }
 }
 
@@ -1437,5 +1448,58 @@ mod tests {
         assert!(report.files_skipped >= 1);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn high_entropy_assignment_scan_is_linear_on_adversarial_repeats_and_detects_real_secrets() {
+        let low_entropy_bomb = "token=".repeat(10_000);
+        let start = std::time::Instant::now();
+        let low_findings = scan_bytes(low_entropy_bomb.as_bytes());
+        assert!(low_findings.is_empty());
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(500),
+            "repeated 'token=' scan took {:?}",
+            start.elapsed()
+        );
+
+        let high_entropy_bomb = "token=A1b2C3d4E5f6G7h8:".repeat(2_000);
+        let start = std::time::Instant::now();
+        let high_findings = scan_bytes(high_entropy_bomb.as_bytes());
+        assert!(!high_findings.is_empty());
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(500),
+            "repeated high-entropy assignment scan took {:?}",
+            start.elapsed()
+        );
+
+        // Real unquoted assignments and URL query parameters remain detected accurately.
+        let real_assign = b"api_key=k9Xp2Qm7Zv4Rn8Lw1Ty5Bc3Df";
+        let f_assign = scan_bytes(real_assign);
+        assert_eq!(f_assign.len(), 1);
+        assert_eq!(f_assign[0].kind, SecretKind::HighEntropyAssignment);
+        assert_eq!(
+            &real_assign[f_assign[0].start..f_assign[0].end],
+            b"k9Xp2Qm7Zv4Rn8Lw1Ty5Bc3Df"
+        );
+
+        let url_assign =
+            b"https://api.example.test/v1/items?token=k9Xp2Qm7Zv4Rn8Lw1Ty5Bc3Df&page=1";
+        let f_url = scan_bytes(url_assign);
+        assert_eq!(f_url.len(), 1);
+        assert_eq!(f_url[0].kind, SecretKind::HighEntropyAssignment);
+        assert_eq!(
+            &url_assign[f_url[0].start..f_url[0].end],
+            b"k9Xp2Qm7Zv4Rn8Lw1Ty5Bc3Df"
+        );
+
+        let nested_url =
+            b"redirect_token=https://api.example.test/cb?api_key=k9Xp2Qm7Zv4Rn8Lw1Ty5Bc3Df";
+        let f_nested = scan_bytes(nested_url);
+        assert_eq!(f_nested.len(), 1);
+        assert_eq!(f_nested[0].kind, SecretKind::HighEntropyAssignment);
+        assert_eq!(
+            &nested_url[f_nested[0].start..f_nested[0].end],
+            b"k9Xp2Qm7Zv4Rn8Lw1Ty5Bc3Df"
+        );
     }
 }

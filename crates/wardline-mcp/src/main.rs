@@ -2,14 +2,17 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use wardline_cert::{CertAuthority, WardCertChain};
 use wardline_core::IsolationLevel;
-use wardline_guard::{decode_hex_32, default_ipc_endpoint};
+use wardline_guard::{
+    decode_hex_32, default_ipc_endpoint, install_shutdown_handler, shutdown_signal_received,
+};
 use wardline_mcp::fs_safe::{
     read_regular_file_bounded, read_regular_file_string_bounded, read_secret_file_bounded,
     reject_existing_non_regular_target, MAX_CERT_BYTES, MAX_POLICY_BYTES, MAX_SEED_BYTES,
@@ -394,6 +397,10 @@ fn run_serve_http(args: ServeHttpArgs) -> anyhow::Result<()> {
 
     let scheme = if tls_enabled { "https" } else { "http" };
     let explicit_token = cfg.auth_token.is_some();
+    let stop = Arc::new(AtomicBool::new(false));
+    if let Err(err) = install_shutdown_handler(Arc::clone(&stop)) {
+        eprintln!("wardline-mcp: warning: failed installing shutdown signal handler: {err}");
+    }
     let handle =
         start_mcp_http_server(Arc::new(Mutex::new(server)), cfg).map_err(|e| anyhow::anyhow!(e))?;
     let token_note = if explicit_token {
@@ -405,6 +412,10 @@ fn run_serve_http(args: ServeHttpArgs) -> anyhow::Result<()> {
         "wardline-mcp Streamable HTTP (2025-03-26) listening on {scheme}://{}/mcp ({token_note})",
         handle.bind_addr()
     );
+    while !stop.load(Ordering::Acquire) && !shutdown_signal_received() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    handle.shutdown();
     handle.join();
     Ok(())
 }

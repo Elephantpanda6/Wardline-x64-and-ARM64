@@ -2,8 +2,10 @@ package wardline
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -45,6 +47,87 @@ func TestIPCFrameAndCheckedResponse(t *testing.T) {
 	if !errors.As(err, &appErr) {
 		t.Fatalf("expected ApprovalRequiredError, got %v", err)
 	}
+}
+
+func TestDecodeIPCFrameTruncatedMaxLenAndLargePayload(t *testing.T) {
+	// 4-byte 16 MiB header with 0 payload bytes must return io.ErrUnexpectedEOF without 16 MiB upfront alloc.
+	var maxHdr [4]byte
+	binary.LittleEndian.PutUint32(maxHdr[:], MaxIPCFrameBytes)
+	if _, err := DecodeIPCFrame(bytes.NewReader(maxHdr[:])); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("expected io.ErrUnexpectedEOF for truncated 16 MiB frame, got %v", err)
+	}
+
+	// Partial payload after 16 MiB header also returns io.ErrUnexpectedEOF.
+	partial := append(append([]byte(nil), maxHdr[:]...), []byte(`{"status":"ok"`)...)
+	if _, err := DecodeIPCFrame(bytes.NewReader(partial)); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("expected io.ErrUnexpectedEOF for partial 16 MiB frame, got %v", err)
+	}
+
+	// Zero-length and oversized frame headers fail closed.
+	var zeroHdr [4]byte
+	if _, err := DecodeIPCFrame(bytes.NewReader(zeroHdr[:])); err == nil {
+		t.Fatal("expected zero-length IPC frame to be rejected")
+	}
+	var overHdr [4]byte
+	binary.LittleEndian.PutUint32(overHdr[:], MaxIPCFrameBytes+1)
+	if _, err := DecodeIPCFrame(bytes.NewReader(overHdr[:])); err == nil {
+		t.Fatal("expected >MaxIPCFrameBytes IPC frame to be rejected")
+	}
+
+	// Valid >64 KiB payload roundtrips cleanly through incremental LimitReader decode.
+	largeVal := strings.Repeat("x", 100*1024)
+	encoded, err := EncodeIPCFrame(&GuardResponse{
+		Status:  "ok",
+		Payload: map[string]any{"blob": largeVal},
+	})
+	if err != nil {
+		t.Fatalf("encode large frame failed: %v", err)
+	}
+	decoded, err := DecodeIPCFrame(bytes.NewReader(encoded))
+	if err != nil {
+		t.Fatalf("decode large frame failed: %v", err)
+	}
+	if decoded.Status != "ok" {
+		t.Fatalf("unexpected decoded status: %q", decoded.Status)
+	}
+	payloadMap, ok := decoded.Payload.(map[string]any)
+	if !ok || payloadMap["blob"] != largeVal {
+		t.Fatalf("large payload mismatch after roundtrip")
+	}
+}
+
+func FuzzDecodeIPCFrame(f *testing.F) {
+	if okFrame, err := EncodeIPCFrame(&GuardResponse{Status: "ok", Payload: map[string]any{"pong": true}}); err == nil {
+		f.Add(okFrame)
+	}
+	var maxHdr [4]byte
+	binary.LittleEndian.PutUint32(maxHdr[:], MaxIPCFrameBytes)
+	f.Add(maxHdr[:])
+	f.Add([]byte{0, 0, 0, 0})
+	f.Add([]byte{1, 0, 0, 1})
+	f.Add([]byte{2, 0, 0, 0, '{', '}'})
+	f.Add([]byte{5, 0, 0, 0, 'n', 'o', 't', '-', 'j'})
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		resp, err := DecodeIPCFrame(bytes.NewReader(data))
+		if err != nil {
+			return
+		}
+		if resp == nil {
+			t.Fatal("DecodeIPCFrame returned nil response with nil error")
+		}
+		reencoded, encErr := EncodeIPCFrame(resp)
+		if encErr != nil {
+			return
+		}
+		roundtrip, decErr := DecodeIPCFrame(bytes.NewReader(reencoded))
+		if decErr != nil {
+			t.Fatalf("roundtrip DecodeIPCFrame failed: %v", decErr)
+		}
+		if roundtrip.Status != resp.Status {
+			t.Fatalf("roundtrip status mismatch: got %q want %q", roundtrip.Status, resp.Status)
+		}
+	})
 }
 
 func TestCheckResponseFailsClosedOnUnknownOrMissingStatus(t *testing.T) {

@@ -59,12 +59,14 @@ pub struct SubagentExecState {
     pub provenance: ProvenanceLabel,
     pub opaque_registry: OpaqueHandleRegistry,
     pub active_escrow: Option<ActiveEscrow>,
+    pub in_flight_setup_ops: usize,
 }
 
 /// Result returned by [`SubagentManager::revoke_subtree`].
 pub struct RevokeSubtreeOutcome {
     pub revoked_agent_ids: Vec<String>,
     pub rolled_back_escrows: Vec<(String, String)>,
+    pub deferred_escrows: Vec<(String, ActiveEscrow)>,
     pub purged_handles: usize,
 }
 
@@ -205,6 +207,62 @@ impl SubagentManager {
             .filter_map(|a| a.exec.as_ref())
             .filter(|exec| exec.active_escrow.is_some())
             .count()
+    }
+
+    pub fn is_active_lineage(&self, agent_id: &str) -> bool {
+        self.collect_active_lineage(agent_id).is_ok()
+    }
+
+    pub fn total_in_flight_setup_ops(&self) -> usize {
+        self.agents
+            .values()
+            .filter(|a| a.active && !a.revoked)
+            .filter_map(|a| a.exec.as_ref())
+            .fold(0usize, |acc, exec| {
+                acc.saturating_add(exec.in_flight_setup_ops)
+            })
+    }
+
+    pub fn descendant_in_flight_setup_ops(&self, root_agent_id: &str) -> usize {
+        let mut queue = VecDeque::new();
+        let mut visited = HashSet::new();
+        queue.push_back(root_agent_id.to_string());
+        visited.insert(root_agent_id.to_string());
+        let mut total = 0usize;
+        while let Some(cur) = queue.pop_front() {
+            for id in &self.order {
+                let Some(agent) = self.agents.get(id) else {
+                    continue;
+                };
+                if agent.parent_agent_id != cur || !visited.insert(id.clone()) {
+                    continue;
+                }
+                if agent.active && !agent.revoked {
+                    total = total
+                        .saturating_add(agent.exec.as_ref().map_or(0, |e| e.in_flight_setup_ops));
+                }
+                queue.push_back(id.clone());
+            }
+        }
+        total
+    }
+
+    pub fn decrement_escrow_in_flight(&mut self, agent_id: &str, tx_id: &str) {
+        if let Some(escrow) = self
+            .agents
+            .get_mut(agent_id)
+            .and_then(|a| a.exec.as_mut())
+            .and_then(|e| e.active_escrow.as_mut())
+            .filter(|e| e.tx_id == tx_id)
+        {
+            escrow.in_flight_execs = escrow.in_flight_execs.saturating_sub(1);
+        }
+    }
+
+    pub fn decrement_in_flight_setup_ops(&mut self, agent_id: &str) {
+        if let Some(exec) = self.agents.get_mut(agent_id).and_then(|a| a.exec.as_mut()) {
+            exec.in_flight_setup_ops = exec.in_flight_setup_ops.saturating_sub(1);
+        }
     }
 
     /// Returns `(owner_cert_id, owner_subject)` for `agent_id` and every ancestor up to (excluding) `"root"`.
@@ -471,6 +529,7 @@ impl SubagentManager {
                 provenance: child_prov,
                 opaque_registry: OpaqueHandleRegistry::new(),
                 active_escrow: None,
+                in_flight_setup_ops: 0,
             }),
         };
         let summary = ctx.summary(now_unix_s);
@@ -572,6 +631,7 @@ impl SubagentManager {
 
         let mut revoked_agent_ids = Vec::new();
         let mut rolled_back_escrows = Vec::new();
+        let mut deferred_escrows = Vec::new();
         let mut purged_handles = 0usize;
 
         for id in subtree {
@@ -588,9 +648,13 @@ impl SubagentManager {
                         purged_handles = purged_handles.saturating_add(count);
                     }
                     if let Some(escrow) = exec.active_escrow.take() {
-                        let tx_id = escrow.tx_id.clone();
-                        let _ = escrow.shadow.rollback();
-                        rolled_back_escrows.push((id.clone(), tx_id));
+                        if escrow.in_flight_execs > 0 {
+                            deferred_escrows.push((id.clone(), escrow));
+                        } else {
+                            let tx_id = escrow.tx_id.clone();
+                            let _ = escrow.shadow.rollback();
+                            rolled_back_escrows.push((id.clone(), tx_id));
+                        }
                     }
                 }
                 if newly_revoked {
@@ -624,6 +688,7 @@ impl SubagentManager {
         Ok(RevokeSubtreeOutcome {
             revoked_agent_ids,
             rolled_back_escrows,
+            deferred_escrows,
             purged_handles,
         })
     }

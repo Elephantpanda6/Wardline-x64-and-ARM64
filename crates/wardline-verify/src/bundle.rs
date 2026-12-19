@@ -19,6 +19,7 @@ use crate::{is_symlink_or_reparse, read_bounded_regular_file};
 
 pub const INCIDENT_BUNDLE_FORMAT_VERSION: u32 = 1;
 pub const MAX_BUNDLE_FILE_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_POLICY_FILE_BYTES: usize = 4 * 1024 * 1024;
 const BUNDLE_SIGNING_DOMAIN: &[u8] = b"wardline.incident.bundle.v1\0";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,7 +182,9 @@ pub fn create_signed_incident_bundle(
 
     let (policy_digest_blake3_hex, policy_toml) = match policy_path {
         Some(path) => {
-            let contents = fs::read_to_string(path)?;
+            let raw = read_bounded_regular_file(path, MAX_POLICY_FILE_BYTES, "policy file")?;
+            let contents = String::from_utf8(raw)
+                .map_err(|e| anyhow!("policy file '{}' is not valid UTF-8: {e}", path.display()))?;
             let digest = hex::encode(blake3::hash(contents.as_bytes()).as_bytes());
             (Some(digest), Some(contents))
         }
@@ -530,4 +533,96 @@ pub fn read_signed_incident_bundle(path: &Path) -> Result<SignedIncidentBundle> 
     let raw = read_bounded_regular_file(path, MAX_BUNDLE_FILE_BYTES, "incident bundle")?;
     let bundle: SignedIncidentBundle = serde_json::from_slice(&raw)?;
     Ok(bundle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wardline_log::WalWriter;
+
+    #[test]
+    fn create_signed_incident_bundle_enforces_bounded_regular_utf8_policy_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "wardline_bundle_policy_bounded_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let log_path = dir.join("audit.wlog");
+        let writer = WalWriter::new(&log_path, None, 1).expect("create wal");
+        writer
+            .append(1_700_000_000_000, AuditEvent::Checkpoint)
+            .expect("append frame");
+        drop(writer);
+
+        // 1. Valid regular UTF-8 policy file succeeds.
+        let good_policy = dir.join("policy.toml");
+        fs::write(&good_policy, "name = \"default\"\n").expect("write policy");
+        let bundle = create_signed_incident_bundle(
+            &log_path,
+            [0x55u8; 32],
+            Some(&good_policy),
+            None,
+            1_700_000_000_001,
+        )
+        .expect("valid policy bundle");
+        assert_eq!(
+            bundle.payload.policy_toml.as_deref(),
+            Some("name = \"default\"\n")
+        );
+        assert!(bundle.payload.policy_digest_blake3_hex.is_some());
+
+        // 2. Oversized policy file (> 4 MiB) is rejected.
+        let big_policy = dir.join("oversized.toml");
+        fs::write(&big_policy, vec![b'a'; MAX_POLICY_FILE_BYTES + 1]).expect("write big policy");
+        assert!(create_signed_incident_bundle(
+            &log_path,
+            [0x55u8; 32],
+            Some(&big_policy),
+            None,
+            1_700_000_000_002,
+        )
+        .is_err());
+
+        // 3. Non-UTF-8 policy file is rejected.
+        let bad_utf8 = dir.join("bad_utf8.toml");
+        fs::write(&bad_utf8, [0xFFu8, 0xFE, 0x00, 0x80]).expect("write bad utf8");
+        assert!(create_signed_incident_bundle(
+            &log_path,
+            [0x55u8; 32],
+            Some(&bad_utf8),
+            None,
+            1_700_000_000_003,
+        )
+        .is_err());
+
+        // 4. Directory / symlink policy path is rejected.
+        assert!(create_signed_incident_bundle(
+            &log_path,
+            [0x55u8; 32],
+            Some(&dir),
+            None,
+            1_700_000_000_004,
+        )
+        .is_err());
+
+        let sym_policy = dir.join("sym_policy.toml");
+        #[cfg(unix)]
+        let sym_ok = std::os::unix::fs::symlink(&good_policy, &sym_policy).is_ok();
+        #[cfg(windows)]
+        let sym_ok = std::os::windows::fs::symlink_file(&good_policy, &sym_policy).is_ok();
+        if sym_ok {
+            assert!(create_signed_incident_bundle(
+                &log_path,
+                [0x55u8; 32],
+                Some(&sym_policy),
+                None,
+                1_700_000_000_005,
+            )
+            .is_err());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

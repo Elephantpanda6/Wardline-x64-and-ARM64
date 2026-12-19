@@ -1,21 +1,81 @@
 #![forbid(unsafe_code)]
 
+use std::sync::Arc;
+
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use uuid::Uuid;
 use wardline_approval::compute_bound_action_digest;
 use wardline_core::capability::parse_canonical_destination;
 use wardline_core::{extract_opaque_handles, ActionRequest, Decision, IntegrityLevel, NetMethod};
-use wardline_egress::{execute_egress_with_cert_budgets, EgressError, EgressRequest};
-use wardline_log::{compute_argv_digest_hex, AuditEvent};
-use wardline_policy::evaluate_action_explained;
-use wardline_vault::SecretBytes;
+use wardline_egress::{
+    execute_egress_with_cert_budgets, BudgetStore, EgressError, EgressRequest, EgressResponse,
+};
+use wardline_log::{compute_argv_digest_hex, is_tainted_marker_present, AuditEvent};
+use wardline_policy::{evaluate_action_explained, AnomalyAction, CompiledPolicy, SessionPhase};
+use wardline_vault::{expand_secret_scrub_variants, SecretBytes, StreamingScrubber, VaultStore};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::daemon::{unix_now_secs, GuardEngine, VerifiedCertInfo};
+use crate::daemon::{
+    unix_now_secs, GuardEngine, InFlightLease, InnerStep, RequestPostamble, ScopedStateGuard,
+    VerifiedCertInfo,
+};
 use crate::protocol::{GuardResponse, MAX_IPC_FRAME_BYTES};
 
 const MAX_HTTP_HEADER_DEREF_BYTES: usize = 64 * 1024;
+
+pub(crate) struct ZeroizingEgressRequest(pub(crate) EgressRequest);
+
+impl Drop for ZeroizingEgressRequest {
+    fn drop(&mut self) {
+        self.0.body.zeroize();
+        for (_, v) in &mut self.0.headers {
+            v.zeroize();
+        }
+    }
+}
+
+pub(crate) struct PreparedHttpFetch {
+    action_id: String,
+    method: NetMethod,
+    url: String,
+    audit_url: String,
+    net_act: String,
+    parsed_host: Option<String>,
+    grant_id: Option<String>,
+    matched_rule: String,
+    policy: CompiledPolicy,
+    approval_granted: bool,
+    cert_budget_bytes: Option<u64>,
+    cert_budgets: Vec<(String, u64)>,
+    extra_scrub_secrets: Vec<(String, SecretBytes)>,
+    opaque_generation: u64,
+    egress_req: Option<ZeroizingEgressRequest>,
+    vault: Option<Arc<VaultStore>>,
+    budgets: Option<Arc<BudgetStore>>,
+    pub(crate) lease: InFlightLease,
+    pub(crate) postamble: Box<RequestPostamble>,
+}
+
+pub(crate) fn execute_http_fetch_phase2(
+    prepared: &mut PreparedHttpFetch,
+) -> Result<EgressResponse, EgressError> {
+    let egress_req = prepared
+        .egress_req
+        .take()
+        .expect("egress_req present for Phase 2");
+    let extra_scrub = std::mem::take(&mut prepared.extra_scrub_secrets);
+    execute_egress_with_cert_budgets(
+        &prepared.policy,
+        prepared.vault.as_deref(),
+        prepared.budgets.as_deref(),
+        &egress_req.0,
+        prepared.approval_granted,
+        extra_scrub,
+        prepared.cert_budget_bytes,
+        &prepared.cert_budgets,
+    )
+}
 
 fn sanitize_url_for_audit(raw_url: &str) -> String {
     let trimmed = raw_url.trim();
@@ -59,7 +119,7 @@ fn zeroize_header_values(headers: Vec<(String, String)>) {
 
 impl GuardEngine {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn handle_http_fetch(
+    pub(crate) fn prepare_http_fetch(
         &mut self,
         method: NetMethod,
         url: String,
@@ -68,13 +128,25 @@ impl GuardEngine {
         grant_id: Option<String>,
         timeout_ms: Option<u64>,
         approval_ticket_id: Option<Uuid>,
-        verified_cert: Option<&VerifiedCertInfo>,
-    ) -> GuardResponse {
-        let cert_id = verified_cert.map(|c| c.leaf_cert_id.to_string());
-        let caller_cert_id = verified_cert.map(|c| c.leaf_cert_id);
-        let is_admin = verified_cert.is_some_and(|c| c.is_operator_admin);
-        let cert_budget_bytes = verified_cert.and_then(|c| c.effective_budget_bytes);
-        let cert_budgets: Vec<(String, u64)> = verified_cert
+        scoped_agent_id: Option<String>,
+        postamble: Box<RequestPostamble>,
+    ) -> InnerStep {
+        let cert_id = postamble
+            .verified_cert
+            .as_ref()
+            .map(|c| c.leaf_cert_id.to_string());
+        let caller_cert_id = postamble.verified_cert.as_ref().map(|c| c.leaf_cert_id);
+        let is_admin = postamble
+            .verified_cert
+            .as_ref()
+            .is_some_and(|c| c.is_operator_admin);
+        let cert_budget_bytes = postamble
+            .verified_cert
+            .as_ref()
+            .and_then(|c| c.effective_budget_bytes);
+        let cert_budgets: Vec<(String, u64)> = postamble
+            .verified_cert
+            .as_ref()
             .map(|c| {
                 c.lineage_budgets
                     .iter()
@@ -86,10 +158,13 @@ impl GuardEngine {
             Some(ref b64) => match B64.decode(b64) {
                 Ok(v) => Zeroizing::new(v),
                 Err(e) => {
-                    return GuardResponse::Error {
-                        code: "invalid_base64".into(),
-                        message: e.to_string(),
-                    }
+                    return InnerStep::Complete(
+                        GuardResponse::Error {
+                            code: "invalid_base64".into(),
+                            message: e.to_string(),
+                        },
+                        postamble,
+                    );
                 }
             },
             None => Zeroizing::new(Vec::new()),
@@ -98,11 +173,15 @@ impl GuardEngine {
         let net_act = format!("net:{audit_url}");
         let net_digest =
             compute_argv_digest_hex(&format!("{method:?}"), std::slice::from_ref(&url));
-        let action_id =
-            match self.record_intent(&net_act, &net_digest, "egress_proxy", verified_cert) {
-                Ok(id) => id,
-                Err(resp) => return resp,
-            };
+        let action_id = match self.record_intent(
+            &net_act,
+            &net_digest,
+            "egress_proxy",
+            postamble.verified_cert.as_ref(),
+        ) {
+            Ok(id) => id,
+            Err(resp) => return InnerStep::Complete(resp, postamble),
+        };
 
         if matches!(method, NetMethod::Get | NetMethod::Head) && !raw_body.is_empty() {
             let reason = format!(
@@ -115,7 +194,7 @@ impl GuardEngine {
                 &reason,
                 None,
                 Some("network.get_head_body_denied"),
-                verified_cert,
+                postamble.verified_cert.as_ref(),
             );
             self.log_event(AuditEvent::PolicyDecision {
                 action: net_act,
@@ -124,12 +203,15 @@ impl GuardEngine {
                 rule_id: Some("network.get_head_body_denied".into()),
                 cert_id,
             });
-            return GuardResponse::denied(
-                reason,
-                Some(
-                    "Remove request body from GET/HEAD requests or use an explicitly authorized mutating method."
-                        .into(),
+            return InnerStep::Complete(
+                GuardResponse::denied(
+                    reason,
+                    Some(
+                        "Remove request body from GET/HEAD requests or use an explicitly authorized mutating method."
+                            .into(),
+                    ),
                 ),
+                postamble,
             );
         }
 
@@ -147,7 +229,7 @@ impl GuardEngine {
                 &reason,
                 None,
                 Some("provenance.opaque_denied"),
-                verified_cert,
+                postamble.verified_cert.as_ref(),
             );
             self.log_event(AuditEvent::PolicyDecision {
                 action: net_act,
@@ -156,7 +238,7 @@ impl GuardEngine {
                 rule_id: Some("provenance.opaque_denied".into()),
                 cert_id,
             });
-            return GuardResponse::denied(reason, None);
+            return InnerStep::Complete(GuardResponse::denied(reason, None), postamble);
         }
 
         let now_secs = unix_now_secs();
@@ -199,7 +281,7 @@ impl GuardEngine {
                                     &reason,
                                     None,
                                     Some("provenance.opaque_denied"),
-                                    verified_cert,
+                                    postamble.verified_cert.as_ref(),
                                 );
                                 self.log_event(AuditEvent::PolicyDecision {
                                     action: net_act,
@@ -208,7 +290,10 @@ impl GuardEngine {
                                     rule_id: Some("provenance.opaque_denied".into()),
                                     cert_id,
                                 });
-                                return GuardResponse::denied(reason, None);
+                                return InnerStep::Complete(
+                                    GuardResponse::denied(reason, None),
+                                    postamble,
+                                );
                             }
                         };
                         deref_headers.push((k, val_str));
@@ -233,7 +318,7 @@ impl GuardEngine {
                             &reason,
                             None,
                             Some("provenance.opaque_denied"),
-                            verified_cert,
+                            postamble.verified_cert.as_ref(),
                         );
                         self.log_event(AuditEvent::PolicyDecision {
                             action: net_act,
@@ -242,7 +327,7 @@ impl GuardEngine {
                             rule_id: Some("provenance.opaque_denied".into()),
                             cert_id,
                         });
-                        return GuardResponse::denied(reason, None);
+                        return InnerStep::Complete(GuardResponse::denied(reason, None), postamble);
                     }
                 }
             }
@@ -278,7 +363,7 @@ impl GuardEngine {
                         &reason,
                         None,
                         Some("provenance.opaque_denied"),
-                        verified_cert,
+                        postamble.verified_cert.as_ref(),
                     );
                     self.log_event(AuditEvent::PolicyDecision {
                         action: net_act,
@@ -287,7 +372,7 @@ impl GuardEngine {
                         rule_id: Some("provenance.opaque_denied".into()),
                         cert_id,
                     });
-                    return GuardResponse::denied(reason, None);
+                    return InnerStep::Complete(GuardResponse::denied(reason, None), postamble);
                 }
             }
         } else {
@@ -314,7 +399,7 @@ impl GuardEngine {
                     &reason,
                     None,
                     Some("cedar.abac"),
-                    verified_cert,
+                    postamble.verified_cert.as_ref(),
                 );
                 self.log_event(AuditEvent::PolicyDecision {
                     action: net_act,
@@ -323,7 +408,7 @@ impl GuardEngine {
                     rule_id: Some("cedar.abac".into()),
                     cert_id,
                 });
-                return GuardResponse::denied(reason, None);
+                return InnerStep::Complete(GuardResponse::denied(reason, None), postamble);
             }
         }
         if let Decision::Deny { reason } = decision {
@@ -335,7 +420,7 @@ impl GuardEngine {
                 &reason,
                 None,
                 Some(matched_rule.as_str()),
-                verified_cert,
+                postamble.verified_cert.as_ref(),
             );
             self.log_event(AuditEvent::PolicyDecision {
                 action: net_act,
@@ -344,11 +429,14 @@ impl GuardEngine {
                 rule_id: Some(matched_rule),
                 cert_id,
             });
-            return GuardResponse::denied(
-                reason,
-                explained.remediation.or_else(|| {
-                    Some("Check allowed destinations via 'wardline check-net'.".into())
-                }),
+            return InnerStep::Complete(
+                GuardResponse::denied(
+                    reason,
+                    explained.remediation.or_else(|| {
+                        Some("Check allowed destinations via 'wardline check-net'.".into())
+                    }),
+                ),
+                postamble,
             );
         }
 
@@ -390,7 +478,7 @@ impl GuardEngine {
                     &reason,
                     None,
                     Some("provenance.tainted"),
-                    verified_cert,
+                    postamble.verified_cert.as_ref(),
                 );
                 self.log_event(AuditEvent::PolicyDecision {
                     action: net_act,
@@ -399,7 +487,7 @@ impl GuardEngine {
                     rule_id: Some("provenance.tainted".into()),
                     cert_id,
                 });
-                return GuardResponse::denied(reason, None);
+                return InnerStep::Complete(GuardResponse::denied(reason, None), postamble);
             } else if policy.manifest.provenance.require_approval_when_tainted
                 && matches!(decision, Decision::Allow)
             {
@@ -426,7 +514,7 @@ impl GuardEngine {
                     &reason,
                     None,
                     Some(matched_rule.as_str()),
-                    verified_cert,
+                    postamble.verified_cert.as_ref(),
                 );
                 self.log_event(AuditEvent::PolicyDecision {
                     action: net_act,
@@ -435,15 +523,18 @@ impl GuardEngine {
                     rule_id: Some(matched_rule),
                     cert_id,
                 });
-                return GuardResponse::denied(
-                    reason,
-                    explained.remediation.or_else(|| {
-                        Some("Check allowed destinations via 'wardline check-net'.".into())
-                    }),
+                return InnerStep::Complete(
+                    GuardResponse::denied(
+                        reason,
+                        explained.remediation.or_else(|| {
+                            Some("Check allowed destinations via 'wardline check-net'.".into())
+                        }),
+                    ),
+                    postamble,
                 );
             }
             Decision::RequireApproval { reason, scope_key } => {
-                let Some(ref store) = self.cfg.approvals else {
+                let Some(ref store) = self.approvals else {
                     zeroize_header_values(deref_headers);
                     let msg =
                         "network action requires approval without active ApprovalStore".to_string();
@@ -454,7 +545,7 @@ impl GuardEngine {
                         &msg,
                         None,
                         Some(matched_rule.as_str()),
-                        verified_cert,
+                        postamble.verified_cert.as_ref(),
                     );
                     self.log_event(AuditEvent::PolicyDecision {
                         action: net_act,
@@ -463,7 +554,7 @@ impl GuardEngine {
                         rule_id: Some(matched_rule),
                         cert_id,
                     });
-                    return GuardResponse::denied(msg, None);
+                    return InnerStep::Complete(GuardResponse::denied(msg, None), postamble);
                 };
                 let mut binding = Zeroizing::new(
                     serde_json::to_vec(&(&deref_headers, deref_body.as_slice()))
@@ -490,12 +581,15 @@ impl GuardEngine {
                             &msg,
                             None,
                             Some("approvals.digest_error"),
-                            verified_cert,
+                            postamble.verified_cert.as_ref(),
                         );
-                        return GuardResponse::Error {
-                            code: "digest_error".into(),
-                            message: msg,
-                        };
+                        return InnerStep::Complete(
+                            GuardResponse::Error {
+                                code: "digest_error".into(),
+                                message: msg,
+                            },
+                            postamble,
+                        );
                     }
                 };
                 if let Some(tid) = approval_ticket_id {
@@ -509,7 +603,7 @@ impl GuardEngine {
                             &msg,
                             None,
                             Some("approvals.invalid_ticket"),
-                            verified_cert,
+                            postamble.verified_cert.as_ref(),
                         );
                         self.log_event(AuditEvent::PolicyDecision {
                             action: net_act,
@@ -518,7 +612,7 @@ impl GuardEngine {
                             rule_id: Some("approvals.invalid_ticket".into()),
                             cert_id,
                         });
-                        return GuardResponse::denied(msg, None);
+                        return InnerStep::Complete(GuardResponse::denied(msg, None), postamble);
                     }
                     approval_granted = true;
                 } else {
@@ -538,7 +632,7 @@ impl GuardEngine {
                                 &reason,
                                 None,
                                 Some(matched_rule.as_str()),
-                                verified_cert,
+                                postamble.verified_cert.as_ref(),
                             );
                             self.log_event(AuditEvent::PolicyDecision {
                                 action: net_act,
@@ -547,12 +641,15 @@ impl GuardEngine {
                                 rule_id: Some(matched_rule),
                                 cert_id,
                             });
-                            return GuardResponse::ApprovalRequired {
-                                ticket_id: ticket.ticket_id,
-                                action_digest_hex: ticket.action_digest_hex,
-                                scope_key,
-                                reason,
-                            };
+                            return InnerStep::Complete(
+                                GuardResponse::ApprovalRequired {
+                                    ticket_id: ticket.ticket_id,
+                                    action_digest_hex: ticket.action_digest_hex,
+                                    scope_key,
+                                    reason,
+                                },
+                                postamble,
+                            );
                         }
                         Err(e) => {
                             let msg = e.to_string();
@@ -563,12 +660,15 @@ impl GuardEngine {
                                 &msg,
                                 None,
                                 Some("approvals.store_error"),
-                                verified_cert,
+                                postamble.verified_cert.as_ref(),
                             );
-                            return GuardResponse::Error {
-                                code: "approval_store_error".into(),
-                                message: msg,
-                            };
+                            return InnerStep::Complete(
+                                GuardResponse::Error {
+                                    code: "approval_store_error".into(),
+                                    message: msg,
+                                },
+                                postamble,
+                            );
                         }
                     }
                 }
@@ -597,32 +697,247 @@ impl GuardEngine {
                 extra_scrub_secrets.push((h_id, sec));
             }
         }
+        let opaque_generation = self.opaque_registry.generation();
 
-        let mut egress_req = EgressRequest {
+        let egress_req = ZeroizingEgressRequest(EgressRequest {
             method,
             url: url.clone(),
             headers: deref_headers,
             body: std::mem::take(&mut *deref_body),
             grant_id: grant_id.clone(),
             timeout_ms: timeout_ms.unwrap_or(u64::from(policy.manifest.execution.timeout_ms)),
+        });
+
+        let counted_setup_op = if self.current_session_phase() == SessionPhase::Setup {
+            self.in_flight_setup_ops = self.in_flight_setup_ops.saturating_add(1);
+            true
+        } else {
+            false
         };
 
-        let egress_res = execute_egress_with_cert_budgets(
-            &policy,
-            self.cfg.vault.as_ref(),
-            self.cfg.budgets.as_ref(),
-            &egress_req,
+        InnerStep::ExecuteHttpFetch(Box::new(PreparedHttpFetch {
+            action_id,
+            method,
+            url,
+            audit_url,
+            net_act,
+            parsed_host,
+            grant_id,
+            matched_rule,
+            policy,
             approval_granted,
-            extra_scrub_secrets,
             cert_budget_bytes,
-            &cert_budgets,
-        );
-        egress_req.body.zeroize();
-        zeroize_header_values(egress_req.headers);
+            cert_budgets,
+            extra_scrub_secrets,
+            opaque_generation,
+            egress_req: Some(egress_req),
+            vault: self.vault.clone(),
+            budgets: self.budgets.clone(),
+            lease: InFlightLease {
+                scoped_agent_id,
+                escrow_tx_id: None,
+                counted_host_exec: false,
+                counted_setup_op,
+            },
+            postamble,
+        }))
+    }
 
+    pub(crate) fn finish_http_fetch(
+        &mut self,
+        prepared: Box<PreparedHttpFetch>,
+        egress_res: Result<EgressResponse, EgressError>,
+    ) -> GuardResponse {
+        // Unconditionally release in-flight leases FIRST.
+        self.release_in_flight_lease(&prepared.lease);
+
+        let PreparedHttpFetch {
+            action_id,
+            method,
+            url,
+            audit_url,
+            net_act,
+            parsed_host,
+            grant_id,
+            matched_rule,
+            policy,
+            cert_budget_bytes,
+            cert_budgets,
+            opaque_generation,
+            lease,
+            postamble,
+            ..
+        } = *prepared;
+
+        let subagent_revoked = lease
+            .scoped_agent_id
+            .as_deref()
+            .is_some_and(|aid| !self.subagents.is_active_lineage(aid));
+        let was_already_lockdown = self.behavioral_guard.as_mut().is_some_and(|bg| {
+            let st = bg.check_state(unix_now_secs());
+            st.tripped && matches!(st.action, None | Some(AnomalyAction::Lockdown))
+        });
+        let panic_tainted = self
+            .wal
+            .as_ref()
+            .is_some_and(|w| is_tainted_marker_present(w.path()));
+        let deny_all_lockdown = self.deny_all_lockdown;
+
+        let resp = if let Some(ref aid) = lease.scoped_agent_id {
+            if subagent_revoked {
+                self.finish_http_fetch_body(
+                    action_id,
+                    method,
+                    url,
+                    audit_url,
+                    net_act,
+                    parsed_host,
+                    grant_id,
+                    matched_rule,
+                    policy,
+                    cert_budget_bytes,
+                    cert_budgets,
+                    opaque_generation,
+                    postamble.verified_cert.as_ref(),
+                    egress_res,
+                    true,
+                    was_already_lockdown,
+                    panic_tainted,
+                    deny_all_lockdown,
+                )
+            } else {
+                let isolated_escrow = self.subagents.is_isolated_escrow(aid).unwrap_or(false);
+                match self.subagents.take_exec_state(aid) {
+                    Ok(sub_state) => {
+                        let guard =
+                            ScopedStateGuard::enter(self, aid.clone(), sub_state, isolated_escrow);
+                        let res = guard.engine.finish_http_fetch_body(
+                            action_id,
+                            method,
+                            url,
+                            audit_url,
+                            net_act,
+                            parsed_host,
+                            grant_id,
+                            matched_rule,
+                            policy,
+                            cert_budget_bytes,
+                            cert_budgets,
+                            opaque_generation,
+                            postamble.verified_cert.as_ref(),
+                            egress_res,
+                            false,
+                            was_already_lockdown,
+                            panic_tainted,
+                            deny_all_lockdown,
+                        );
+                        drop(guard);
+                        res
+                    }
+                    Err(_) => self.finish_http_fetch_body(
+                        action_id,
+                        method,
+                        url,
+                        audit_url,
+                        net_act,
+                        parsed_host,
+                        grant_id,
+                        matched_rule,
+                        policy,
+                        cert_budget_bytes,
+                        cert_budgets,
+                        opaque_generation,
+                        postamble.verified_cert.as_ref(),
+                        egress_res,
+                        true,
+                        was_already_lockdown,
+                        panic_tainted,
+                        deny_all_lockdown,
+                    ),
+                }
+            }
+        } else {
+            self.finish_http_fetch_body(
+                action_id,
+                method,
+                url,
+                audit_url,
+                net_act,
+                parsed_host,
+                grant_id,
+                matched_rule,
+                policy,
+                cert_budget_bytes,
+                cert_budgets,
+                opaque_generation,
+                postamble.verified_cert.as_ref(),
+                egress_res,
+                false,
+                was_already_lockdown,
+                panic_tainted,
+                deny_all_lockdown,
+            )
+        };
+
+        self.apply_request_postamble(&postamble, &resp);
+        resp
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_http_fetch_body(
+        &mut self,
+        action_id: String,
+        method: NetMethod,
+        url: String,
+        audit_url: String,
+        net_act: String,
+        parsed_host: Option<String>,
+        grant_id: Option<String>,
+        matched_rule: String,
+        policy: CompiledPolicy,
+        cert_budget_bytes: Option<u64>,
+        cert_budgets: Vec<(String, u64)>,
+        opaque_generation: u64,
+        verified_cert: Option<&VerifiedCertInfo>,
+        egress_res: Result<EgressResponse, EgressError>,
+        subagent_revoked: bool,
+        was_already_lockdown: bool,
+        panic_tainted: bool,
+        deny_all_lockdown: bool,
+    ) -> GuardResponse {
+        let cert_id = verified_cert.map(|c| c.leaf_cert_id.to_string());
         match egress_res {
             Ok(mut resp) => {
                 let mut scrub_hits = resp.registered_scrub_hits;
+
+                // R4: Post-scrub against opaque handles minted/dereferenced during Phase 2.
+                if !subagent_revoked && self.opaque_registry.generation() != opaque_generation {
+                    let active_opaque = self
+                        .opaque_registry
+                        .active_secret_payloads_for_scrubbing(unix_now_secs());
+                    if !active_opaque.is_empty() {
+                        let expanded = expand_secret_scrub_variants(active_opaque);
+                        let mut scrubber = StreamingScrubber::from_secret_bytes(expanded);
+                        let before_body = scrubber.scrubbed_hits();
+                        let mut scrubbed_body =
+                            scrubber.push_chunk(resp.body_utf8_lossy.as_bytes());
+                        scrubbed_body.extend_from_slice(&scrubber.finish());
+                        if scrubber.scrubbed_hits() > before_body {
+                            resp.body_utf8_lossy =
+                                String::from_utf8_lossy(&scrubbed_body).into_owned();
+                        }
+                        for (_, v) in &mut resp.headers {
+                            let before_hdr = scrubber.scrubbed_hits();
+                            let mut scrubbed_hdr = scrubber.push_chunk(v.as_bytes());
+                            scrubbed_hdr.extend_from_slice(&scrubber.finish());
+                            if scrubber.scrubbed_hits() > before_hdr {
+                                *v = String::from_utf8_lossy(&scrubbed_hdr).into_owned();
+                            }
+                        }
+                        scrub_hits = scrub_hits.saturating_add(scrubber.scrubbed_hits());
+                    }
+                }
+
                 if self.redact_unregistered_secrets {
                     let (redacted_body, body_findings) =
                         wardline_vault::redact_detected_secrets(resp.body_utf8_lossy.as_bytes());
@@ -642,17 +957,26 @@ impl GuardEngine {
                 if scrub_hits > 0 {
                     self.record_behavioral_secret_scrub(scrub_hits);
                 }
-                if policy.manifest.provenance.enabled
-                    && policy.manifest.provenance.taint_external_http
-                    && !policy.is_trusted_http_source(&url)
-                {
-                    let src_host = parsed_host.as_deref().unwrap_or(audit_url.as_str());
-                    self.ratchet_provenance(
-                        Some(IntegrityLevel::Untrusted),
-                        None,
-                        format!("http:{src_host}"),
-                    );
+
+                // R4 + R6: Fail-closed taint union across snapshot policy and live reloaded policy.
+                if !subagent_revoked {
+                    let current_policy = self.effective_policy();
+                    let should_taint = (policy.manifest.provenance.enabled
+                        && policy.manifest.provenance.taint_external_http
+                        && !policy.is_trusted_http_source(&url))
+                        || (current_policy.manifest.provenance.enabled
+                            && current_policy.manifest.provenance.taint_external_http
+                            && !current_policy.is_trusted_http_source(&url));
+                    if should_taint {
+                        let src_host = parsed_host.as_deref().unwrap_or(audit_url.as_str());
+                        self.ratchet_provenance(
+                            Some(IntegrityLevel::Untrusted),
+                            None,
+                            format!("http:{src_host}"),
+                        );
+                    }
                 }
+
                 if let Some(ref gid) = grant_id {
                     self.log_event(AuditEvent::VaultAccess {
                         grant_id: gid.clone(),
@@ -660,6 +984,106 @@ impl GuardEngine {
                         cert_id: cert_id.clone(),
                     });
                 }
+                self.log_event(AuditEvent::EgressRequest {
+                    method: format!("{method:?}"),
+                    destination: audit_url,
+                    status: resp.status_code,
+                    bytes_transferred: resp.bytes_received,
+                    rule_id: Some(matched_rule.clone()),
+                    cert_id: cert_id.clone(),
+                });
+
+                if subagent_revoked {
+                    let reason = "subagent revoked while operation was in flight".to_string();
+                    self.record_outcome(
+                        action_id,
+                        &net_act,
+                        "deny",
+                        &reason,
+                        None,
+                        Some("subagent.revoked_in_flight"),
+                        verified_cert,
+                    );
+                    self.log_event(AuditEvent::PolicyDecision {
+                        action: net_act,
+                        decision: "deny".into(),
+                        reason: reason.clone(),
+                        rule_id: Some("subagent.revoked_in_flight".into()),
+                        cert_id,
+                    });
+                    return GuardResponse::denied(reason, None);
+                }
+                if panic_tainted {
+                    let reason =
+                        "audit log became panic-frozen while operation was in flight".to_string();
+                    self.record_outcome(
+                        action_id,
+                        &net_act,
+                        "deny",
+                        &reason,
+                        None,
+                        Some("audit.panic_frozen"),
+                        verified_cert,
+                    );
+                    return GuardResponse::denied(
+                        reason,
+                        Some(
+                            "Inspect the '.tainted' killswitch marker and run 'wardline audit verify'."
+                                .into(),
+                        ),
+                    );
+                }
+                if was_already_lockdown {
+                    let reason =
+                        "behavioral anomaly circuit breaker tripped (lockdown) while operation was in flight"
+                            .to_string();
+                    self.record_outcome(
+                        action_id,
+                        &net_act,
+                        "deny",
+                        &reason,
+                        None,
+                        Some("behavioral.circuit_breaker"),
+                        verified_cert,
+                    );
+                    self.log_event(AuditEvent::PolicyDecision {
+                        action: net_act,
+                        decision: "deny".into(),
+                        reason: reason.clone(),
+                        rule_id: Some("behavioral.circuit_breaker".into()),
+                        cert_id,
+                    });
+                    return GuardResponse::denied(reason, None);
+                }
+                if deny_all_lockdown {
+                    let reason =
+                        "guard entered fail-closed deny-all lockdown while operation was in flight"
+                            .to_string();
+                    self.record_outcome(
+                        action_id,
+                        &net_act,
+                        "deny",
+                        &reason,
+                        None,
+                        Some("policy.deny_all_lockdown"),
+                        verified_cert,
+                    );
+                    self.log_event(AuditEvent::PolicyDecision {
+                        action: net_act,
+                        decision: "deny".into(),
+                        reason: reason.clone(),
+                        rule_id: Some("policy.deny_all_lockdown".into()),
+                        cert_id,
+                    });
+                    return GuardResponse::denied(
+                        reason,
+                        Some(
+                            "Fix the policy file and invoke 'wardline policy reload' to restore operation."
+                                .into(),
+                        ),
+                    );
+                }
+
                 self.record_outcome(
                     action_id,
                     &net_act,
@@ -669,17 +1093,29 @@ impl GuardEngine {
                     Some(matched_rule.as_str()),
                     verified_cert,
                 );
-                self.log_event(AuditEvent::EgressRequest {
-                    method: format!("{method:?}"),
-                    destination: audit_url,
-                    status: resp.status_code,
-                    bytes_transferred: resp.bytes_received,
-                    rule_id: Some(matched_rule),
-                    cert_id,
-                });
                 GuardResponse::Ok {
                     payload: serde_json::to_value(resp).unwrap_or_default(),
                 }
+            }
+            Err(_) if subagent_revoked => {
+                let reason = "subagent revoked while operation was in flight".to_string();
+                self.record_outcome(
+                    action_id,
+                    &net_act,
+                    "deny",
+                    &reason,
+                    None,
+                    Some("subagent.revoked_in_flight"),
+                    verified_cert,
+                );
+                self.log_event(AuditEvent::PolicyDecision {
+                    action: net_act,
+                    decision: "deny".into(),
+                    reason: reason.clone(),
+                    rule_id: Some("subagent.revoked_in_flight".into()),
+                    cert_id,
+                });
+                GuardResponse::denied(reason, None)
             }
             Err(EgressError::PolicyDenied(r)) => {
                 self.record_outcome(

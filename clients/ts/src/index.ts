@@ -10,6 +10,7 @@ const WIN_PIPE_PREFIX = "\\\\.\\pipe\\";
 const WIN_PIPE_COMPONENT_RE = /^[A-Za-z0-9._-]+$/;
 export const MAX_IPC_FRAME_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_TIMEOUT_MS = 30_000;
+export const MAX_TIMEOUT_MS = 2_147_483_647;
 const PIPE_BUSY_MAX_RETRIES = 40;
 export const EXIT_RUNTIME_ERROR = 1;
 export const EXIT_DENIED = 2;
@@ -261,8 +262,15 @@ export function verifyUnixSocketPath(pipeName: string): void {
 }
 
 function validateTimeoutMs(timeoutMs: number): number {
-  if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-    throw new WardlineError(`timeoutMs must be a positive finite number, got ${String(timeoutMs)}`);
+  if (
+    typeof timeoutMs !== "number" ||
+    !Number.isFinite(timeoutMs) ||
+    timeoutMs <= 0 ||
+    timeoutMs > MAX_TIMEOUT_MS
+  ) {
+    throw new WardlineError(
+      `timeoutMs must be a positive finite number <= ${MAX_TIMEOUT_MS}, got ${String(timeoutMs)}`,
+    );
   }
   return timeoutMs;
 }
@@ -1107,7 +1115,8 @@ export class WardlineClient {
               try {
                 const full = Buffer.concat(chunks, totalBytes);
                 const jsonBytes = full.subarray(4, expectedTotal);
-                resolve(JSON.parse(jsonBytes.toString("utf8")) as GuardResponse);
+                const jsonText = new TextDecoder("utf-8", { fatal: true }).decode(jsonBytes);
+                resolve(JSON.parse(jsonText) as GuardResponse);
               } catch (e) {
                 reject(e);
               }

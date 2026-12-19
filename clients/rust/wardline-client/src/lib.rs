@@ -13,6 +13,8 @@ use uuid::Uuid;
 pub const MAX_IPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const EXIT_APPROVAL_REQUIRED: i32 = 3;
 pub const DEFAULT_IPC_TIMEOUT: Duration = Duration::from_secs(30);
+pub const MAX_IPC_TIMEOUT: Duration = Duration::from_millis(86_400_000);
+const IPC_READ_CHUNK_BYTES: usize = 64 * 1024;
 #[cfg(any(windows, test))]
 const WIN_ERROR_PIPE_BUSY: i32 = 231;
 const PIPE_BUSY_MAX_RETRIES: usize = 40;
@@ -228,6 +230,14 @@ fn is_unix_connect_retryable(err: &std::io::Error) -> bool {
     )
 }
 
+fn clamp_timeout(timeout: Duration) -> Duration {
+    if timeout.is_zero() {
+        DEFAULT_IPC_TIMEOUT
+    } else {
+        timeout.min(MAX_IPC_TIMEOUT)
+    }
+}
+
 fn connect_with_retry<T, F, P>(
     timeout: Duration,
     mut connect: F,
@@ -238,22 +248,28 @@ where
     F: FnMut() -> std::io::Result<T>,
     P: Fn(&std::io::Error) -> bool,
 {
-    let deadline = Instant::now() + timeout;
+    let effective = clamp_timeout(timeout);
+    let deadline = Instant::now()
+        .checked_add(effective)
+        .or_else(|| Instant::now().checked_add(DEFAULT_IPC_TIMEOUT));
     let mut last_err = None;
     for attempt in 0..=PIPE_BUSY_MAX_RETRIES {
         match connect() {
             Ok(conn) => return Ok(conn),
             Err(err) => {
                 if is_retryable(&err) && attempt < PIPE_BUSY_MAX_RETRIES {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        return Err(ClientError::Io(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            timeout_msg,
-                        )));
-                    }
-                    let sleep_for =
-                        pipe_busy_backoff(attempt).min(deadline.saturating_duration_since(now));
+                    let sleep_for = if let Some(dl) = deadline {
+                        let now = Instant::now();
+                        if now >= dl {
+                            return Err(ClientError::Io(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                timeout_msg,
+                            )));
+                        }
+                        pipe_busy_backoff(attempt).min(dl.saturating_duration_since(now))
+                    } else {
+                        pipe_busy_backoff(attempt)
+                    };
                     last_err = Some(err);
                     thread::sleep(sleep_for);
                     continue;
@@ -473,8 +489,14 @@ pub fn read_ipc_frame<R: Read>(reader: &mut R) -> Result<GuardResponse, ClientEr
     if len == 0 || len > MAX_IPC_FRAME_BYTES {
         return Err(ClientError::InvalidFrame(len));
     }
-    let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf)?;
+    let mut buf = Vec::with_capacity(len.min(IPC_READ_CHUNK_BYTES));
+    let n = reader.by_ref().take(len as u64).read_to_end(&mut buf)?;
+    if n != len {
+        return Err(ClientError::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!("truncated IPC frame body: expected {len} bytes, got {n}"),
+        )));
+    }
     Ok(serde_json::from_slice(&buf)?)
 }
 
@@ -856,20 +878,12 @@ impl WardlineClient {
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = if timeout.is_zero() {
-            DEFAULT_IPC_TIMEOUT
-        } else {
-            timeout
-        };
+        self.timeout = clamp_timeout(timeout);
         self
     }
 
     fn effective_timeout(&self) -> Duration {
-        if self.timeout.is_zero() {
-            DEFAULT_IPC_TIMEOUT
-        } else {
-            self.timeout
-        }
+        clamp_timeout(self.timeout)
     }
 
     pub fn pipe_request(&self, req: &Value) -> Result<GuardResponse, ClientError> {
@@ -1656,6 +1670,84 @@ mod tests {
             client.with_timeout(Duration::ZERO).timeout,
             DEFAULT_IPC_TIMEOUT
         );
+    }
+
+    #[test]
+    fn read_ipc_frame_handles_truncated_max_len_and_large_payload() {
+        // 4-byte 16 MiB header with 0 payload bytes must fail with UnexpectedEof without upfront 16 MiB allocation.
+        let hdr_only = (MAX_IPC_FRAME_BYTES as u32).to_le_bytes();
+        let err = read_ipc_frame(&mut Cursor::new(&hdr_only[..]))
+            .expect_err("truncated 16 MiB header must fail");
+        assert!(
+            matches!(err, ClientError::Io(ref e) if e.kind() == std::io::ErrorKind::UnexpectedEof),
+            "expected UnexpectedEof, got {err:?}"
+        );
+
+        // 4-byte 16 MiB header with small partial body also fails cleanly with UnexpectedEof.
+        let mut partial = hdr_only.to_vec();
+        partial.extend_from_slice(br#"{"status":"ok"#);
+        let partial_err = read_ipc_frame(&mut Cursor::new(&partial))
+            .expect_err("truncated partial body must fail");
+        assert!(
+            matches!(partial_err, ClientError::Io(ref e) if e.kind() == std::io::ErrorKind::UnexpectedEof),
+            "expected UnexpectedEof, got {partial_err:?}"
+        );
+
+        // Zero and >MAX_IPC_FRAME_BYTES headers fail with InvalidFrame.
+        let zero_hdr = 0u32.to_le_bytes();
+        assert!(matches!(
+            read_ipc_frame(&mut Cursor::new(&zero_hdr[..])),
+            Err(ClientError::InvalidFrame(0))
+        ));
+        let over_hdr = ((MAX_IPC_FRAME_BYTES + 1) as u32).to_le_bytes();
+        assert!(matches!(
+            read_ipc_frame(&mut Cursor::new(&over_hdr[..])),
+            Err(ClientError::InvalidFrame(n)) if n == MAX_IPC_FRAME_BYTES + 1
+        ));
+
+        // Multi-chunk (>64 KiB) valid response roundtrips cleanly.
+        let big = "a".repeat(100_000);
+        let resp = GuardResponse::Ok {
+            payload: serde_json::json!({ "blob": big }),
+        };
+        let encoded = encode_ipc_frame(&resp).expect("encode large frame");
+        assert!(encoded.len() > IPC_READ_CHUNK_BYTES);
+        let decoded = read_ipc_frame(&mut Cursor::new(encoded)).expect("decode large frame");
+        assert_eq!(decoded, resp);
+    }
+
+    #[test]
+    fn extreme_timeout_duration_is_capped_and_never_panics() {
+        let capped = WardlineClient::default().with_timeout(Duration::MAX);
+        assert_eq!(capped.timeout, MAX_IPC_TIMEOUT);
+        assert_eq!(capped.effective_timeout(), MAX_IPC_TIMEOUT);
+
+        let direct = WardlineClient {
+            timeout: Duration::MAX,
+            ..Default::default()
+        };
+        assert_eq!(direct.effective_timeout(), MAX_IPC_TIMEOUT);
+
+        let ok = connect_with_retry(
+            Duration::MAX,
+            || Ok::<_, std::io::Error>("connected"),
+            is_unix_connect_retryable,
+            "timed out",
+        )
+        .expect("connect_with_retry(Duration::MAX) must not panic");
+        assert_eq!(ok, "connected");
+
+        let refused = connect_with_retry::<(), _, _>(
+            Duration::MAX,
+            || Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused)),
+            is_unix_connect_retryable,
+            "timed out",
+        )
+        .expect_err("non-retryable error must fail cleanly");
+        assert!(matches!(
+            refused,
+            ClientError::Io(ref e) if e.kind() == std::io::ErrorKind::ConnectionRefused
+        ));
     }
 
     #[test]

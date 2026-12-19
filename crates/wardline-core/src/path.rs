@@ -353,18 +353,16 @@ pub fn path_matches_glob(path: &str, pattern: &str) -> bool {
     }
 
     // Trailing `/**` also matches the exact stripped prefix without a trailing slash
-    // (e.g. `/v1/admin/**` matches `/v1/admin`).
+    // (e.g. `/v1/admin/**` matches `/v1/admin`). Strip all trailing `/**` segments first
+    // so repeated `/**/**/...` patterns invoke `glob_match_chars` at most once.
     let mut trimmed = g_str.as_str();
     while let Some(stripped) = trimmed.strip_suffix("/**") {
         if stripped.is_empty() {
             break;
         }
-        if glob_match_chars(&p_str, stripped) {
-            return true;
-        }
         trimmed = stripped;
     }
-    false
+    trimmed.len() < g_str.len() && glob_match_chars(&p_str, trimmed)
 }
 
 fn glob_match_chars(text: &str, pat: &str) -> bool {
@@ -598,5 +596,26 @@ mod tests {
         assert!(path_matches_glob("/v1/admin/users/42", "/v1/admin/**"));
         assert!(!path_matches_glob("/v1/administrator", "/v1/admin/**"));
         assert!(path_matches_glob("workspace/secrets", "**/secrets/**"));
+    }
+
+    #[test]
+    fn repeated_trailing_double_star_avoids_quadratic_rescan() {
+        let pat = format!("a{}", "/**".repeat(500));
+        let start = std::time::Instant::now();
+        assert!(!path_matches_glob("b/c/d/e/f/g/h/i/j", &pat));
+        let budget = if cfg!(debug_assertions) {
+            std::time::Duration::from_secs(1)
+        } else {
+            std::time::Duration::from_millis(200)
+        };
+        assert!(
+            start.elapsed() < budget,
+            "repeated trailing /** took {:?}",
+            start.elapsed()
+        );
+        assert!(path_matches_glob("a", "a/**"));
+        assert!(path_matches_glob("a/b/c", "a/**"));
+        assert!(path_matches_glob("a", &pat));
+        assert!(path_matches_glob("a/b/c", &pat));
     }
 }

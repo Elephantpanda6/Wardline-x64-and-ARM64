@@ -28,7 +28,8 @@ pub use siem::{
 pub use tail::{tail_audit_log, TailOptions, TailSummary};
 pub use wal::{
     compute_argv_digest_hex, read_log_frames, verify_and_read_log_frames, verify_log_file,
-    verify_log_file_tail_window, AuditEvent, AuditFrame, LogVerifyReport, WalWriter, WAL_MAGIC,
+    verify_log_file_tail_window, verify_log_file_tail_window_with_checkpoint, AuditEvent,
+    AuditFrame, LogVerifyReport, WalWriter, WAL_MAGIC,
 };
 
 /// Recomputes the canonical BLAKE3 record digest for an in-memory [`AuditFrame`] using the same

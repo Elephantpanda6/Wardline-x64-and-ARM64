@@ -18,7 +18,10 @@ fuzz_target!(|data: &[u8]| {
         let mut has_cl = false;
         let mut has_te = false;
         for (name, val) in &headers {
-            assert!(!name.is_empty(), "parsed HTTP header name must not be empty");
+            assert!(
+                !name.is_empty(),
+                "parsed HTTP header name must not be empty"
+            );
             assert!(
                 !val.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0),
                 "header value contained forbidden control byte"

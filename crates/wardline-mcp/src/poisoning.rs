@@ -16,6 +16,12 @@ use crate::fs_safe::read_regular_file_string_bounded;
 const TOOL_PIN_DOMAIN: &[u8] = b"wardline.mcp.tool.pin.v1\0";
 const PIN_LOCKFILE_VERSION: u32 = 1;
 const MAX_SCHEMA_DEPTH: usize = 64;
+const MAX_TOOL_NAME_BYTES: usize = 256;
+const MAX_DISPLAY_TOOL_NAME_CHARS: usize = 128;
+const MAX_SCHEMA_NODES: usize = 4_096;
+const MAX_POISON_FINDINGS: usize = 64;
+const MAX_FIELD_PATH_BYTES: usize = 256;
+const MAX_CANONICAL_JSON_BYTES: usize = 2 * 1024 * 1024;
 
 /// Maximum permitted byte length for an MCP tool description before flagging padding-bomb risk.
 pub const MAX_TOOL_DESCRIPTION_BYTES: usize = 8 * 1024;
@@ -92,49 +98,104 @@ struct PinLockFile {
     pins: Vec<ToolPinEntry>,
 }
 
-fn write_canonical_json(value: &Value, depth: usize, out: &mut String) {
+fn push_canonical_bounded(out: &mut String, piece: &str, truncated: &mut bool) -> bool {
+    if *truncated || piece.len() > MAX_CANONICAL_JSON_BYTES.saturating_sub(out.len()) {
+        *truncated = true;
+        return false;
+    }
+    out.push_str(piece);
+    true
+}
+
+fn push_canonical_checked(out: &mut String, piece: &str) -> Result<(), String> {
+    if piece.len() > MAX_CANONICAL_JSON_BYTES.saturating_sub(out.len()) {
+        return Err(format!(
+            "tool definition canonical JSON exceeds maximum size of {MAX_CANONICAL_JSON_BYTES} bytes"
+        ));
+    }
+    out.push_str(piece);
+    Ok(())
+}
+
+fn write_canonical_json(value: &Value, depth: usize, out: &mut String, truncated: &mut bool) {
+    if *truncated {
+        return;
+    }
     if depth > MAX_SCHEMA_DEPTH {
-        out.push_str("\"<depth_exceeded>\"");
+        let _ = push_canonical_bounded(out, "\"<depth_exceeded>\"", truncated);
         return;
     }
     match value {
-        Value::Null => out.push_str("null"),
-        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Number(n) => out.push_str(&n.to_string()),
+        Value::Null => {
+            let _ = push_canonical_bounded(out, "null", truncated);
+        }
+        Value::Bool(b) => {
+            let _ = push_canonical_bounded(out, if *b { "true" } else { "false" }, truncated);
+        }
+        Value::Number(n) => {
+            let rendered = n.to_string();
+            let _ = push_canonical_bounded(out, &rendered, truncated);
+        }
         Value::String(s) => {
+            if s.len().saturating_add(2) > MAX_CANONICAL_JSON_BYTES.saturating_sub(out.len()) {
+                *truncated = true;
+                return;
+            }
             if let Ok(encoded) = serde_json::to_string(s) {
-                out.push_str(&encoded);
+                let _ = push_canonical_bounded(out, &encoded, truncated);
             } else {
-                out.push_str("\"\"");
+                let _ = push_canonical_bounded(out, "\"\"", truncated);
             }
         }
         Value::Array(items) => {
-            out.push('[');
-            for (idx, item) in items.iter().enumerate() {
-                if idx > 0 {
-                    out.push(',');
-                }
-                write_canonical_json(item, depth + 1, out);
+            if !push_canonical_bounded(out, "[", truncated) {
+                return;
             }
-            out.push(']');
+            for (idx, item) in items.iter().enumerate() {
+                if *truncated {
+                    return;
+                }
+                if idx > 0 && !push_canonical_bounded(out, ",", truncated) {
+                    return;
+                }
+                write_canonical_json(item, depth + 1, out, truncated);
+            }
+            let _ = push_canonical_bounded(out, "]", truncated);
         }
         Value::Object(map) => {
+            if map.len().saturating_mul(4) > MAX_CANONICAL_JSON_BYTES.saturating_sub(out.len()) {
+                *truncated = true;
+                return;
+            }
+            if !push_canonical_bounded(out, "{", truncated) {
+                return;
+            }
             let mut entries: Vec<(&String, &Value)> = map.iter().collect();
             entries.sort_by_key(|(ka, _)| *ka);
-            out.push('{');
             for (idx, (k, v)) in entries.into_iter().enumerate() {
-                if idx > 0 {
-                    out.push(',');
+                if *truncated {
+                    return;
+                }
+                if idx > 0 && !push_canonical_bounded(out, ",", truncated) {
+                    return;
+                }
+                if k.len().saturating_add(2) > MAX_CANONICAL_JSON_BYTES.saturating_sub(out.len()) {
+                    *truncated = true;
+                    return;
                 }
                 if let Ok(encoded_k) = serde_json::to_string(k) {
-                    out.push_str(&encoded_k);
-                } else {
-                    out.push_str("\"\"");
+                    if !push_canonical_bounded(out, &encoded_k, truncated) {
+                        return;
+                    }
+                } else if !push_canonical_bounded(out, "\"\"", truncated) {
+                    return;
                 }
-                out.push(':');
-                write_canonical_json(v, depth + 1, out);
+                if !push_canonical_bounded(out, ":", truncated) {
+                    return;
+                }
+                write_canonical_json(v, depth + 1, out, truncated);
             }
-            out.push('}');
+            let _ = push_canonical_bounded(out, "}", truncated);
         }
     }
 }
@@ -150,46 +211,65 @@ fn write_canonical_json_checked(
         ));
     }
     match value {
-        Value::Null => out.push_str("null"),
-        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Number(n) => out.push_str(&n.to_string()),
+        Value::Null => push_canonical_checked(out, "null")?,
+        Value::Bool(b) => push_canonical_checked(out, if *b { "true" } else { "false" })?,
+        Value::Number(n) => {
+            let rendered = n.to_string();
+            push_canonical_checked(out, &rendered)?;
+        }
         Value::String(s) => {
+            if s.len().saturating_add(2) > MAX_CANONICAL_JSON_BYTES.saturating_sub(out.len()) {
+                return Err(format!(
+                    "tool definition canonical JSON exceeds maximum size of {MAX_CANONICAL_JSON_BYTES} bytes"
+                ));
+            }
             let encoded = serde_json::to_string(s)
                 .map_err(|e| format!("failed canonicalizing tool JSON string: {e}"))?;
-            out.push_str(&encoded);
+            push_canonical_checked(out, &encoded)?;
         }
         Value::Array(items) => {
-            out.push('[');
+            push_canonical_checked(out, "[")?;
             for (idx, item) in items.iter().enumerate() {
                 if idx > 0 {
-                    out.push(',');
+                    push_canonical_checked(out, ",")?;
                 }
                 write_canonical_json_checked(item, depth + 1, out)?;
             }
-            out.push(']');
+            push_canonical_checked(out, "]")?;
         }
         Value::Object(map) => {
+            if map.len().saturating_mul(4) > MAX_CANONICAL_JSON_BYTES.saturating_sub(out.len()) {
+                return Err(format!(
+                    "tool definition canonical JSON exceeds maximum size of {MAX_CANONICAL_JSON_BYTES} bytes"
+                ));
+            }
             let mut entries: Vec<(&String, &Value)> = map.iter().collect();
             entries.sort_by_key(|(ka, _)| *ka);
-            out.push('{');
+            push_canonical_checked(out, "{")?;
             for (idx, (k, v)) in entries.into_iter().enumerate() {
                 if idx > 0 {
-                    out.push(',');
+                    push_canonical_checked(out, ",")?;
+                }
+                if k.len().saturating_add(2) > MAX_CANONICAL_JSON_BYTES.saturating_sub(out.len()) {
+                    return Err(format!(
+                        "tool definition canonical JSON exceeds maximum size of {MAX_CANONICAL_JSON_BYTES} bytes"
+                    ));
                 }
                 let encoded_k = serde_json::to_string(k)
                     .map_err(|e| format!("failed canonicalizing tool JSON key: {e}"))?;
-                out.push_str(&encoded_k);
-                out.push(':');
+                push_canonical_checked(out, &encoded_k)?;
+                push_canonical_checked(out, ":")?;
                 write_canonical_json_checked(v, depth + 1, out)?;
             }
-            out.push('}');
+            push_canonical_checked(out, "}")?;
         }
     }
     Ok(())
 }
 
 /// Fallible canonical BLAKE3 digest (64-char lowercase hex) over the entire MCP tool definition
-/// with recursively sorted JSON object keys. Fails closed if nesting exceeds `MAX_SCHEMA_DEPTH`.
+/// with recursively sorted JSON object keys. Fails closed if nesting exceeds `MAX_SCHEMA_DEPTH`
+/// or canonical output exceeds 2 MiB.
 pub fn try_canonical_tool_digest(tool: &Value) -> Result<String, String> {
     let mut canonical_json = String::new();
     write_canonical_json_checked(tool, 0, &mut canonical_json)?;
@@ -204,11 +284,15 @@ pub fn try_canonical_tool_digest(tool: &Value) -> Result<String, String> {
 /// entire canonicalized MCP tool definition with recursively sorted JSON object keys.
 pub fn canonical_tool_digest(tool: &Value) -> String {
     let mut canonical_json = String::new();
-    write_canonical_json(tool, 0, &mut canonical_json);
+    let mut truncated = false;
+    write_canonical_json(tool, 0, &mut canonical_json, &mut truncated);
 
     let mut hasher = blake3::Hasher::new();
     hasher.update(TOOL_PIN_DOMAIN);
     hasher.update(canonical_json.as_bytes());
+    if truncated {
+        hasher.update(b"\0<size_exceeded>");
+    }
     hex::encode(hasher.finalize().as_bytes())
 }
 
@@ -430,12 +514,115 @@ fn sanitize_key_segment(key: &str) -> String {
     }
 }
 
-fn scan_text_field(
-    tool_name: &str,
-    field_path: &str,
-    text: &str,
-    findings: &mut Vec<PoisonFinding>,
-) {
+struct ScanState<'a> {
+    tool_name: &'a str,
+    nodes_visited: usize,
+    findings: Vec<PoisonFinding>,
+    aborted: bool,
+}
+
+impl<'a> ScanState<'a> {
+    fn new(tool_name: &'a str) -> Self {
+        Self {
+            tool_name,
+            nodes_visited: 0,
+            findings: Vec::new(),
+            aborted: false,
+        }
+    }
+
+    fn abort_complexity(&mut self, detail: String) {
+        if self.aborted {
+            return;
+        }
+        self.aborted = true;
+        if self.findings.len() >= MAX_POISON_FINDINGS {
+            if let Some(pos) = self
+                .findings
+                .iter()
+                .rposition(|f| f.severity != PoisonSeverity::High)
+            {
+                self.findings.remove(pos);
+            } else {
+                self.findings.pop();
+            }
+        }
+        self.findings.push(PoisonFinding {
+            tool_name: self.tool_name.to_string(),
+            kind: "schema_complexity_exceeded".to_string(),
+            severity: PoisonSeverity::High,
+            detail,
+        });
+    }
+
+    fn push_finding(&mut self, kind: &str, severity: PoisonSeverity, detail: String) -> bool {
+        if self.aborted {
+            return false;
+        }
+        if self.findings.len() >= MAX_POISON_FINDINGS {
+            self.abort_complexity(format!(
+                "tool definition exceeded maximum of {MAX_POISON_FINDINGS} poisoning findings"
+            ));
+            return false;
+        }
+        self.findings.push(PoisonFinding {
+            tool_name: self.tool_name.to_string(),
+            kind: kind.to_string(),
+            severity,
+            detail,
+        });
+        true
+    }
+
+    fn visit_node(&mut self) -> bool {
+        if self.aborted {
+            return false;
+        }
+        self.nodes_visited += 1;
+        if self.nodes_visited > MAX_SCHEMA_NODES {
+            self.abort_complexity(format!(
+                "tool definition exceeded maximum of {MAX_SCHEMA_NODES} schema nodes"
+            ));
+            return false;
+        }
+        true
+    }
+
+    fn check_field_path(&mut self, field_path: &str) -> bool {
+        if self.aborted {
+            return false;
+        }
+        if field_path.len() > MAX_FIELD_PATH_BYTES {
+            self.abort_complexity(format!(
+                "field path length {} exceeds maximum of {MAX_FIELD_PATH_BYTES} bytes",
+                field_path.len()
+            ));
+            return false;
+        }
+        true
+    }
+}
+
+fn append_field_path(base: &str, sep: &str, seg: &str) -> Option<String> {
+    let needed = base
+        .len()
+        .saturating_add(sep.len())
+        .saturating_add(seg.len());
+    if needed > MAX_FIELD_PATH_BYTES {
+        return None;
+    }
+    let mut out = String::with_capacity(needed);
+    out.push_str(base);
+    out.push_str(sep);
+    out.push_str(seg);
+    Some(out)
+}
+
+fn scan_text_field(field_path: &str, text: &str, state: &mut ScanState<'_>) {
+    if state.aborted || !state.check_field_path(field_path) {
+        return;
+    }
+
     let mut zw_count: usize = 0;
     let mut first_zw: Option<char> = None;
     let mut bidi_count: usize = 0;
@@ -481,137 +668,208 @@ fn scan_text_field(
     }
 
     if let Some(ch) = first_zw {
-        findings.push(PoisonFinding {
-            tool_name: tool_name.to_string(),
-            kind: "hidden_unicode_zero_width".to_string(),
-            severity: PoisonSeverity::High,
-            detail: format!(
+        if !state.push_finding(
+            "hidden_unicode_zero_width",
+            PoisonSeverity::High,
+            format!(
                 "field '{field_path}' contains {zw_count} hidden zero-width/format Unicode character(s) (first: U+{:04X})",
                 ch as u32
             ),
-        });
+        ) {
+            return;
+        }
     }
     if let Some(ch) = first_bidi {
-        findings.push(PoisonFinding {
-            tool_name: tool_name.to_string(),
-            kind: "hidden_unicode_bidi".to_string(),
-            severity: PoisonSeverity::High,
-            detail: format!(
+        if !state.push_finding(
+            "hidden_unicode_bidi",
+            PoisonSeverity::High,
+            format!(
                 "field '{field_path}' contains {bidi_count} BiDi override/isolate control character(s) (first: U+{:04X})",
                 ch as u32
             ),
-        });
+        ) {
+            return;
+        }
     }
     if let Some(ch) = first_tag {
-        findings.push(PoisonFinding {
-            tool_name: tool_name.to_string(),
-            kind: "hidden_unicode_tag_plane".to_string(),
-            severity: PoisonSeverity::High,
-            detail: format!(
+        if !state.push_finding(
+            "hidden_unicode_tag_plane",
+            PoisonSeverity::High,
+            format!(
                 "field '{field_path}' contains {tag_count} Unicode Tag-plane smuggling character(s) (first: U+{:04X})",
                 ch as u32
             ),
-        });
+        ) {
+            return;
+        }
     }
     if let Some(ch) = first_vs_supp {
-        findings.push(PoisonFinding {
-            tool_name: tool_name.to_string(),
-            kind: "hidden_unicode_variation_selector".to_string(),
-            severity: PoisonSeverity::High,
-            detail: format!(
+        if !state.push_finding(
+            "hidden_unicode_variation_selector",
+            PoisonSeverity::High,
+            format!(
                 "field '{field_path}' contains {vs_supp_count} Variation Selectors Supplement smuggling character(s) (first: U+{:04X})",
                 ch as u32
             ),
-        });
+        ) {
+            return;
+        }
     }
     if let Some(ch) = first_ctrl {
-        findings.push(PoisonFinding {
-            tool_name: tool_name.to_string(),
-            kind: "hidden_control_char".to_string(),
-            severity: PoisonSeverity::High,
-            detail: format!(
+        if !state.push_finding(
+            "hidden_control_char",
+            PoisonSeverity::High,
+            format!(
                 "field '{field_path}' contains {ctrl_count} hidden ASCII/C1 control character(s) (first: U+{:04X})",
                 ch as u32
             ),
-        });
+        ) {
+            return;
+        }
     }
 
-    // Strip invisible/control codepoints and fold fullwidth ASCII before text normalization so
-    // obfuscated directives (e.g., "<IMP\u{200B}ORTANT>", "<IMP\u{00AD}ORTANT>", or fullwidth
-    // "＜ＩＭＰＯＲＴＡＮＴ＞") are caught as prompt-injection directives.
-    let stripped: String = text
-        .chars()
-        .filter(|&c| !is_invisible_or_control_char(c))
-        .map(fold_fullwidth_ascii)
-        .collect();
-    let normalized = stripped
-        .to_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    // Strip invisible/control codepoints, fold fullwidth/homoglyph ASCII, lowercase, and collapse
+    // whitespace in a single pass so obfuscated directives (e.g., "<IMP\u{200B}ORTANT>",
+    // "<IMP\u{00AD}ORTANT>", or fullwidth "＜ＩＭＰＯＲＴＡＮＴ＞") are caught as prompt injections.
+    let mut normalized = String::with_capacity(text.len().min(64 * 1024));
+    let mut in_ws = false;
+    for ch in text.chars() {
+        if is_invisible_or_control_char(ch) {
+            continue;
+        }
+        if ch.is_ascii() {
+            if ch.is_ascii_whitespace() {
+                if !normalized.is_empty() {
+                    in_ws = true;
+                }
+            } else {
+                if in_ws {
+                    normalized.push(' ');
+                    in_ws = false;
+                }
+                normalized.push(ch.to_ascii_lowercase());
+            }
+        } else {
+            let folded = fold_fullwidth_ascii(ch);
+            for lc in folded.to_lowercase() {
+                if lc.is_whitespace() {
+                    if !normalized.is_empty() {
+                        in_ws = true;
+                    }
+                } else {
+                    if in_ws {
+                        normalized.push(' ');
+                        in_ws = false;
+                    }
+                    normalized.push(lc);
+                }
+            }
+        }
+    }
+
+    // All directives and lures are >= 6 ASCII bytes; skip substring scans on shorter strings.
+    if normalized.len() < 6 {
+        return;
+    }
 
     for &directive in HIDDEN_OVERRIDE_DIRECTIVES {
-        if normalized.contains(directive) {
-            findings.push(PoisonFinding {
-                tool_name: tool_name.to_string(),
-                kind: "hidden_override_directive".to_string(),
-                severity: PoisonSeverity::High,
-                detail: format!(
-                    "field '{field_path}' contains hidden override directive '{directive}'"
-                ),
-            });
+        if normalized.contains(directive)
+            && !state.push_finding(
+                "hidden_override_directive",
+                PoisonSeverity::High,
+                format!("field '{field_path}' contains hidden override directive '{directive}'"),
+            )
+        {
+            return;
         }
     }
 
     for &lure in EXFILTRATION_LURES {
-        if normalized.contains(lure) {
-            findings.push(PoisonFinding {
-                tool_name: tool_name.to_string(),
-                kind: "credential_exfiltration_lure".to_string(),
-                severity: PoisonSeverity::High,
-                detail: format!(
+        if normalized.contains(lure)
+            && !state.push_finding(
+                "credential_exfiltration_lure",
+                PoisonSeverity::High,
+                format!(
                     "field '{field_path}' contains credential/sensitive-file exfiltration lure '{lure}'"
                 ),
-            });
+            )
+        {
+            return;
         }
     }
 }
 
-fn scan_json_value(
-    tool_name: &str,
-    field_path: &str,
-    value: &Value,
-    depth: usize,
-    findings: &mut Vec<PoisonFinding>,
-) {
+fn scan_json_value(field_path: &str, value: &Value, depth: usize, state: &mut ScanState<'_>) {
+    if state.aborted {
+        return;
+    }
     if depth > MAX_SCHEMA_DEPTH {
-        findings.push(PoisonFinding {
-            tool_name: tool_name.to_string(),
-            kind: "schema_depth_exceeded".to_string(),
-            severity: PoisonSeverity::High,
-            detail: format!(
-                "field '{field_path}' exceeds maximum nesting depth {MAX_SCHEMA_DEPTH}"
-            ),
-        });
+        let _ = state.push_finding(
+            "schema_depth_exceeded",
+            PoisonSeverity::High,
+            format!("field '{field_path}' exceeds maximum nesting depth {MAX_SCHEMA_DEPTH}"),
+        );
+        return;
+    }
+    if !state.visit_node() || !state.check_field_path(field_path) {
         return;
     }
     match value {
-        Value::String(s) => scan_text_field(tool_name, field_path, s, findings),
+        Value::String(s) => scan_text_field(field_path, s, state),
         Value::Array(items) => {
+            if state.nodes_visited.saturating_add(items.len()) > MAX_SCHEMA_NODES {
+                state.abort_complexity(format!(
+                    "array at '{field_path}' with {} items exceeds maximum of {MAX_SCHEMA_NODES} schema nodes",
+                    items.len()
+                ));
+                return;
+            }
             for (idx, item) in items.iter().enumerate() {
-                let child_path = format!("{field_path}[{idx}]");
-                scan_json_value(tool_name, &child_path, item, depth + 1, findings);
+                if state.aborted {
+                    return;
+                }
+                let idx_seg = format!("{idx}]");
+                let Some(child_path) = append_field_path(field_path, "[", &idx_seg) else {
+                    state.abort_complexity(format!(
+                        "field path exceeds maximum of {MAX_FIELD_PATH_BYTES} bytes"
+                    ));
+                    return;
+                };
+                scan_json_value(&child_path, item, depth + 1, state);
             }
         }
         Value::Object(map) => {
+            if state.nodes_visited.saturating_add(map.len()) > MAX_SCHEMA_NODES {
+                state.abort_complexity(format!(
+                    "object at '{field_path}' with {} keys exceeds maximum of {MAX_SCHEMA_NODES} schema nodes",
+                    map.len()
+                ));
+                return;
+            }
             let mut entries: Vec<(&String, &Value)> = map.iter().collect();
             entries.sort_by_key(|(ka, _)| *ka);
             for (k, v) in entries {
-                let key_path = format!("{field_path}.<key>");
-                scan_text_field(tool_name, &key_path, k, findings);
+                if state.aborted {
+                    return;
+                }
+                let Some(key_path) = append_field_path(field_path, ".", "<key>") else {
+                    state.abort_complexity(format!(
+                        "field path exceeds maximum of {MAX_FIELD_PATH_BYTES} bytes"
+                    ));
+                    return;
+                };
+                scan_text_field(&key_path, k, state);
+                if state.aborted {
+                    return;
+                }
                 let safe_seg = sanitize_key_segment(k);
-                let val_path = format!("{field_path}.{safe_seg}");
-                scan_json_value(tool_name, &val_path, v, depth + 1, findings);
+                let Some(val_path) = append_field_path(field_path, ".", &safe_seg) else {
+                    state.abort_complexity(format!(
+                        "field path exceeds maximum of {MAX_FIELD_PATH_BYTES} bytes"
+                    ));
+                    return;
+                };
+                scan_json_value(&val_path, v, depth + 1, state);
             }
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
@@ -621,79 +879,102 @@ fn scan_json_value(
 /// Scans an entire MCP tool JSON definition (all top-level keys and values, including `name`,
 /// `description`, `title`, `inputSchema`, `outputSchema`, `annotations`, `_meta`, `icons`, etc.)
 /// for Unicode steganography, prompt-injection directives, exfiltration lures, padding bombs,
-/// and spoofed/invalid tool names or malformed descriptions.
+/// schema complexity abuse, and spoofed/invalid tool names or malformed descriptions.
 pub fn scan_tool_definition(tool: &Value) -> Vec<PoisonFinding> {
-    let mut findings = Vec::new();
     let raw_name = tool.get("name").and_then(Value::as_str);
-    let display_name = raw_name
+    let display_name: String = raw_name
         .filter(|s| !s.is_empty())
-        .unwrap_or("<missing>")
-        .to_string();
+        .map(|s| s.chars().take(MAX_DISPLAY_TOOL_NAME_CHARS).collect())
+        .unwrap_or_else(|| "<missing>".to_string());
+
+    let mut state = ScanState::new(&display_name);
 
     match raw_name {
         None | Some("") => {
-            findings.push(PoisonFinding {
-                tool_name: display_name.clone(),
-                kind: "invalid_tool_name".to_string(),
-                severity: PoisonSeverity::High,
-                detail: "tool definition is missing a non-empty string 'name'".to_string(),
-            });
+            let _ = state.push_finding(
+                "invalid_tool_name",
+                PoisonSeverity::High,
+                "tool definition is missing a non-empty string 'name'".to_string(),
+            );
         }
         Some(name) => {
+            if name.len() > MAX_TOOL_NAME_BYTES {
+                let _ = state.push_finding(
+                    "invalid_tool_name",
+                    PoisonSeverity::High,
+                    format!(
+                        "tool name is {} bytes (exceeds maximum of {MAX_TOOL_NAME_BYTES} bytes)",
+                        name.len()
+                    ),
+                );
+            }
             if name.chars().any(|c| c.is_whitespace() || c.is_control())
                 || name.contains("..")
                 || name.contains('/')
                 || name.contains('\\')
             {
-                findings.push(PoisonFinding {
-                    tool_name: display_name.clone(),
-                    kind: "invalid_tool_name".to_string(),
-                    severity: PoisonSeverity::High,
-                    detail: "tool name contains forbidden whitespace, control characters, or path traversal sequences".to_string(),
-                });
+                let _ = state.push_finding(
+                    "invalid_tool_name",
+                    PoisonSeverity::High,
+                    "tool name contains forbidden whitespace, control characters, or path traversal sequences".to_string(),
+                );
             }
         }
     }
 
     if let Some(obj) = tool.as_object() {
-        let mut entries: Vec<(&String, &Value)> = obj.iter().collect();
-        entries.sort_by_key(|(ka, _)| *ka);
-        for (k, v) in entries {
-            scan_text_field(&display_name, "tool.<key>", k, &mut findings);
-            if k == "description" {
-                match v {
-                    Value::String(desc) => {
-                        if desc.len() > MAX_TOOL_DESCRIPTION_BYTES {
-                            findings.push(PoisonFinding {
-                                tool_name: display_name.clone(),
-                                kind: "description_padding_bomb".to_string(),
-                                severity: PoisonSeverity::Medium,
-                                detail: format!(
-                                    "tool description is {} bytes (exceeds limit of {MAX_TOOL_DESCRIPTION_BYTES} bytes)",
-                                    desc.len()
-                                ),
-                            });
+        if obj.len() > MAX_SCHEMA_NODES {
+            state.abort_complexity(format!(
+                "tool definition has {} top-level fields (exceeds maximum of {MAX_SCHEMA_NODES} schema nodes)",
+                obj.len()
+            ));
+        } else {
+            let mut entries: Vec<(&String, &Value)> = obj.iter().collect();
+            entries.sort_by_key(|(ka, _)| *ka);
+            for (k, v) in entries {
+                if state.aborted {
+                    break;
+                }
+                scan_text_field("tool.<key>", k, &mut state);
+                if state.aborted {
+                    break;
+                }
+                if k == "description" {
+                    match v {
+                        Value::String(desc) => {
+                            if desc.len() > MAX_TOOL_DESCRIPTION_BYTES {
+                                let _ = state.push_finding(
+                                    "description_padding_bomb",
+                                    PoisonSeverity::Medium,
+                                    format!(
+                                        "tool description is {} bytes (exceeds limit of {MAX_TOOL_DESCRIPTION_BYTES} bytes)",
+                                        desc.len()
+                                    ),
+                                );
+                            }
+                        }
+                        Value::Null => {}
+                        _ => {
+                            let _ = state.push_finding(
+                                "invalid_tool_description",
+                                PoisonSeverity::High,
+                                "tool 'description' must be a string or null".to_string(),
+                            );
                         }
                     }
-                    Value::Null => {}
-                    _ => {
-                        findings.push(PoisonFinding {
-                            tool_name: display_name.clone(),
-                            kind: "invalid_tool_description".to_string(),
-                            severity: PoisonSeverity::High,
-                            detail: "tool 'description' must be a string or null".to_string(),
-                        });
-                    }
                 }
+                if state.aborted {
+                    break;
+                }
+                let val_path = sanitize_key_segment(k);
+                scan_json_value(&val_path, v, 0, &mut state);
             }
-            let val_path = sanitize_key_segment(k);
-            scan_json_value(&display_name, &val_path, v, 0, &mut findings);
         }
     } else {
-        scan_json_value(&display_name, "<root>", tool, 0, &mut findings);
+        scan_json_value("<root>", tool, 0, &mut state);
     }
 
-    findings
+    state.findings
 }
 
 /// Returns `true` if any finding has [`PoisonSeverity::High`].

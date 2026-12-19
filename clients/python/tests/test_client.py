@@ -19,9 +19,13 @@ from wardline_client import (
     DeniedError,
     EXIT_APPROVAL_REQUIRED,
     EXIT_DENIED,
+    MAX_IPC_FRAME_BYTES,
     WardlineClient,
     WardlineError,
     WardlineToolWrapper,
+    _IPC_READ_CHUNK_BYTES,
+    _read_exact,
+    _recv_exact_socket,
     _run_json_cli,
     _unwrap_checked_response,
     _verify_unix_peer_cred,
@@ -813,6 +817,92 @@ class ClientTests(unittest.TestCase):
         with patch("wardline_client.subprocess.run", return_value=bad_fetch_proc):
             with self.assertRaises(WardlineError):
                 timed_client.fetch_checked("https://example.com/")
+
+    def test_ipc_decoder_hardening_trailing_bytes_recursion_and_chunked_reads(self) -> None:
+        # Trailing bytes after a valid IPC frame must be rejected (matches TS SDK).
+        valid = encode_ipc_frame({"status": "ok", "payload": {}})
+        with self.assertRaises(ValueError):
+            decode_ipc_frame(valid + b"EXTRA")
+        with self.assertRaises(ValueError):
+            decode_ipc_frame(valid + b"\x00")
+
+        # Deeply nested JSON (1,500 nested arrays) must raise ValueError, NOT RecursionError.
+        deep_body = (b"[" * 1500) + (b"]" * 1500)
+        deep_frame = struct.pack("<I", len(deep_body)) + deep_body
+        with self.assertRaises(ValueError):
+            decode_ipc_frame(deep_frame)
+
+        # Even if json.loads itself raises RecursionError, it must be converted to ValueError.
+        with patch("wardline_client.json.loads", side_effect=RecursionError("depth")):
+            with self.assertRaises(ValueError):
+                decode_ipc_frame(valid)
+
+        # Strings containing many bracket characters must NOT false-positive on nesting depth.
+        bracket_str = "[" * 300 + '\\"[' * 50 + "]" * 300
+        bracket_frame = encode_ipc_frame({"status": "ok", "payload": {"text": bracket_str}})
+        self.assertEqual(
+            decode_ipc_frame(bracket_frame)["payload"]["text"],
+            bracket_str,
+        )
+
+        # Chunked _read_exact caps each read() call to _IPC_READ_CHUNK_BYTES (64 KiB).
+        class _RecordingPipe:
+            def __init__(self, payload: bytes) -> None:
+                self._payload = payload
+                self._pos = 0
+                self.read_sizes: list[int] = []
+
+            def read(self, n: int) -> bytes:
+                self.read_sizes.append(n)
+                if self._pos >= len(self._payload):
+                    return b""
+                end = min(len(self._payload), self._pos + n)
+                out = self._payload[self._pos : end]
+                self._pos = end
+                return out
+
+        # Truncated 16 MiB frame requests only 64 KiB on first read and fails with EOFError.
+        truncated_pipe = _RecordingPipe(b"")
+        with self.assertRaises(EOFError):
+            _read_exact(truncated_pipe, MAX_IPC_FRAME_BYTES)
+        self.assertEqual(truncated_pipe.read_sizes, [_IPC_READ_CHUNK_BYTES])
+
+        # Multi-chunk payload > 64 KiB reads strictly in <= 64 KiB chunks.
+        payload_150k = b"A" * 150_000
+        big_pipe = _RecordingPipe(payload_150k)
+        got = _read_exact(big_pipe, len(payload_150k))
+        self.assertEqual(got, payload_150k)
+        self.assertTrue(all(sz <= _IPC_READ_CHUNK_BYTES for sz in big_pipe.read_sizes))
+        self.assertEqual(big_pipe.read_sizes, [65536, 65536, 150_000 - 2 * 65536])
+
+        # _recv_exact_socket similarly caps recv() chunk size to 64 KiB.
+        class _RecordingSocket:
+            def __init__(self, payload: bytes) -> None:
+                self._payload = payload
+                self._pos = 0
+                self.recv_sizes: list[int] = []
+
+            def settimeout(self, _val: float) -> None:
+                pass
+
+            def recv(self, n: int) -> bytes:
+                self.recv_sizes.append(n)
+                if self._pos >= len(self._payload):
+                    return b""
+                end = min(len(self._payload), self._pos + n)
+                out = self._payload[self._pos : end]
+                self._pos = end
+                return out
+
+        truncated_sock = _RecordingSocket(b"")
+        with self.assertRaises(EOFError):
+            _recv_exact_socket(truncated_sock, MAX_IPC_FRAME_BYTES)
+        self.assertEqual(truncated_sock.recv_sizes, [_IPC_READ_CHUNK_BYTES])
+
+        big_sock = _RecordingSocket(payload_150k)
+        got_sock = _recv_exact_socket(big_sock, len(payload_150k))
+        self.assertEqual(got_sock, payload_150k)
+        self.assertEqual(big_sock.recv_sizes, [65536, 65536, 150_000 - 2 * 65536])
 
 
 if __name__ == "__main__":

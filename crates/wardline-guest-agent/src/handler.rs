@@ -527,13 +527,13 @@ impl GuestAgentHandler {
         }
 
         let cwd = match working_dir {
+            None | Some(".") => self.workspace_root.clone(),
             Some(rel) => match resolve_confined_workspace_path(&self.workspace_root, rel) {
                 Ok(p) => p,
                 Err(e) => {
                     return GuestResponse::error("path_violation", e.to_string());
                 }
             },
-            None => self.workspace_root.clone(),
         };
 
         let mut cmd = Command::new(executable);

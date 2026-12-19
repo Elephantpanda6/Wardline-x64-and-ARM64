@@ -1,8 +1,11 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use uuid::Uuid;
+
+static CGROUP_PARENT_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CgroupLimits {
@@ -103,13 +106,12 @@ pub fn candidate_cgroup_parents() -> Vec<PathBuf> {
 }
 
 pub fn try_create_in_writable_slice(limits: CgroupLimits) -> Option<CgroupScope> {
+    let _parent_guard = CGROUP_PARENT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     for parent in candidate_cgroup_parents() {
-        let pre_existed = parent.exists();
-        if let Ok(scope) = CgroupScope::create_under(&parent, limits) {
+        if let Ok(scope) = CgroupScope::create_under_locked(&parent, limits) {
             return Some(scope);
-        }
-        if !pre_existed && parent.exists() {
-            let _ = fs::remove_dir(&parent);
         }
     }
     None
@@ -124,6 +126,13 @@ pub struct CgroupScope {
 
 impl CgroupScope {
     pub fn create_under(parent: &Path, limits: CgroupLimits) -> std::io::Result<Self> {
+        let _parent_guard = CGROUP_PARENT_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::create_under_locked(parent, limits)
+    }
+
+    fn create_under_locked(parent: &Path, limits: CgroupLimits) -> std::io::Result<Self> {
         fs::create_dir_all(parent)?;
         enable_subtree_controllers(parent);
         let leaf_dir = parent.join(format!(
@@ -320,5 +329,40 @@ mod tests {
         assert_eq!(lim.pids_max, 12);
         assert_eq!(lim.cpu_rate_percent, 40);
         assert_eq!(lim.io_device, None);
+    }
+
+    #[test]
+    fn concurrent_create_under_serializes_parent_dir_setup_without_racing() {
+        let root = std::env::temp_dir().join(format!(
+            "wardline_cg_conc_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let shared_parent = root.join("nested_parent");
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let parent = shared_parent.clone();
+            handles.push(std::thread::spawn(move || {
+                let scope = CgroupScope::create_under(
+                    &parent,
+                    CgroupLimits {
+                        memory_max_bytes: 0,
+                        pids_max: 0,
+                        cpu_rate_percent: 0,
+                        io_bps_max: None,
+                        io_device: None,
+                    },
+                )
+                .expect("concurrent CgroupScope::create_under must succeed");
+                assert!(scope.leaf_dir().is_dir());
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker thread joined");
+        }
+        assert!(shared_parent.is_dir());
+        let _ = fs::remove_dir_all(&root);
     }
 }

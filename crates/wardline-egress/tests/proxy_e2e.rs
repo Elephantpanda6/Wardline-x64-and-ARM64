@@ -2369,3 +2369,386 @@ require_on_network_post = false
     assert_eq!(reqs_norm, 2);
     assert_eq!(reqs_dot, 0);
 }
+
+#[test]
+fn i4_egr_2_proxy_join_returns_promptly_when_upstream_hangs_headers_and_body() {
+    // Case A: Upstream accepts connection and hangs before sending response headers
+    // (exercises `read_response_head_streaming` shutdown check + 250ms read_slice_cap).
+    {
+        let upstream = TcpListener::bind("127.0.0.1:0").expect("bind hang-head upstream");
+        let up_port = upstream.local_addr().expect("addr").port();
+        let release = Arc::new(AtomicBool::new(false));
+        let release_srv = Arc::clone(&release);
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+
+        let srv = thread::spawn(move || {
+            let (mut conn, _) = upstream.accept().expect("accept hang-head");
+            let _ = read_full_http_request(&mut conn);
+            let _ = accepted_tx.send(());
+            let end = Instant::now() + Duration::from_secs(10);
+            while !release_srv.load(Ordering::Acquire) && Instant::now() < end {
+                thread::sleep(Duration::from_millis(15));
+            }
+        });
+
+        let policy = Arc::new(
+            CompiledPolicy::from_toml_str(&format!(
+                r#"
+version = 1
+name = "i4-egr-2-hang-head"
+[execution]
+isolation = "L1"
+[network]
+egress_mode = "proxy_only"
+allowed_destinations = ["http://127.0.0.1:{up_port}/**"]
+[approvals]
+require_on_network_post = false
+"#
+            ))
+            .expect("compile policy"),
+        );
+
+        let proxy = start_egress_proxy(
+            policy,
+            None,
+            None,
+            ProxyConfig {
+                bind_addr: "127.0.0.1:0".into(),
+                allow_loopback_upstream_for_tests: true,
+                io_timeout_ms: 15_000,
+                ..ProxyConfig::default()
+            },
+        )
+        .expect("start proxy");
+
+        let proxy_addr = proxy.bind_addr();
+        let client = thread::spawn(move || {
+            let mut stream = TcpStream::connect(proxy_addr).expect("connect proxy");
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = stream.write_all(
+                format!(
+                    "GET http://127.0.0.1:{up_port}/hang-head HTTP/1.1\r\nHost: 127.0.0.1:{up_port}\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            let _ = stream.flush();
+            let mut sink = Vec::new();
+            let _ = stream.read_to_end(&mut sink);
+        });
+
+        accepted_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("upstream received hang-head request");
+        thread::sleep(Duration::from_millis(25));
+
+        let t0 = Instant::now();
+        proxy.join();
+        let elapsed = t0.elapsed();
+
+        release.store(true, Ordering::Release);
+        srv.join().expect("join hang-head upstream");
+        client.join().expect("join hang-head client");
+
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "EgressProxyHandle::join() took {elapsed:?} while upstream hung sending headers (expected <1s)"
+        );
+    }
+
+    // Case B: Upstream sends headers for a buffered non-SSE response and hangs mid-body
+    // (exercises `handle_http_forward` buffered read loop shutdown check + 250ms read_slice_cap).
+    {
+        let upstream = TcpListener::bind("127.0.0.1:0").expect("bind hang-body upstream");
+        let up_port = upstream.local_addr().expect("addr").port();
+        let release = Arc::new(AtomicBool::new(false));
+        let release_srv = Arc::clone(&release);
+        let (body_tx, body_rx) = std::sync::mpsc::channel();
+
+        let srv = thread::spawn(move || {
+            let (mut conn, _) = upstream.accept().expect("accept hang-body");
+            let _ = read_full_http_request(&mut conn);
+            let _ = conn.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4096\r\n\r\npartial-body",
+            );
+            let _ = conn.flush();
+            let _ = body_tx.send(());
+            let end = Instant::now() + Duration::from_secs(10);
+            while !release_srv.load(Ordering::Acquire) && Instant::now() < end {
+                thread::sleep(Duration::from_millis(15));
+            }
+        });
+
+        let policy = Arc::new(
+            CompiledPolicy::from_toml_str(&format!(
+                r#"
+version = 1
+name = "i4-egr-2-hang-body"
+[execution]
+isolation = "L1"
+[network]
+egress_mode = "proxy_only"
+allowed_destinations = ["http://127.0.0.1:{up_port}/**"]
+[approvals]
+require_on_network_post = false
+"#
+            ))
+            .expect("compile policy"),
+        );
+
+        let proxy = start_egress_proxy(
+            policy,
+            None,
+            None,
+            ProxyConfig {
+                bind_addr: "127.0.0.1:0".into(),
+                allow_loopback_upstream_for_tests: true,
+                io_timeout_ms: 15_000,
+                ..ProxyConfig::default()
+            },
+        )
+        .expect("start proxy");
+
+        let proxy_addr = proxy.bind_addr();
+        let client = thread::spawn(move || {
+            let mut stream = TcpStream::connect(proxy_addr).expect("connect proxy");
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = stream.write_all(
+                format!(
+                    "GET http://127.0.0.1:{up_port}/hang-body HTTP/1.1\r\nHost: 127.0.0.1:{up_port}\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            let _ = stream.flush();
+            let mut sink = Vec::new();
+            let _ = stream.read_to_end(&mut sink);
+        });
+
+        body_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("upstream sent partial buffered body");
+        thread::sleep(Duration::from_millis(25));
+
+        let t0 = Instant::now();
+        proxy.join();
+        let elapsed = t0.elapsed();
+
+        release.store(true, Ordering::Release);
+        srv.join().expect("join hang-body upstream");
+        client.join().expect("join hang-body client");
+
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "EgressProxyHandle::join() took {elapsed:?} while upstream hung mid-body (expected <1s)"
+        );
+    }
+}
+
+#[test]
+fn i4_egr_3_connect_tunnel_tears_down_promptly_on_upstream_tcp_rst() {
+    let dir = TempDirGuard::new("i4-egr-3-connect-rst");
+    let budgets = Arc::new(BudgetStore::open(dir.path.join("b.redb")).expect("open budgets"));
+
+    let upstream = TcpListener::bind("127.0.0.1:0").expect("bind rst upstream");
+    let up_port = upstream.local_addr().expect("addr").port();
+    let (rst_tx, rst_rx) = std::sync::mpsc::channel();
+
+    let srv = thread::spawn(move || {
+        let (conn, _) = upstream.accept().expect("accept connect tunnel");
+        conn.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set peek timeout");
+        // Wait until client bytes sit unread in the kernel receive queue, then close without
+        // draining so the OS TCP stack sends a TCP RST on Linux, macOS, and Windows.
+        let mut peek_buf = [0u8; 64];
+        let peeked = conn.peek(&mut peek_buf).expect("peek client payload");
+        assert!(peeked > 0, "expected unread payload before TCP RST");
+        drop(conn);
+        let _ = rst_tx.send(peeked as u64);
+    });
+
+    let policy = Arc::new(
+        CompiledPolicy::from_toml_str(&format!(
+            r#"
+version = 1
+name = "i4-egr-3-rst"
+[execution]
+isolation = "L1"
+[network]
+egress_mode = "proxy_only"
+[[network.destinations]]
+alias = "rst_tun"
+host = "http://127.0.0.1:{up_port}"
+paths = ["/**"]
+max_bytes_total = 1048576
+[approvals]
+require_on_network_post = false
+"#
+        ))
+        .expect("compile policy"),
+    );
+
+    let proxy = start_egress_proxy(
+        policy,
+        None,
+        Some(Arc::clone(&budgets)),
+        ProxyConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            allow_connect_tunnel: true,
+            allow_loopback_upstream_for_tests: true,
+            io_timeout_ms: 15_000,
+            ..ProxyConfig::default()
+        },
+    )
+    .expect("start proxy");
+
+    let mut tunnel = TcpStream::connect(proxy.bind_addr()).expect("connect proxy");
+    tunnel
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("set read timeout");
+    tunnel
+        .set_write_timeout(Some(Duration::from_secs(3)))
+        .expect("set write timeout");
+    tunnel
+        .write_all(
+            format!("CONNECT 127.0.0.1:{up_port} HTTP/1.1\r\nHost: 127.0.0.1:{up_port}\r\n\r\n")
+                .as_bytes(),
+        )
+        .expect("write CONNECT");
+    tunnel.flush().expect("flush CONNECT");
+
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        assert_eq!(tunnel.read(&mut byte).expect("read connect response"), 1);
+        head.push(byte[0]);
+    }
+    assert!(String::from_utf8_lossy(&head).starts_with("HTTP/1.1 200"));
+
+    let (baseline_bytes, baseline_reqs) = budgets.snapshot("rst_tun").expect("baseline snapshot");
+    assert_eq!(baseline_reqs, 1);
+
+    // Send payload through the tunnel while keeping the client socket open and silent afterwards.
+    tunnel
+        .write_all(b"trigger-upstream-tcp-rst!")
+        .expect("write tunnel payload");
+    tunnel.flush().expect("flush tunnel payload");
+
+    let peeked = rst_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("upstream sent TCP RST");
+    let t0 = Instant::now();
+
+    // `handle_connect_tunnel` only commits additional relayed bytes AFTER `c2u_handle.join()`
+    // completes; observing the commit WITHOUT calling `proxy.shutdown()` or closing `tunnel`
+    // proves BOTH relay halves tore down promptly on RST instead of stalling for 15s/30s.
+    let mut committed = false;
+    while t0.elapsed() < Duration::from_secs(2) {
+        let (used, _) = budgets.snapshot("rst_tun").expect("poll snapshot");
+        if used >= baseline_bytes + peeked {
+            committed = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    let teardown_elapsed = t0.elapsed();
+
+    assert!(
+        committed,
+        "CONNECT tunnel did not complete teardown and commit relayed bytes after upstream RST"
+    );
+    assert!(
+        teardown_elapsed < Duration::from_secs(1),
+        "CONNECT tunnel RST teardown took {teardown_elapsed:?} (expected <1s, not io_timeout)"
+    );
+
+    // Client socket must also observe EOF/reset promptly rather than blocking.
+    tunnel
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .expect("set client eof timeout");
+    let mut buf = [0u8; 32];
+    match tunnel.read(&mut buf) {
+        Ok(0) => {}
+        Err(e)
+            if !matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) => {}
+        other => panic!("expected closed/reset client socket after upstream RST, got {other:?}"),
+    }
+
+    drop(tunnel);
+    srv.join().expect("join rst upstream");
+    proxy.join();
+}
+
+#[test]
+fn i4_egr_4_accept_loop_rejects_overload_non_blocking_with_503() {
+    let policy = Arc::new(
+        CompiledPolicy::from_toml_str(
+            r#"
+version = 1
+name = "i4-egr-4-overload"
+[execution]
+isolation = "L1"
+[network]
+egress_mode = "proxy_only"
+allowed_destinations = ["http://127.0.0.1:9/**"]
+[approvals]
+require_on_network_post = false
+"#,
+        )
+        .expect("compile policy"),
+    );
+
+    let proxy = start_egress_proxy(
+        policy,
+        None,
+        None,
+        ProxyConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            allow_loopback_upstream_for_tests: true,
+            io_timeout_ms: 10_000,
+            ..ProxyConfig::default()
+        },
+    )
+    .expect("start proxy");
+
+    // Occupy all 64 concurrent worker slots with idle open connections.
+    let mut held = Vec::with_capacity(64);
+    for _ in 0..64 {
+        let s = TcpStream::connect(proxy.bind_addr()).expect("connect worker slot");
+        held.push(s);
+    }
+    thread::sleep(Duration::from_millis(80));
+
+    // The 65th connection must be rejected immediately with 503 without blocking the accept loop.
+    let t0 = Instant::now();
+    let mut overflow = TcpStream::connect(proxy.bind_addr()).expect("connect overflow");
+    overflow
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("set overflow read timeout");
+    let mut raw = Vec::new();
+    let _ = overflow.read_to_end(&mut raw);
+    let elapsed = t0.elapsed();
+    let resp = String::from_utf8_lossy(&raw);
+
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "overload 503 rejection took {elapsed:?} (expected prompt non-blocking response)"
+    );
+    assert_eq!(
+        http_status_code(&resp),
+        503,
+        "expected 503 Service Unavailable on overload, got: {resp}"
+    );
+    assert!(
+        resp.contains("proxy_overloaded"),
+        "expected proxy_overloaded JSON payload, got: {resp}"
+    );
+
+    let snap = proxy.stats();
+    assert!(snap.requests_total >= 1);
+    assert!(snap.requests_denied >= 1);
+
+    drop(held);
+    proxy.join();
+}

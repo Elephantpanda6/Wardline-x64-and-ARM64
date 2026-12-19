@@ -8,7 +8,7 @@ use wardline_core::{
     ProvenanceLabel, MAX_PROVENANCE_SOURCES,
 };
 use wardline_guard::pe_och::OpaqueHandleRegistry;
-use wardline_guard::protocol::GuardRequest;
+use wardline_guard::protocol::{GuardRequest, MAX_IPC_FRAME_BYTES};
 
 fuzz_target!(|data: &[u8]| {
     let extracted = extract_opaque_handles(data);
@@ -87,11 +87,22 @@ fuzz_target!(|data: &[u8]| {
                 .dereference_for_fs_write(wrapped.as_bytes(), 1000)
                 .is_err());
         } else {
-            let (out, hs) = reg
-                .dereference_for_fs_write(wrapped.as_bytes(), 1000)
-                .unwrap();
-            assert_eq!(hs, vec![meta.handle.clone()]);
-            assert!(out.len() >= payload.len());
+            match reg.dereference_for_fs_write(wrapped.as_bytes(), 1000) {
+                Ok((out, hs)) => {
+                    assert_eq!(hs, vec![meta.handle.clone()]);
+                    assert!(out.len() >= payload.len());
+                }
+                Err(_) => {
+                    let expanded_len = wrapped
+                        .len()
+                        .saturating_sub(meta.handle.len())
+                        .saturating_add(payload.len());
+                    assert!(
+                        expanded_len > MAX_IPC_FRAME_BYTES,
+                        "unexpected fs_write dereference error for expanded_len={expanded_len}"
+                    );
+                }
+            }
         }
 
         // Subdomain/suffix spoof host must always fail.
@@ -99,9 +110,12 @@ fuzz_target!(|data: &[u8]| {
             .dereference_for_http_host(wrapped.as_bytes(), "api.github.com.evil.com", 1000)
             .is_err());
 
-        // Arbitrary host string must never panic and must only succeed on exact api.github.com.
+        // Arbitrary host string must never panic and must only succeed on exact api.github.com
+        // (allowing a single trailing FQDN dot per host_matches_pattern).
         let res = reg.dereference_for_http_host(wrapped.as_bytes(), &host_raw, 1000);
-        if !host_raw.trim().eq_ignore_ascii_case("api.github.com") {
+        let trimmed_host = host_raw.trim();
+        let normalized_host = trimmed_host.strip_suffix('.').unwrap_or(trimmed_host);
+        if !normalized_host.eq_ignore_ascii_case("api.github.com") {
             assert!(res.is_err());
         }
 

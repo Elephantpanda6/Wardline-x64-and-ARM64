@@ -23,9 +23,11 @@ jobs:
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: 0.17.1
-      - name: Cross-compile all 8 Win/Linux/macOS/FreeBSD (x64 + ARM64) engines
+      - name: Cross-compile all 8 Win/Linux/macOS/FreeBSD (x64 + ARM64) engines, guest-init & bhyve-runner
         run: |
           zig build all-engines
+          zig build guest-init -j1
+          zig build bhyve-runner -j1
           zig build common-tests
 
   win-x64:
@@ -200,7 +202,7 @@ jobs:
           node --experimental-strip-types --test clients/ts/tests/client.test.ts
           bash scripts/install.sh --dry-run
           bash -n scripts/install.sh images/build.sh images/fetch-kernel.sh
-      - name: Check all 11 fuzz targets compile
+      - name: Check all 22 fuzz targets compile
         run: cargo check --manifest-path fuzz/Cargo.toml
       - name: Build release binaries & verify 4-SDK live contract
         run: |
@@ -249,7 +251,7 @@ jobs:
           node --experimental-strip-types --test clients/ts/tests/client.test.ts
           bash scripts/install.sh --dry-run
           bash -n scripts/install.sh images/build.sh images/fetch-kernel.sh
-      - name: Check all 11 fuzz targets compile
+      - name: Check all 22 fuzz targets compile
         run: cargo check --manifest-path fuzz/Cargo.toml
       - name: Build release binaries & verify 4-SDK live contract
         run: |
@@ -287,9 +289,11 @@ jobs:
           cargo build --release --bins
       - name: Build & probe native macOS Virtualization.framework L2 runner
         run: |
-          mkdir -p target
-          swiftc -O platforms/macos/wardline-vz-runner.swift -o target/wardline-vz-runner
-          ./target/wardline-vz-runner --check
+          mkdir -p zig-out/bin
+          swiftc -O -target arm64-apple-macos12.0 platforms/macos/wardline-vz-runner.swift -o zig-out/bin/wardline-vz-runner
+          codesign --force --sign - --entitlements platforms/macos/wardline-vz-runner.entitlements zig-out/bin/wardline-vz-runner
+          codesign -d --entitlements :- zig-out/bin/wardline-vz-runner
+          ./zig-out/bin/wardline-vz-runner --check
 
   bench-x64:
     name: Linux x64 Release Performance & RSS Benchmarks

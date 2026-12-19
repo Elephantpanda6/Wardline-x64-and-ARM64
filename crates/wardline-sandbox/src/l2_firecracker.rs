@@ -66,7 +66,6 @@ pub fn probe_firecracker_version() -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-#[cfg(any(unix, test))]
 const GUEST_SAFE_ENV_KEYS: &[&str] = &[
     "LC_ALL",
     "LANG",
@@ -77,7 +76,6 @@ const GUEST_SAFE_ENV_KEYS: &[&str] = &[
     "CI",
 ];
 
-#[cfg(any(unix, test))]
 fn is_forbidden_guest_env_key(k: &str) -> bool {
     let up = k.to_ascii_uppercase();
     up == "PATH"
@@ -109,8 +107,7 @@ pub(crate) fn extract_guest_args(cfg: &SpawnConfig) -> Vec<String> {
     }
 }
 
-#[cfg(any(unix, test))]
-fn filter_guest_env(env_pairs: &[(String, String)]) -> Vec<(String, String)> {
+pub(crate) fn filter_guest_env(env_pairs: &[(String, String)]) -> Vec<(String, String)> {
     env_pairs
         .iter()
         .filter(|(k, v)| {
@@ -129,6 +126,20 @@ fn filter_guest_env(env_pairs: &[(String, String)]) -> Vec<(String, String)> {
         })
         .cloned()
         .collect()
+}
+
+#[cfg(any(unix, test))]
+pub(crate) fn build_guest_exec_request_json(cfg: &SpawnConfig, effective_timeout_ms: u32) -> Value {
+    let args = extract_guest_args(cfg);
+    let env = filter_guest_env(&cfg.env_pairs);
+    json!({
+        "op": "exec",
+        "executable": cfg.executable,
+        "args": args,
+        "working_dir": Value::Null,
+        "env": env,
+        "timeout_ms": effective_timeout_ms,
+    })
 }
 
 /// Deterministic, collision-resistant FNV-1a 32-bit guest vsock CID allocator.
@@ -314,16 +325,7 @@ fn vsock_exec_over_uds_with_handshake_deadline(
     let _ = stream.set_read_timeout(Some(exec_io_timeout));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
-    let args = extract_guest_args(cfg);
-    let env = filter_guest_env(&cfg.env_pairs);
-    let req_json = json!({
-        "op": "exec",
-        "executable": cfg.executable,
-        "args": args,
-        "working_dir": ".",
-        "env": env,
-        "timeout_ms": effective_timeout_ms,
-    });
+    let req_json = build_guest_exec_request_json(cfg, effective_timeout_ms);
     let req_bytes = serde_json::to_vec(&req_json).map_err(|e| {
         VsockExecError::ProtocolOrExecError(format!("guest exec JSON encode failed: {e}"))
     })?;
@@ -350,10 +352,19 @@ fn vsock_exec_over_uds_with_handshake_deadline(
             "invalid guest response frame length {resp_len}"
         )));
     }
-    let mut resp_buf = vec![0u8; resp_len];
-    reader.read_exact(&mut resp_buf).map_err(|e| {
-        VsockExecError::ProtocolOrExecError(format!("vsock guest response body read: {e}"))
-    })?;
+    let mut resp_buf = Vec::with_capacity(resp_len.min(64 * 1024));
+    let bytes_read = reader
+        .by_ref()
+        .take(resp_len as u64)
+        .read_to_end(&mut resp_buf)
+        .map_err(|e| {
+            VsockExecError::ProtocolOrExecError(format!("vsock guest response body read: {e}"))
+        })?;
+    if bytes_read != resp_len {
+        return Err(VsockExecError::ProtocolOrExecError(format!(
+            "truncated guest response frame: expected {resp_len} bytes, got {bytes_read}"
+        )));
+    }
     let resp: Value = serde_json::from_slice(&resp_buf).map_err(|e| {
         VsockExecError::ProtocolOrExecError(format!("guest response JSON decode: {e}"))
     })?;
@@ -487,14 +498,37 @@ fn vsock_exec_with_connect_retry(
     port: u32,
     cfg: &SpawnConfig,
     deadline: std::time::Instant,
+    mut child: Option<&mut std::process::Child>,
 ) -> Result<SpawnOutput, VsockExecError> {
     use std::time::{Duration, Instant};
 
     loop {
+        if let Some(ch) = child.as_deref_mut() {
+            match ch.try_wait() {
+                Ok(Some(status)) => {
+                    return Err(VsockExecError::ProtocolOrExecError(format!(
+                        "firecracker exited prematurely while waiting for guest vsock ({status})"
+                    )));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    return Err(VsockExecError::ProtocolOrExecError(format!(
+                        "failed polling firecracker process while waiting for guest vsock: {e}"
+                    )));
+                }
+            }
+        }
         match vsock_exec_over_uds_with_handshake_deadline(vsock_uds_path, port, cfg, Some(deadline))
         {
             Ok(out) => return Ok(out),
             Err(VsockExecError::ConnectFailed(_)) if Instant::now() < deadline => {
+                if let Some(ch) = child.as_deref_mut() {
+                    if let Ok(Some(status)) = ch.try_wait() {
+                        return Err(VsockExecError::ProtocolOrExecError(format!(
+                            "firecracker exited prematurely while waiting for guest vsock ({status})"
+                        )));
+                    }
+                }
                 std::thread::sleep(Duration::from_millis(50));
             }
             Err(e) => return Err(e),
@@ -770,17 +804,96 @@ impl Drop for WarmPool {
 }
 
 #[cfg(unix)]
+const FIRECRACKER_STDERR_CAP_BYTES: usize = 16 * 1024;
+
+#[cfg(unix)]
+fn spawn_bounded_stderr_capture(
+    stderr: Option<std::process::ChildStderr>,
+) -> (
+    std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    Option<std::sync::mpsc::Receiver<()>>,
+) {
+    use std::io::Read;
+    use std::sync::{mpsc, Arc, Mutex};
+
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let Some(mut pipe) = stderr else {
+        return (buf, None);
+    };
+    let buf_clone = Arc::clone(&buf);
+    let (done_tx, done_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut scratch = [0u8; 4096];
+        loop {
+            match pipe.read(&mut scratch) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Ok(mut guard) = buf_clone.lock() {
+                        let avail = FIRECRACKER_STDERR_CAP_BYTES.saturating_sub(guard.len());
+                        let take = avail.min(n);
+                        if take > 0 {
+                            guard.extend_from_slice(&scratch[..take]);
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let _ = done_tx.send(());
+    });
+    (buf, Some(done_rx))
+}
+
+#[cfg(unix)]
 struct FirecrackerVmGuard {
     child: Option<std::process::Child>,
+    stderr_buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    stderr_done: Option<std::sync::mpsc::Receiver<()>>,
     work_dir: PathBuf,
+}
+
+#[cfg(unix)]
+impl FirecrackerVmGuard {
+    fn attach_child(&mut self, mut child: std::process::Child) {
+        let (buf, done_rx) = spawn_bounded_stderr_capture(child.stderr.take());
+        self.stderr_buf = buf;
+        self.stderr_done = done_rx;
+        self.child = Some(child);
+    }
+
+    fn captured_stderr(&self, wait_briefly: bool) -> String {
+        if wait_briefly {
+            if let Some(ref rx) = self.stderr_done {
+                let _ = rx.recv_timeout(std::time::Duration::from_millis(200));
+            }
+        }
+        let bytes = self
+            .stderr_buf
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        String::from_utf8_lossy(&bytes).trim().to_string()
+    }
+
+    fn format_stderr_suffix(&self, wait_briefly: bool) -> String {
+        let s = self.captured_stderr(wait_briefly);
+        if s.is_empty() {
+            String::new()
+        } else {
+            format!("; firecracker stderr: {s}")
+        }
+    }
 }
 
 #[cfg(unix)]
 impl Drop for FirecrackerVmGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            if child.try_wait().ok().flatten().is_none() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
         let _ = fs::remove_dir_all(&self.work_dir);
     }
@@ -792,6 +905,7 @@ fn create_firecracker_work_dir(
     vm_id: &str,
 ) -> Result<FirecrackerVmGuard, SandboxInitError> {
     use std::os::unix::fs::DirBuilderExt;
+    use std::sync::{Arc, Mutex};
 
     let tmp_base = fs::canonicalize(base_dir).unwrap_or_else(|_| base_dir.to_path_buf());
     let work_dir = tmp_base.join(vm_id);
@@ -805,6 +919,8 @@ fn create_firecracker_work_dir(
     })?;
     let guard = FirecrackerVmGuard {
         child: None,
+        stderr_buf: Arc::new(Mutex::new(Vec::new())),
+        stderr_done: None,
         work_dir,
     };
     wardline_platform::acl::protect_path_owner_only(&guard.work_dir).map_err(|e| {
@@ -890,13 +1006,13 @@ impl IsolationBackend for FirecrackerBackend {
                 .args(["--api-sock", &api_sock.display().to_string()])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(Stdio::piped())
                 .spawn()
                 .map_err(|e| SandboxInitError::IsolationUnavailable {
                     required: cfg.isolation,
                     reason: format!("failed spawning firecracker: {e}"),
                 })?;
-            guard.child = Some(child);
+            guard.attach_child(child);
 
             let deadline = Instant::now() + Duration::from_secs(3);
             loop {
@@ -911,17 +1027,10 @@ impl IsolationBackend for FirecrackerBackend {
                         break;
                     }
                 }
-                if let Some(ref mut ch) = guard.child {
+                let exited_status = if let Some(ref mut ch) = guard.child {
                     match ch.try_wait() {
-                        Ok(Some(status)) => {
-                            return Err(SandboxInitError::IsolationUnavailable {
-                                required: cfg.isolation,
-                                reason: format!(
-                                    "firecracker exited prematurely before creating API socket ({status})"
-                                ),
-                            });
-                        }
-                        Ok(None) => {}
+                        Ok(Some(status)) => Some(status),
+                        Ok(None) => None,
                         Err(e) => {
                             return Err(SandboxInitError::IsolationUnavailable {
                                 required: cfg.isolation,
@@ -929,11 +1038,26 @@ impl IsolationBackend for FirecrackerBackend {
                             });
                         }
                     }
-                }
-                if Instant::now() >= deadline {
+                } else {
+                    None
+                };
+                if let Some(status) = exited_status {
+                    guard.child = None;
+                    let stderr_suffix = guard.format_stderr_suffix(true);
                     return Err(SandboxInitError::IsolationUnavailable {
                         required: cfg.isolation,
-                        reason: "firecracker API UDS socket did not appear within 3s".into(),
+                        reason: format!(
+                            "firecracker exited prematurely before creating API socket ({status}){stderr_suffix}"
+                        ),
+                    });
+                }
+                if Instant::now() >= deadline {
+                    let stderr_suffix = guard.format_stderr_suffix(false);
+                    return Err(SandboxInitError::IsolationUnavailable {
+                        required: cfg.isolation,
+                        reason: format!(
+                            "firecracker API UDS socket did not appear within 3s{stderr_suffix}"
+                        ),
                     });
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -951,21 +1075,42 @@ impl IsolationBackend for FirecrackerBackend {
             };
             for step in plan.rest_sequence() {
                 firecracker_http_over_uds(&api_sock, &step).map_err(|e| {
+                    let stderr_suffix = guard.format_stderr_suffix(false);
                     SandboxInitError::IsolationUnavailable {
                         required: cfg.isolation,
-                        reason: e,
+                        reason: format!("{e}{stderr_suffix}"),
                     }
                 })?;
             }
 
             let vsock_deadline = Instant::now() + Duration::from_secs(5);
             let port = self.vsock_port.unwrap_or(DEFAULT_VSOCK_AGENT_PORT);
-            vsock_exec_with_connect_retry(&vsock_uds, port, cfg, vsock_deadline).map_err(|e| {
-                SandboxInitError::IsolationUnavailable {
-                    required: cfg.isolation,
-                    reason: e.to_string(),
+            match vsock_exec_with_connect_retry(
+                &vsock_uds,
+                port,
+                cfg,
+                vsock_deadline,
+                guard.child.as_mut(),
+            ) {
+                Ok(out) => Ok(out),
+                Err(e) => {
+                    let exited = guard
+                        .child
+                        .as_mut()
+                        .and_then(|c| c.try_wait().ok().flatten())
+                        .is_some();
+                    if exited {
+                        guard.child = None;
+                    }
+                    let err_msg = e.to_string();
+                    let stderr_suffix = guard
+                        .format_stderr_suffix(exited || err_msg.contains("exited prematurely"));
+                    Err(SandboxInitError::IsolationUnavailable {
+                        required: cfg.isolation,
+                        reason: format!("{err_msg}{stderr_suffix}"),
+                    })
                 }
-            })
+            }
         }
         #[cfg(not(unix))]
         {
@@ -1330,7 +1475,7 @@ mod tests {
                 serde_json::from_slice(&buf).expect("valid req JSON")
             }
 
-            // Case 1: valid handshake + argv + host absolute working_dir -> relative "." + filtered env + per-stream truncation
+            // Case 1: valid handshake + argv + host absolute working_dir -> null + filtered env + per-stream truncation
             {
                 let (mut s, _) = listener.accept().unwrap();
                 let mut r = BufReader::new(s.try_clone().unwrap());
@@ -1344,7 +1489,7 @@ mod tests {
                 assert_eq!(req["op"], "exec");
                 assert_eq!(req["executable"], "/bin/echo");
                 assert_eq!(req["args"], json!(["hello-vsock"]));
-                assert_eq!(req["working_dir"], ".");
+                assert_eq!(req["working_dir"], Value::Null);
                 assert_eq!(
                     req["env"],
                     json!([
@@ -1382,7 +1527,7 @@ mod tests {
 
                 let req = read_frame(&mut r);
                 assert_eq!(req["args"], json!(["from-cmdline", "arg2"]));
-                assert_eq!(req["working_dir"], ".");
+                assert_eq!(req["working_dir"], Value::Null);
 
                 let resp = serde_json::to_vec(&json!({
                     "status": "exec_result",
@@ -1754,6 +1899,7 @@ mod tests {
             5123,
             &cfg,
             Instant::now() + Duration::from_secs(2),
+            None,
         )
         .expect("should succeed after pre-send retry");
         assert_eq!(out.stdout, b"booted-ok");
@@ -1765,6 +1911,7 @@ mod tests {
             5123,
             &cfg,
             Instant::now() + Duration::from_secs(3),
+            None,
         )
         .unwrap_err();
         assert!(
@@ -1984,6 +2131,7 @@ mod tests {
             5000,
             &cfg,
             Instant::now() + Duration::from_millis(150),
+            None,
         )
         .unwrap_err();
         assert!(
@@ -1997,5 +2145,126 @@ mod tests {
 
         srv.join().expect("mock vsock server joined");
         let _ = fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn guest_exec_request_json_matches_guest_agent_wire_schema_with_null_working_dir() {
+        let cfg = SpawnConfig {
+            executable: "/usr/bin/env".into(),
+            argv: Some(vec!["/usr/bin/env".into(), "-0".into()]),
+            working_dir: "/host/abs/workspace".into(),
+            env_pairs: vec![
+                ("LANG".into(), "C".into()),
+                ("PATH".into(), "/bad".into()),
+                ("TOKEN".into(), "secret:tok1".into()),
+            ],
+            timeout_ms: 4200,
+            ..Default::default()
+        };
+        let req = build_guest_exec_request_json(&cfg, 4200);
+        let obj = req.as_object().expect("request must be JSON object");
+        assert_eq!(obj.len(), 6);
+        assert_eq!(obj["op"], "exec");
+        assert_eq!(obj["executable"], "/usr/bin/env");
+        assert_eq!(obj["args"], json!(["-0"]));
+        assert_eq!(obj["working_dir"], Value::Null);
+        assert_eq!(obj["env"], json!([["LANG", "C"], ["TOKEN", "secret:tok1"]]));
+        assert_eq!(obj["timeout_ms"], 4200);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vsock_exec_rejects_truncated_max_frame_and_fails_fast_when_vmm_child_exits_with_stderr() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::os::unix::net::UnixListener;
+        use std::process::{Command, Stdio};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        // 1. Truncated 4 MiB response header returns ProtocolOrExecError without allocating 4 MiB.
+        let tag_full = uuid::Uuid::new_v4().simple().to_string();
+        let tag = &tag_full[..8];
+        let sock_path = std::env::temp_dir().join(format!("wl_fc_tr_{tag}.sock"));
+        let _ = fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).expect("bind truncated frame UDS");
+        let srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            s.write_all(b"OK 1073742100\n").unwrap();
+            s.flush().unwrap();
+            let mut hdr = [0u8; 4];
+            r.read_exact(&mut hdr).unwrap();
+            let mut req_buf = vec![0u8; u32::from_le_bytes(hdr) as usize];
+            r.read_exact(&mut req_buf).unwrap();
+            let max_len: u32 = 4 * 1024 * 1024;
+            s.write_all(&max_len.to_le_bytes()).unwrap();
+            s.flush().unwrap();
+            // Immediately close connection without sending body bytes.
+        });
+        let cfg = SpawnConfig {
+            executable: "/bin/true".into(),
+            timeout_ms: 2000,
+            ..Default::default()
+        };
+        let err = vsock_exec_over_uds_typed(&sock_path, 5000, &cfg).unwrap_err();
+        assert!(
+            matches!(err, VsockExecError::ProtocolOrExecError(ref s) if s.contains("truncated")),
+            "expected truncated error, got {err:?}"
+        );
+        srv.join().expect("truncated frame server joined");
+        let _ = fs::remove_file(&sock_path);
+
+        // 2. Prematurely exiting VMM child causes vsock_exec_with_connect_retry to fail fast
+        //    (<1s instead of 5s) and FirecrackerVmGuard captures bounded stderr.
+        let work_base = std::env::temp_dir().join(format!(
+            "wardline_fc_failfast_{}_{}",
+            std::process::id(),
+            tag
+        ));
+        fs::create_dir_all(&work_base).unwrap();
+        let mut guard = create_firecracker_work_dir(&work_base, "vm-exit").expect("work_dir");
+        let child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf 'KVM_RUN_FAILED: permission denied\\n' 1>&2; exit 23",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn exiting mock firecracker");
+        guard.attach_child(child);
+
+        let missing_vsock = guard.work_dir.join("never_created.sock");
+        let t0 = Instant::now();
+        let fail_err = vsock_exec_with_connect_retry(
+            &missing_vsock,
+            5000,
+            &cfg,
+            Instant::now() + Duration::from_secs(5),
+            guard.child.as_mut(),
+        )
+        .unwrap_err();
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "must fail fast when VMM exits prematurely, elapsed={:?}",
+            t0.elapsed()
+        );
+        assert!(
+            matches!(
+                fail_err,
+                VsockExecError::ProtocolOrExecError(ref s) if s.contains("exited prematurely")
+            ),
+            "unexpected error: {fail_err:?}"
+        );
+        let captured = guard.captured_stderr(true);
+        assert!(
+            captured.contains("KVM_RUN_FAILED: permission denied"),
+            "captured stderr={captured:?}"
+        );
+        drop(guard);
+        let _ = fs::remove_dir_all(&work_base);
     }
 }

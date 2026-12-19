@@ -24,6 +24,9 @@ use crate::registry::build_exec_context;
 use crate::{read_line_bounded, MAX_RPC_FRAME_BYTES, MAX_RPC_ID_LEN};
 
 const MAX_ARGS_DEPTH: usize = 32;
+const MAX_INSPECT_NODES: usize = 4_096;
+const MAX_SIBLING_ARGS: usize = 1_024;
+const MAX_EXEC_CHECKS_PER_CALL: usize = 16;
 const MAX_RESULT_DEPTH: usize = 64;
 /// Maximum number of security decision records retained in memory by [`McpGateway`].
 pub const MAX_GATEWAY_DECISIONS: usize = 10_000;
@@ -1094,85 +1097,162 @@ fn inspect_arguments_against_policy(
     inspect_arguments_against_policy_labeled(policy, tool_name, args, "gateway")
 }
 
+struct ArgInspectCtx<'a> {
+    policy: &'a CompiledPolicy,
+    tool_name: &'a str,
+    context_label: &'a str,
+    nodes_visited: usize,
+    exec_checks: usize,
+}
+
 pub(crate) fn inspect_arguments_against_policy_labeled(
     policy: &CompiledPolicy,
     tool_name: &str,
     args: &Value,
     context_label: &str,
 ) -> Option<String> {
-    inspect_args_recursive(policy, tool_name, args, 0, NetMethod::Get, context_label)
+    let mut ctx = ArgInspectCtx {
+        policy,
+        tool_name,
+        context_label,
+        nodes_visited: 0,
+        exec_checks: 0,
+    };
+    inspect_args_recursive(&mut ctx, args, 0, NetMethod::Get)
 }
 
 fn inspect_args_recursive(
-    policy: &CompiledPolicy,
-    tool_name: &str,
+    ctx: &mut ArgInspectCtx<'_>,
     value: &Value,
     depth: usize,
     inherited_method: NetMethod,
-    context_label: &str,
 ) -> Option<String> {
     if depth > MAX_ARGS_DEPTH {
         return Some(format!(
-            "blocked {context_label} arguments: nesting depth exceeds {MAX_ARGS_DEPTH}"
+            "blocked {} arguments: nesting depth exceeds {MAX_ARGS_DEPTH}",
+            ctx.context_label
+        ));
+    }
+    ctx.nodes_visited += 1;
+    if ctx.nodes_visited > MAX_INSPECT_NODES {
+        return Some(format!(
+            "blocked {} arguments: node count exceeds maximum of {MAX_INSPECT_NODES}",
+            ctx.context_label
         ));
     }
 
     match value {
         Value::Object(map) => {
+            if ctx.nodes_visited.saturating_add(map.len()) > MAX_INSPECT_NODES {
+                return Some(format!(
+                    "blocked {} arguments: object with {} keys exceeds maximum of {MAX_INSPECT_NODES} nodes",
+                    ctx.context_label,
+                    map.len()
+                ));
+            }
             let mut merged_sibling_args: Vec<String> = Vec::new();
             let mut has_sibling_args = false;
+            let mut exec_key_count: usize = 0;
+            let mut args_key_count: usize = 0;
+            let mut method_key_count: usize = 0;
+            let mut sibling_method = inherited_method;
+
             for (k, v) in map {
-                if is_args_key(&k.to_ascii_lowercase()) {
+                let k_lower = k.to_ascii_lowercase();
+                if is_exec_key(&k_lower) {
+                    exec_key_count += 1;
+                    if exec_key_count > 1 {
+                        return Some(format!(
+                            "blocked {} arguments: ambiguous duplicate execution key '{k}' in same JSON object",
+                            ctx.context_label
+                        ));
+                    }
+                } else if is_args_key(&k_lower) {
+                    args_key_count += 1;
+                    if args_key_count > 1 {
+                        return Some(format!(
+                            "blocked {} arguments: ambiguous duplicate args key '{k}' in same JSON object",
+                            ctx.context_label
+                        ));
+                    }
                     if let Some(arr) = v.as_array() {
+                        if arr.len() > MAX_SIBLING_ARGS {
+                            return Some(format!(
+                                "blocked {} arguments: sibling args count {} exceeds maximum of {MAX_SIBLING_ARGS}",
+                                ctx.context_label,
+                                arr.len()
+                            ));
+                        }
                         has_sibling_args = true;
                         for item in arr {
                             if let Some(s) = item.as_str() {
+                                if merged_sibling_args.len() >= MAX_SIBLING_ARGS {
+                                    return Some(format!(
+                                        "blocked {} arguments: sibling args count exceeds maximum of {MAX_SIBLING_ARGS}",
+                                        ctx.context_label
+                                    ));
+                                }
                                 merged_sibling_args.push(s.to_string());
                             }
                         }
                     } else if let Some(s) = v.as_str() {
                         if !s.trim().is_empty() {
                             has_sibling_args = true;
-                            merged_sibling_args.extend(s.split_whitespace().map(ToOwned::to_owned));
+                            for tok in s.split_whitespace() {
+                                if merged_sibling_args.len() >= MAX_SIBLING_ARGS {
+                                    return Some(format!(
+                                        "blocked {} arguments: sibling args count exceeds maximum of {MAX_SIBLING_ARGS}",
+                                        ctx.context_label
+                                    ));
+                                }
+                                merged_sibling_args.push(tok.to_string());
+                            }
                         }
+                    }
+                } else if k_lower == "method" {
+                    method_key_count += 1;
+                    if method_key_count > 1 {
+                        return Some(format!(
+                            "blocked {} arguments: ambiguous duplicate 'method' key '{k}' in same JSON object",
+                            ctx.context_label
+                        ));
+                    }
+                    if let Some(m) = v.as_str() {
+                        sibling_method = parse_net_method_opt(Some(m));
                     }
                 }
             }
             let sibling_args = has_sibling_args.then_some(merged_sibling_args);
-
-            let sibling_method = map
-                .iter()
-                .find_map(|(k, v)| {
-                    if k.eq_ignore_ascii_case("method") {
-                        v.as_str()
-                    } else {
-                        None
-                    }
-                })
-                .map(|m| parse_net_method_opt(Some(m)))
-                .unwrap_or(inherited_method);
 
             for (k, v) in map {
                 let k_lower = k.to_ascii_lowercase();
                 match v {
                     Value::String(s) => {
                         if is_exec_key(&k_lower) {
+                            ctx.exec_checks += 1;
+                            if ctx.exec_checks > MAX_EXEC_CHECKS_PER_CALL {
+                                return Some(format!(
+                                    "blocked {} arguments: execution checks per call exceed maximum of {MAX_EXEC_CHECKS_PER_CALL}",
+                                    ctx.context_label
+                                ));
+                            }
                             let is_existing_file = std::path::Path::new(s).is_file();
                             if !is_existing_file {
-                                if !policy.manifest.execution.allow_inline_shell
+                                if !ctx.policy.manifest.execution.allow_inline_shell
                                     && contains_shell_metachars(s)
                                 {
                                     return Some(format!(
-                                        "blocked {context_label} command '{s}': shell chaining/redirection/substitution metacharacters rejected while allow_inline_shell is false"
+                                        "blocked {} command '{s}': shell chaining/redirection/substitution metacharacters rejected while allow_inline_shell is false",
+                                        ctx.context_label
                                     ));
                                 }
                                 for tok in s.split_whitespace() {
                                     if let Some(url_cand) = extract_url_candidate(tok) {
                                         if let Some(denial) = check_url_against_policy(
-                                            policy,
+                                            ctx.policy,
                                             sibling_method,
                                             url_cand,
-                                            context_label,
+                                            ctx.context_label,
                                         ) {
                                             return Some(denial);
                                         }
@@ -1184,9 +1264,25 @@ fn inspect_args_recursive(
                             } else {
                                 let mut parts = s.split_whitespace();
                                 if let Some(first) = parts.next() {
-                                    let mut combined: Vec<String> =
-                                        parts.map(ToOwned::to_owned).collect();
+                                    let mut combined: Vec<String> = Vec::new();
+                                    for part in parts {
+                                        if combined.len() >= MAX_SIBLING_ARGS {
+                                            return Some(format!(
+                                                "blocked {} arguments: command token count exceeds maximum of {MAX_SIBLING_ARGS}",
+                                                ctx.context_label
+                                            ));
+                                        }
+                                        combined.push(part.to_string());
+                                    }
                                     if let Some(ref extra) = sibling_args {
+                                        if combined.len().saturating_add(extra.len())
+                                            > MAX_SIBLING_ARGS
+                                        {
+                                            return Some(format!(
+                                                "blocked {} arguments: combined command argument count exceeds maximum of {MAX_SIBLING_ARGS}",
+                                                ctx.context_label
+                                            ));
+                                        }
                                         combined.extend(extra.iter().cloned());
                                     }
                                     (first, combined)
@@ -1195,32 +1291,38 @@ fn inspect_args_recursive(
                                 }
                             };
                             if let Some(denial) = check_exec_against_policy(
-                                policy,
+                                ctx.policy,
                                 exe_raw,
                                 cmd_args,
                                 s,
-                                context_label,
+                                ctx.context_label,
                             ) {
                                 return Some(denial);
                             }
                         } else if is_url_key(&k_lower) {
-                            if let Some(denial) =
-                                check_url_against_policy(policy, sibling_method, s, context_label)
-                            {
+                            if let Some(denial) = check_url_against_policy(
+                                ctx.policy,
+                                sibling_method,
+                                s,
+                                ctx.context_label,
+                            ) {
                                 return Some(denial);
                             }
                         } else if is_path_key(&k_lower) {
-                            if let Some(denial) =
-                                check_path_against_policy(policy, tool_name, s, context_label)
-                            {
+                            if let Some(denial) = check_path_against_policy(
+                                ctx.policy,
+                                ctx.tool_name,
+                                s,
+                                ctx.context_label,
+                            ) {
                                 return Some(denial);
                             }
                         } else if let Some(url_cand) = extract_url_candidate(s) {
                             if let Some(denial) = check_url_against_policy(
-                                policy,
+                                ctx.policy,
                                 sibling_method,
                                 url_cand,
-                                context_label,
+                                ctx.context_label,
                             ) {
                                 return Some(denial);
                             }
@@ -1228,13 +1330,28 @@ fn inspect_args_recursive(
                     }
                     Value::Array(items) => {
                         if is_exec_key(&k_lower) {
+                            if items.len() > MAX_SIBLING_ARGS.saturating_add(1) {
+                                return Some(format!(
+                                    "blocked {} arguments: exec array length {} exceeds maximum of {MAX_SIBLING_ARGS}",
+                                    ctx.context_label,
+                                    items.len()
+                                ));
+                            }
                             if let Some(exe) = items.first().and_then(Value::as_str) {
+                                ctx.exec_checks += 1;
+                                if ctx.exec_checks > MAX_EXEC_CHECKS_PER_CALL {
+                                    return Some(format!(
+                                        "blocked {} arguments: execution checks per call exceed maximum of {MAX_EXEC_CHECKS_PER_CALL}",
+                                        ctx.context_label
+                                    ));
+                                }
                                 if !std::path::Path::new(exe).is_file()
-                                    && !policy.manifest.execution.allow_inline_shell
+                                    && !ctx.policy.manifest.execution.allow_inline_shell
                                     && contains_shell_metachars(exe)
                                 {
                                     return Some(format!(
-                                        "blocked {context_label} command '{exe}': shell chaining/redirection/substitution metacharacters rejected while allow_inline_shell is false"
+                                        "blocked {} command '{exe}': shell chaining/redirection/substitution metacharacters rejected while allow_inline_shell is false",
+                                        ctx.context_label
                                     ));
                                 }
                                 let mut cmd_args: Vec<String> = items[1..]
@@ -1242,94 +1359,104 @@ fn inspect_args_recursive(
                                     .filter_map(|item| item.as_str().map(ToOwned::to_owned))
                                     .collect();
                                 if let Some(ref extra) = sibling_args {
+                                    if cmd_args.len().saturating_add(extra.len()) > MAX_SIBLING_ARGS
+                                    {
+                                        return Some(format!(
+                                            "blocked {} arguments: combined command argument count exceeds maximum of {MAX_SIBLING_ARGS}",
+                                            ctx.context_label
+                                        ));
+                                    }
                                     cmd_args.extend(extra.iter().cloned());
                                 }
                                 if let Some(denial) = check_exec_against_policy(
-                                    policy,
+                                    ctx.policy,
                                     exe,
                                     cmd_args,
                                     exe,
-                                    context_label,
+                                    ctx.context_label,
                                 ) {
                                     return Some(denial);
                                 }
                             }
                             for item in items {
-                                if let Some(denial) = inspect_args_recursive(
-                                    policy,
-                                    tool_name,
-                                    item,
-                                    depth + 1,
-                                    sibling_method,
-                                    context_label,
-                                ) {
+                                if let Some(denial) =
+                                    inspect_args_recursive(ctx, item, depth + 1, sibling_method)
+                                {
                                     return Some(denial);
                                 }
                             }
                         } else if is_path_key(&k_lower) {
+                            if ctx.nodes_visited.saturating_add(items.len()) > MAX_INSPECT_NODES {
+                                return Some(format!(
+                                    "blocked {} arguments: path array length {} exceeds maximum of {MAX_INSPECT_NODES} nodes",
+                                    ctx.context_label,
+                                    items.len()
+                                ));
+                            }
                             for item in items {
                                 if let Some(s) = item.as_str() {
+                                    ctx.nodes_visited += 1;
+                                    if ctx.nodes_visited > MAX_INSPECT_NODES {
+                                        return Some(format!(
+                                            "blocked {} arguments: node count exceeds maximum of {MAX_INSPECT_NODES}",
+                                            ctx.context_label
+                                        ));
+                                    }
                                     if let Some(denial) = check_path_against_policy(
-                                        policy,
-                                        tool_name,
+                                        ctx.policy,
+                                        ctx.tool_name,
                                         s,
-                                        context_label,
+                                        ctx.context_label,
                                     ) {
                                         return Some(denial);
                                     }
-                                } else if let Some(denial) = inspect_args_recursive(
-                                    policy,
-                                    tool_name,
-                                    item,
-                                    depth + 1,
-                                    sibling_method,
-                                    context_label,
-                                ) {
+                                } else if let Some(denial) =
+                                    inspect_args_recursive(ctx, item, depth + 1, sibling_method)
+                                {
                                     return Some(denial);
                                 }
                             }
                         } else if is_url_key(&k_lower) {
+                            if ctx.nodes_visited.saturating_add(items.len()) > MAX_INSPECT_NODES {
+                                return Some(format!(
+                                    "blocked {} arguments: url array length {} exceeds maximum of {MAX_INSPECT_NODES} nodes",
+                                    ctx.context_label,
+                                    items.len()
+                                ));
+                            }
                             for item in items {
                                 if let Some(s) = item.as_str() {
+                                    ctx.nodes_visited += 1;
+                                    if ctx.nodes_visited > MAX_INSPECT_NODES {
+                                        return Some(format!(
+                                            "blocked {} arguments: node count exceeds maximum of {MAX_INSPECT_NODES}",
+                                            ctx.context_label
+                                        ));
+                                    }
                                     if let Some(denial) = check_url_against_policy(
-                                        policy,
+                                        ctx.policy,
                                         sibling_method,
                                         s,
-                                        context_label,
+                                        ctx.context_label,
                                     ) {
                                         return Some(denial);
                                     }
-                                } else if let Some(denial) = inspect_args_recursive(
-                                    policy,
-                                    tool_name,
-                                    item,
-                                    depth + 1,
-                                    sibling_method,
-                                    context_label,
-                                ) {
+                                } else if let Some(denial) =
+                                    inspect_args_recursive(ctx, item, depth + 1, sibling_method)
+                                {
                                     return Some(denial);
                                 }
                             }
-                        } else if let Some(denial) = inspect_args_recursive(
-                            policy,
-                            tool_name,
-                            v,
-                            depth + 1,
-                            sibling_method,
-                            context_label,
-                        ) {
+                        } else if let Some(denial) =
+                            inspect_args_recursive(ctx, v, depth + 1, sibling_method)
+                        {
                             return Some(denial);
                         }
                     }
                     _ => {
-                        if let Some(denial) = inspect_args_recursive(
-                            policy,
-                            tool_name,
-                            v,
-                            depth + 1,
-                            sibling_method,
-                            context_label,
-                        ) {
+                        if let Some(denial) =
+                            inspect_args_recursive(ctx, v, depth + 1, sibling_method)
+                        {
                             return Some(denial);
                         }
                     }
@@ -1338,15 +1465,16 @@ fn inspect_args_recursive(
             None
         }
         Value::Array(items) => {
+            if ctx.nodes_visited.saturating_add(items.len()) > MAX_INSPECT_NODES {
+                return Some(format!(
+                    "blocked {} arguments: array with {} items exceeds maximum of {MAX_INSPECT_NODES} nodes",
+                    ctx.context_label,
+                    items.len()
+                ));
+            }
             for item in items {
-                if let Some(denial) = inspect_args_recursive(
-                    policy,
-                    tool_name,
-                    item,
-                    depth + 1,
-                    inherited_method,
-                    context_label,
-                ) {
+                if let Some(denial) = inspect_args_recursive(ctx, item, depth + 1, inherited_method)
+                {
                     return Some(denial);
                 }
             }
@@ -1354,7 +1482,12 @@ fn inspect_args_recursive(
         }
         Value::String(s) => {
             if let Some(url_cand) = extract_url_candidate(s) {
-                return check_url_against_policy(policy, inherited_method, url_cand, context_label);
+                return check_url_against_policy(
+                    ctx.policy,
+                    inherited_method,
+                    url_cand,
+                    ctx.context_label,
+                );
             }
             None
         }

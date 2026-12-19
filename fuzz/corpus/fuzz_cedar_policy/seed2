@@ -1,0 +1,7 @@
+name = "smoke"
+[[case]]
+name = "allow_git"
+kind = "exec"
+executable = "git"
+args = ["status"]
+expected = "allow"

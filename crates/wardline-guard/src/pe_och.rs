@@ -61,6 +61,7 @@ impl OpaqueHandleEntry {
 pub struct OpaqueHandleRegistry {
     session_key: Zeroizing<[u8; 32]>,
     counter: u64,
+    generation: u64,
     entries: HashMap<String, OpaqueHandleEntry>,
     total_bytes: usize,
 }
@@ -229,9 +230,14 @@ impl OpaqueHandleRegistry {
         Self {
             session_key: key,
             counter: 0,
+            generation: 0,
             entries: HashMap::new(),
             total_bytes: 0,
         }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn active_len(&self) -> usize {
@@ -273,10 +279,15 @@ impl OpaqueHandleRegistry {
             .filter(|(_, v)| now_secs > v.expires_at_secs)
             .map(|(k, _)| k.clone())
             .collect();
+        let mut removed_any = false;
         for key in expired {
             if let Some(removed) = self.entries.remove(&key) {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.payload.len());
+                removed_any = true;
             }
+        }
+        if removed_any {
+            self.generation = self.generation.wrapping_add(1);
         }
     }
 
@@ -381,6 +392,7 @@ impl OpaqueHandleRegistry {
         let meta = entry.metadata(&handle);
         self.total_bytes = new_total;
         self.entries.insert(handle, entry);
+        self.generation = self.generation.wrapping_add(1);
         Ok(meta)
     }
 
@@ -407,6 +419,7 @@ impl OpaqueHandleRegistry {
         if now_secs > entry.expires_at_secs {
             if let Some(removed) = self.entries.remove(handle) {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.payload.len());
+                self.generation = self.generation.wrapping_add(1);
             }
             return Err(format!("opaque handle '{handle}' has expired"));
         }
@@ -450,6 +463,7 @@ impl OpaqueHandleRegistry {
             if now_secs > entry.expires_at_secs {
                 if let Some(removed) = self.entries.remove(h) {
                     self.total_bytes = self.total_bytes.saturating_sub(removed.payload.len());
+                    self.generation = self.generation.wrapping_add(1);
                 }
                 return Err(format!("opaque handle '{h}' has expired"));
             }
@@ -465,10 +479,15 @@ impl OpaqueHandleRegistry {
             }
         }
         let mut out = substitute_handles_single_pass(bytes, &self.entries, max_output_bytes)?;
+        let mut newly_deref = false;
         for h in &handles {
-            if let Some(entry) = self.entries.get_mut(h) {
+            if let Some(entry) = self.entries.get_mut(h).filter(|e| !e.dereferenced) {
                 entry.dereferenced = true;
+                newly_deref = true;
             }
+        }
+        if newly_deref {
+            self.generation = self.generation.wrapping_add(1);
         }
         Ok((std::mem::take(&mut *out), handles))
     }
@@ -523,6 +542,7 @@ impl OpaqueHandleRegistry {
             if now_secs > entry.expires_at_secs {
                 if let Some(removed) = self.entries.remove(h) {
                     self.total_bytes = self.total_bytes.saturating_sub(removed.payload.len());
+                    self.generation = self.generation.wrapping_add(1);
                 }
                 return Err(format!("opaque handle '{h}' has expired"));
             }
@@ -547,10 +567,15 @@ impl OpaqueHandleRegistry {
             }
         }
         let mut out = substitute_handles_single_pass(bytes, &self.entries, max_output_bytes)?;
+        let mut newly_deref = false;
         for h in &handles {
-            if let Some(entry) = self.entries.get_mut(h) {
+            if let Some(entry) = self.entries.get_mut(h).filter(|e| !e.dereferenced) {
                 entry.dereferenced = true;
+                newly_deref = true;
             }
+        }
+        if newly_deref {
+            self.generation = self.generation.wrapping_add(1);
         }
         Ok((std::mem::take(&mut *out), scrub_secrets, handles))
     }
@@ -560,6 +585,7 @@ pub struct ActiveEscrow {
     pub tx_id: String,
     pub label: Option<String>,
     pub shadow: ShadowWorkspace,
+    pub in_flight_execs: usize,
 }
 
 #[cfg(test)]

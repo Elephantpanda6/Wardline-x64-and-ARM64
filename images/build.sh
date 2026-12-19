@@ -2,8 +2,9 @@
 set -euo pipefail
 
 # Reproducible Linux ARM64 & x64 MicroVM golden guest image builder.
-# Produces: verified Linux guest kernel (vmlinux), ext4 rootfs (rootfs.ext4) containing
-# static /init (wardline-guest-agent), and unsigned manifest.json ready for
+# Produces: verified Linux guest kernel (vmlinux), ext4 rootfs (rootfs.ext4) and cpio.gz
+# initramfs (rootfs.cpio.gz) containing static /init (wardline-guest-init) and
+# /usr/bin/wardline-guest-agent, and unsigned manifest.json ready for
 # `wardline image sign` and `wardline image verify`.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -24,6 +25,8 @@ Options:
                           (never writes kernel placeholders or tar fallbacks)
   --fetch-kernel          Fetch official Firecracker CI kernel via images/fetch-kernel.sh
   --target-bin <path>     Reuse an already-built wardline-guest-agent binary instead of cargo build
+  --guest-init <path>     Path to static wardline-guest-init binary (overrides WARDLINE_GUEST_INIT)
+  --initramfs             Require cpio.gz initramfs output (rootfs.cpio.gz alongside rootfs.ext4)
   -h, --help              Show this help message
 EOF
 }
@@ -33,6 +36,8 @@ OUT_DIR=""
 STRICT=0
 FETCH_KERNEL=0
 TARGET_BIN=""
+GUEST_INIT_ARG=""
+REQUIRE_INITRAMFS=0
 POSITIONAL=()
 
 while [[ $# -gt 0 ]]; do
@@ -45,12 +50,24 @@ while [[ $# -gt 0 ]]; do
       FETCH_KERNEL=1
       shift
       ;;
+    --initramfs)
+      REQUIRE_INITRAMFS=1
+      shift
+      ;;
     --target-bin)
       if [[ $# -lt 2 || -z "$2" ]]; then
         echo "[wardline-image] --target-bin requires a file path argument" >&2
         exit 1
       fi
       TARGET_BIN="$2"
+      shift 2
+      ;;
+    --guest-init)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "[wardline-image] --guest-init requires a file path argument" >&2
+        exit 1
+      fi
+      GUEST_INIT_ARG="$2"
       shift 2
       ;;
     --arch)
@@ -193,14 +210,38 @@ else
   GUEST_AGENT_BIN="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}/${RUST_TARGET}/release/wardline-guest-agent"
 fi
 
+GUEST_INIT_BIN=""
+EXPLICIT_GUEST_INIT="${GUEST_INIT_ARG:-${WARDLINE_GUEST_INIT:-}}"
+if [[ -n "${EXPLICIT_GUEST_INIT}" ]]; then
+  if [[ ! -f "${EXPLICIT_GUEST_INIT}" ]]; then
+    echo "[wardline-image] Fail-closed: WARDLINE_GUEST_INIT/--guest-init '${EXPLICIT_GUEST_INIT}' does not exist" >&2
+    exit 1
+  fi
+  GUEST_INIT_BIN="${EXPLICIT_GUEST_INIT}"
+  echo "[wardline-image] Using explicit wardline-guest-init binary: ${GUEST_INIT_BIN}"
+else
+  PREBUILT_GUEST_INIT="${REPO_ROOT}/zig-out/linux-${CANON_ARCH}/wardline-guest-init"
+  if [[ -f "${PREBUILT_GUEST_INIT}" ]]; then
+    GUEST_INIT_BIN="${PREBUILT_GUEST_INIT}"
+    echo "[wardline-image] Using prebuilt wardline-guest-init binary: ${GUEST_INIT_BIN}"
+  elif command -v zig >/dev/null 2>&1; then
+    echo "[wardline-image] Building static wardline-guest-init via 'zig build guest-init -j1'..."
+    if (cd "${REPO_ROOT}" && zig build guest-init -j1) && [[ -f "${PREBUILT_GUEST_INIT}" ]]; then
+      GUEST_INIT_BIN="${PREBUILT_GUEST_INIT}"
+    fi
+  fi
+fi
+
 STAGE_DIR="$(mktemp -d)"
 ROOTFS_WORK_DIR=""
 ROOTFS_TMP=""
+INITRAMFS_TMP=""
 KERNEL_TMP=""
 MANIFEST_TMP=""
 cleanup() {
   [[ -n "${MANIFEST_TMP}" ]] && rm -f "${MANIFEST_TMP}"
   [[ -n "${KERNEL_TMP}" ]] && rm -f "${KERNEL_TMP}"
+  [[ -n "${INITRAMFS_TMP}" ]] && rm -f "${INITRAMFS_TMP}"
   [[ -n "${ROOTFS_TMP}" ]] && rm -f "${ROOTFS_TMP}"
   [[ -n "${ROOTFS_WORK_DIR}" ]] && rm -rf "${ROOTFS_WORK_DIR}"
   [[ -n "${STAGE_DIR}" ]] && rm -rf "${STAGE_DIR}"
@@ -210,21 +251,44 @@ trap cleanup EXIT
 mkdir -p \
   "${STAGE_DIR}/workspace" \
   "${STAGE_DIR}/bin" \
+  "${STAGE_DIR}/usr/bin" \
   "${STAGE_DIR}/dev" \
   "${STAGE_DIR}/proc" \
   "${STAGE_DIR}/sys" \
   "${STAGE_DIR}/tmp" \
   "${STAGE_DIR}/etc"
-chmod 0755 "${STAGE_DIR}"
+chmod 0755 \
+  "${STAGE_DIR}" \
+  "${STAGE_DIR}/workspace" \
+  "${STAGE_DIR}/bin" \
+  "${STAGE_DIR}/usr" \
+  "${STAGE_DIR}/usr/bin" \
+  "${STAGE_DIR}/dev" \
+  "${STAGE_DIR}/proc" \
+  "${STAGE_DIR}/sys" \
+  "${STAGE_DIR}/etc"
 chmod 1777 "${STAGE_DIR}/tmp"
-cp "${GUEST_AGENT_BIN}" "${STAGE_DIR}/init"
-chmod 0755 "${STAGE_DIR}/init"
+
+if [[ -n "${GUEST_INIT_BIN}" ]]; then
+  echo "[wardline-image] Installing wardline-guest-init as /init and wardline-guest-agent as /usr/bin/wardline-guest-agent"
+  cp "${GUEST_INIT_BIN}" "${STAGE_DIR}/init"
+  chmod 0755 "${STAGE_DIR}/init"
+  cp "${GUEST_AGENT_BIN}" "${STAGE_DIR}/usr/bin/wardline-guest-agent"
+  chmod 0755 "${STAGE_DIR}/usr/bin/wardline-guest-agent"
+else
+  echo "[wardline-image] Warning: wardline-guest-init not found (build with 'zig build guest-init' or set WARDLINE_GUEST_INIT=<path>); falling back to wardline-guest-agent as /init (no PID 1 mount/vsock supervisor)" >&2
+  cp "${GUEST_AGENT_BIN}" "${STAGE_DIR}/init"
+  chmod 0755 "${STAGE_DIR}/init"
+  cp "${GUEST_AGENT_BIN}" "${STAGE_DIR}/usr/bin/wardline-guest-agent"
+  chmod 0755 "${STAGE_DIR}/usr/bin/wardline-guest-agent"
+fi
 
 ROOTFS_IMG="${OUT_DIR}/rootfs.ext4"
+INITRAMFS_IMG="${OUT_DIR}/rootfs.cpio.gz"
 KERNEL_IMG="${OUT_DIR}/vmlinux"
 MANIFEST_PATH="${OUT_DIR}/manifest.json"
 
-if [[ -d "${ROOTFS_IMG}" || -d "${KERNEL_IMG}" || -d "${MANIFEST_PATH}" ]]; then
+if [[ -d "${ROOTFS_IMG}" || -d "${INITRAMFS_IMG}" || -d "${KERNEL_IMG}" || -d "${MANIFEST_PATH}" ]]; then
   echo "[wardline-image] Fail-closed: output artifact path in '${OUT_DIR}' is an existing directory" >&2
   exit 1
 fi
@@ -255,6 +319,24 @@ else
   chmod 0644 "${ROOTFS_TMP}"
   mv -f "${ROOTFS_TMP}" "${ROOTFS_IMG}"
   ROOTFS_TMP=""
+fi
+
+INITRAMFS_SHA=""
+if command -v cpio >/dev/null 2>&1 && command -v gzip >/dev/null 2>&1; then
+  INITRAMFS_TMP="$(mktemp "${OUT_DIR}/.rootfs.cpio.gz.tmp.XXXXXX")"
+  (
+    cd "${STAGE_DIR}"
+    find . -mindepth 1 | LC_ALL=C sort | sed 's|^\./||' | cpio -o -H newc 2>/dev/null | gzip -n -9
+  ) > "${INITRAMFS_TMP}"
+  chmod 0644 "${INITRAMFS_TMP}"
+  mv -f "${INITRAMFS_TMP}" "${INITRAMFS_IMG}"
+  INITRAMFS_TMP=""
+  INITRAMFS_SHA="$(compute_sha256 "${INITRAMFS_IMG}")"
+elif [[ "${REQUIRE_INITRAMFS}" -eq 1 ]]; then
+  echo "[wardline-image] Fail-closed (--initramfs): cpio and gzip are required to build rootfs.cpio.gz" >&2
+  exit 1
+else
+  echo "[wardline-image] Note: cpio or gzip not found; skipping rootfs.cpio.gz initramfs generation" >&2
 fi
 
 if [[ -n "${WARDLINE_KERNEL_PATH:-}" ]]; then
@@ -312,8 +394,11 @@ mv -f "${MANIFEST_TMP}" "${MANIFEST_PATH}"
 MANIFEST_TMP=""
 
 echo "[wardline-image] Built ${OUT_DIR}/manifest.json (arch=${CANON_ARCH})"
-echo "[wardline-image]   vmlinux:     ${KERNEL_SHA}"
-echo "[wardline-image]   rootfs.ext4: ${ROOTFS_SHA}"
+echo "[wardline-image]   vmlinux:        ${KERNEL_SHA}"
+echo "[wardline-image]   rootfs.ext4:    ${ROOTFS_SHA}"
+if [[ -n "${INITRAMFS_SHA}" ]]; then
+  echo "[wardline-image]   rootfs.cpio.gz: ${INITRAMFS_SHA}"
+fi
 echo "[wardline-image] Sign golden image:"
 echo "  wardline image sign --dir ${OUT_DIR} --arch ${CANON_ARCH} --kernel vmlinux --rootfs rootfs.ext4 --seed-file <PATH_TO_32B_ED25519_SEED>"
 echo "[wardline-image] Verify golden image:"

@@ -653,17 +653,17 @@ pub fn verify_cert_chain_with_revocations<'a>(
 
     for node in &chain.nodes {
         validate_scopes(&node.claim.scopes)?;
-        verify_sig(&signer_pubkey, &node.claim, &node.signature)?;
         validate_subject(&node.claim.subject)?;
+        if node.claim.lineage != expected_lineage {
+            return Err(CertError::AttenuationViolation(
+                "signed lineage ancestry does not match chain hierarchy".into(),
+            ));
+        }
+        verify_sig(&signer_pubkey, &node.claim, &node.signature)?;
 
         if !visited.insert(node.claim.cert_id) {
             return Err(CertError::AttenuationViolation(
                 "cyclic certificate ID detected in delegation chain".into(),
-            ));
-        }
-        if node.claim.lineage != expected_lineage {
-            return Err(CertError::AttenuationViolation(
-                "signed lineage ancestry does not match chain hierarchy".into(),
             ));
         }
         if node.claim.expires_at_unix <= node.claim.issued_at_unix {
@@ -1338,5 +1338,55 @@ mod tests {
             matches!(widened_admin, Err(CertError::AttenuationViolation(_))),
             "non-admin scopes must never widen into OperatorAdmin, got {widened_admin:?}"
         );
+    }
+
+    #[test]
+    fn verify_fast_rejects_invalid_subject_and_lineage_before_signature_verification() {
+        let root = CertAuthority::generate();
+        let mid = CertAuthority::generate();
+        let leaf = CertAuthority::generate();
+
+        let parent = root
+            .issue_root(
+                "org/team-a",
+                mid.public_key_bytes(),
+                1000,
+                3000,
+                IsolationLevel::L1,
+                None,
+                2,
+                vec![],
+            )
+            .unwrap();
+        let child = mid
+            .delegate(
+                &parent,
+                "org/team-a/worker",
+                leaf.public_key_bytes(),
+                1100,
+                2500,
+                IsolationLevel::L1,
+                None,
+                vec![],
+            )
+            .unwrap();
+
+        // Bad subject + bogus signature must fast-reject with AttenuationViolation before verify_sig.
+        let mut bad_subject = child.clone();
+        bad_subject.nodes[1].claim.subject = "org//bad-subject".into();
+        bad_subject.nodes[1].signature = vec![0u8; 64];
+        assert!(matches!(
+            verify_cert_chain(&root.public_key_bytes(), &bad_subject, None, 1500),
+            Err(CertError::AttenuationViolation(_))
+        ));
+
+        // Mismatched lineage + bogus signature must fast-reject with AttenuationViolation before verify_sig.
+        let mut bad_lineage = child;
+        bad_lineage.nodes[1].claim.lineage = vec![Uuid::new_v4()];
+        bad_lineage.nodes[1].signature = vec![0u8; 64];
+        assert!(matches!(
+            verify_cert_chain(&root.public_key_bytes(), &bad_lineage, None, 1500),
+            Err(CertError::AttenuationViolation(_))
+        ));
     }
 }

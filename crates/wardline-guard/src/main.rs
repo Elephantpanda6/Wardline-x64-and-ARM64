@@ -3,14 +3,14 @@
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
 use clap::Parser;
 use wardline_core::path::{is_host_prefix_match, normalize_host_lexical_path};
 use wardline_guard::reload::{read_bounded_file, MAX_POLICY_FILE_BYTES};
 use wardline_guard::{
-    init_guard_engine_with_policy_options, serve_hardened_pipe, GuardInitOptions,
+    init_guard_engine_with_policy_options, serve_hardened_pipe_concurrent, GuardInitOptions,
     PolicySignatureOptions,
 };
 use wardline_policy::CompiledPolicy;
@@ -284,7 +284,7 @@ fn main() -> anyhow::Result<()> {
         .pipe
         .unwrap_or_else(wardline_platform::ipc::default_ipc_endpoint);
 
-    let mut engine = init_guard_engine_with_policy_options(
+    let engine = init_guard_engine_with_policy_options(
         GuardInitOptions {
             policy_path: &args.policy,
             base_dir: args.base_dir.as_deref(),
@@ -307,9 +307,10 @@ fn main() -> anyhow::Result<()> {
         pipe,
         engine.policy().manifest.name
     );
+    let engine = Mutex::new(engine);
     let stop = Arc::new(AtomicBool::new(false));
     let _ = wardline_platform::ipc::install_shutdown_handler(Arc::clone(&stop));
-    serve_hardened_pipe(&pipe, &mut engine, stop, None, None)?;
+    serve_hardened_pipe_concurrent(&pipe, &engine, stop, None, None)?;
     Ok(())
 }
 

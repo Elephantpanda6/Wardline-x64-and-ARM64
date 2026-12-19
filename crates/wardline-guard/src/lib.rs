@@ -25,8 +25,11 @@ use wardline_policy::{CedarEvaluator, CompiledPolicy, SessionPhase, SessionState
 use wardline_vault::VaultStore;
 use zeroize::Zeroizing;
 
-pub use daemon::{GuardEngine, GuardRuntimeConfig, VerifiedCertInfo};
-pub use pipe_server::{send_pipe_request, serve_hardened_pipe, PipeClient};
+pub use daemon::{handle_request_shared, GuardEngine, GuardRuntimeConfig, VerifiedCertInfo};
+pub use pipe_server::{
+    send_pipe_request, send_pipe_request_with_timeout, serve_hardened_pipe,
+    serve_hardened_pipe_concurrent, PipeClient,
+};
 pub use protocol::{
     compute_request_pop_digest, ApprovalDecidePayload, CertRevokeListPayload,
     ConsoleSnapshotPayload, GuardRequest, GuardResponse, PendingApprovalSummary,

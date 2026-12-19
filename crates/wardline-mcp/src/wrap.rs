@@ -227,6 +227,10 @@ impl Drop for PersistentByteScrubber {
     }
 }
 
+/// Maximum retained raw bytes in [`PersistentLineScrubber`] when newline delimiters are
+/// consumed by multi-line / trailing-newline secret redactions.
+const MAX_PENDING_RAW_BYTES: usize = crate::MAX_RPC_FRAME_BYTES;
+
 /// Persistent line-stream scrubber maintaining a single [`StreamingScrubber`] across the full
 /// lifetime of a child stdout pipe while unconditionally applying
 /// [`wardline_vault::redact_detected_secrets`].
@@ -278,7 +282,25 @@ impl PersistentLineScrubber {
                 raw_line.pop();
             }
             let cleaned = wardline_vault::redact_detected_secrets(&raw_line).0;
+            raw_line.zeroize();
             ready.push(String::from_utf8_lossy(&cleaned).into_owned());
+        }
+
+        // Bound pending_raw when newlines are consumed by trailing-newline secret redactions
+        // so memory can never grow unbounded across long streams.
+        const PENDING_RAW_KEEP_TAIL: usize = 256;
+        while self.pending_raw.len() > MAX_PENDING_RAW_BYTES {
+            let cut = MAX_PENDING_RAW_BYTES - PENDING_RAW_KEEP_TAIL;
+            let mut raw_chunk: Vec<u8> = self.pending_raw.drain(..cut).collect();
+            if raw_chunk.last() == Some(&b'\r') {
+                raw_chunk.pop();
+            }
+            let cleaned = wardline_vault::redact_detected_secrets(&raw_chunk).0;
+            raw_chunk.zeroize();
+            ready.push(String::from_utf8_lossy(&cleaned).into_owned());
+        }
+        if self.pending_raw.capacity() > MAX_PENDING_RAW_BYTES {
+            self.pending_raw.shrink_to(64 * 1024);
         }
         ready
     }
@@ -1459,5 +1481,47 @@ reason = "human sign-off needed"
         assert_eq!(lines[0]["method"], "notifications/progress");
         assert_eq!(lines[1]["id"], 1);
         assert_eq!(lines[1]["result"]["secret"], "[WARDLINE_REDACTED:api]");
+    }
+
+    #[test]
+    fn i5_f3_persistent_line_scrubber_bounds_pending_raw_on_trailing_newline_secret() {
+        let trailing_nl_secret = ["SECRET_", "TRAILING_", "NEWLINE_123456\n"].concat();
+        let secrets = vec![(
+            "nl_sec".to_string(),
+            SecretBytes::new(trailing_nl_secret.as_bytes().to_vec()),
+        )];
+        let synth_gh = ["ghp", "_", "A1b2C3d4E5f6", "G7h8I9j0K1l2", "M3n4O5p6Q7r8"].concat();
+        let mut scrubber = PersistentLineScrubber::new(&secrets);
+
+        let body_prefix = "x".repeat(4096);
+        let line = format!(
+            "{body_prefix} {synth_gh} {}",
+            trailing_nl_secret.trim_end_matches('\n')
+        );
+
+        let mut flushed = Vec::new();
+        for _ in 0..320 {
+            let out = scrubber.scrub_line(&line);
+            assert!(
+                scrubber.pending_raw.len() <= MAX_PENDING_RAW_BYTES,
+                "pending_raw exceeded hard cap: {} > {MAX_PENDING_RAW_BYTES}",
+                scrubber.pending_raw.len()
+            );
+            flushed.extend(out);
+        }
+        assert!(
+            !flushed.is_empty(),
+            "expected bounded flush once pending_raw exceeded MAX_PENDING_RAW_BYTES"
+        );
+        flushed.extend(scrubber.finish());
+
+        let combined = flushed.join("\n");
+        assert!(
+            !combined.contains("SECRET_TRAILING_NEWLINE_123456"),
+            "trailing-newline secret leaked"
+        );
+        assert!(!combined.contains(&synth_gh), "pattern secret leaked");
+        assert!(combined.contains("[WARDLINE_REDACTED:nl_sec]"));
+        assert!(combined.contains("[WARDLINE_PATTERN_REDACTED:github_token]"));
     }
 }

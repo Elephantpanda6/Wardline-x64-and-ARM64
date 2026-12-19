@@ -346,7 +346,7 @@ export fn wl_classify_pe(bytes_ptr: ?[*]const u8, bytes_len: usize) callconv(.c)
 export fn wl_probe_capabilities(out_caps: ?*common.WlHostCapabilities) callconv(.c) u32 {
     const caps = common.validateCapsPtr(out_caps) orelse return @intFromEnum(common.WlStatusCode.invalid_arg);
     const psize = px.pageSize();
-    const bhyve_ok: u8 = if (c.access("/dev/vmm", 0) == 0) 1 else 0;
+    const bhyve_ok: u8 = if (c.access("/dev/vmmctl", 0) == 0 or c.access("/dev/vmm", 0) == 0) 1 else 0;
     const os_kind: common.WlOsKind = if (builtin.os.tag == .freebsd) .freebsd else .other_unix;
 
     var tier_mask: u32 = common.WL_TIER_BIT_L0;

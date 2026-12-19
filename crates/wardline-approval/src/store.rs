@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
@@ -229,10 +230,21 @@ fn is_valid_digest_hex(s: &str) -> bool {
 #[derive(Debug)]
 pub struct ApprovalStore {
     path: PathBuf,
+    io_lock: Mutex<()>,
 }
 
 impl ApprovalStore {
-    fn open_db_inner(&self, protect_if_created: bool) -> Result<Database, ApprovalError> {
+    fn lock_io(&self) -> Result<MutexGuard<'_, ()>, ApprovalError> {
+        self.io_lock
+            .lock()
+            .map_err(|_| ApprovalError::Storage("approval store io_lock poisoned".into()))
+    }
+
+    fn open_db_inner(
+        &self,
+        _io_guard: &MutexGuard<'_, ()>,
+        protect_if_created: bool,
+    ) -> Result<Database, ApprovalError> {
         let existed = verify_existing_db_path(&self.path)?;
         let start = Instant::now();
         let mut backoff_ms = 5u64;
@@ -261,8 +273,8 @@ impl ApprovalStore {
         }
     }
 
-    fn open_db(&self) -> Result<Database, ApprovalError> {
-        self.open_db_inner(true)
+    fn open_db(&self, io_guard: &MutexGuard<'_, ()>) -> Result<Database, ApprovalError> {
+        self.open_db_inner(io_guard, true)
     }
 
     pub fn open(path: &Path) -> Result<Self, ApprovalError> {
@@ -284,21 +296,25 @@ impl ApprovalStore {
         let existed = verify_existing_db_path(path)?;
         let store = Self {
             path: path.to_path_buf(),
+            io_lock: Mutex::new(()),
         };
-        let db = store.open_db_inner(false)?;
-        let tx = db
-            .begin_write()
-            .map_err(|e| ApprovalError::Storage(e.to_string()))?;
         {
-            let _ = tx
-                .open_table(TICKETS_TABLE)
+            let io_guard = store.lock_io()?;
+            let db = store.open_db_inner(&io_guard, false)?;
+            let tx = db
+                .begin_write()
                 .map_err(|e| ApprovalError::Storage(e.to_string()))?;
-        }
-        tx.commit()
-            .map_err(|e| ApprovalError::Storage(e.to_string()))?;
-        drop(db);
-        if !existed {
-            protect_path_owner_only(path).map_err(|e| ApprovalError::Storage(e.to_string()))?;
+            {
+                let _ = tx
+                    .open_table(TICKETS_TABLE)
+                    .map_err(|e| ApprovalError::Storage(e.to_string()))?;
+            }
+            tx.commit()
+                .map_err(|e| ApprovalError::Storage(e.to_string()))?;
+            drop(db);
+            if !existed {
+                protect_path_owner_only(path).map_err(|e| ApprovalError::Storage(e.to_string()))?;
+            }
         }
         Ok(store)
     }
@@ -324,7 +340,8 @@ impl ApprovalStore {
         };
         let json =
             serde_json::to_string(&ticket).map_err(|e| ApprovalError::Storage(e.to_string()))?;
-        let db = self.open_db()?;
+        let io_guard = self.lock_io()?;
+        let db = self.open_db(&io_guard)?;
         let tx = db
             .begin_write()
             .map_err(|e| ApprovalError::Storage(e.to_string()))?;
@@ -415,7 +432,8 @@ impl ApprovalStore {
     }
 
     pub fn get(&self, ticket_id: Uuid) -> Result<ApprovalTicket, ApprovalError> {
-        let db = self.open_db()?;
+        let io_guard = self.lock_io()?;
+        let db = self.open_db(&io_guard)?;
         let tx = db
             .begin_read()
             .map_err(|e| ApprovalError::Storage(e.to_string()))?;
@@ -498,7 +516,8 @@ impl ApprovalStore {
     }
 
     pub fn list_pending(&self, now_unix: u64) -> Result<Vec<ApprovalTicket>, ApprovalError> {
-        let db = self.open_db()?;
+        let io_guard = self.lock_io()?;
+        let db = self.open_db(&io_guard)?;
         let tx = db
             .begin_read()
             .map_err(|e| ApprovalError::Storage(e.to_string()))?;
@@ -524,7 +543,8 @@ impl ApprovalStore {
         &self,
         status_filter: Option<ApprovalStatus>,
     ) -> Result<Vec<ApprovalTicket>, ApprovalError> {
-        let db = self.open_db()?;
+        let io_guard = self.lock_io()?;
+        let db = self.open_db(&io_guard)?;
         let tx = db
             .begin_read()
             .map_err(|e| ApprovalError::Storage(e.to_string()))?;
@@ -581,7 +601,8 @@ impl ApprovalStore {
             }
         }
 
-        let db = self.open_db()?;
+        let io_guard = self.lock_io()?;
+        let db = self.open_db(&io_guard)?;
         let tx = db
             .begin_write()
             .map_err(|e| ApprovalError::Storage(e.to_string()))?;
@@ -616,7 +637,8 @@ impl ApprovalStore {
     }
 
     pub fn sweep_expired(&self, now_unix: u64) -> Result<usize, ApprovalError> {
-        let db = self.open_db()?;
+        let io_guard = self.lock_io()?;
+        let db = self.open_db(&io_guard)?;
         let tx = db
             .begin_write()
             .map_err(|e| ApprovalError::Storage(e.to_string()))?;
@@ -712,7 +734,8 @@ impl ApprovalStore {
     where
         F: FnOnce(&mut ApprovalTicket) -> Result<(), ApprovalError>,
     {
-        let db = self.open_db()?;
+        let io_guard = self.lock_io()?;
+        let db = self.open_db(&io_guard)?;
         let tx = db
             .begin_write()
             .map_err(|e| ApprovalError::Storage(e.to_string()))?;
@@ -1224,5 +1247,57 @@ mod tests {
             .is_empty());
         holder.join().expect("holder thread");
         let _ = std::fs::remove_file(contended_path);
+    }
+
+    #[test]
+    fn concurrent_16_threads_serialize_cleanly_without_database_already_open() {
+        use std::sync::{Arc, Barrier};
+
+        let db_path = temp_db("mt16_approval");
+        let store = Arc::new(ApprovalStore::open(&db_path).expect("open approval store"));
+        let thread_count = 16usize;
+        let barrier = Arc::new(Barrier::new(thread_count));
+        let mut handles = Vec::with_capacity(thread_count);
+
+        for tid in 0..thread_count {
+            let s = Arc::clone(&store);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let mut digest = [0u8; 32];
+                digest[0] = tid as u8;
+                b.wait();
+                let ticket = s
+                    .submit_request(
+                        digest,
+                        format!("scope:{tid}"),
+                        "concurrent approval test",
+                        3000,
+                        300,
+                    )
+                    .expect("submit_request");
+                let fetched = s.get(ticket.ticket_id).expect("get");
+                assert_eq!(fetched.status, ApprovalStatus::Pending);
+                let _ = s.list_pending(3005).expect("list_pending");
+                let approved = s
+                    .approve(ticket.ticket_id, format!("op-{tid}"), 3010, None)
+                    .expect("approve");
+                assert_eq!(approved.status, ApprovalStatus::Approved);
+                let consumed = s.consume(ticket.ticket_id, digest, 3020).expect("consume");
+                assert_eq!(consumed.status, ApprovalStatus::Consumed);
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("approval worker thread panicked");
+        }
+
+        assert_eq!(
+            store
+                .list_tickets(Some(ApprovalStatus::Consumed))
+                .expect("list consumed")
+                .len(),
+            thread_count
+        );
+        let _ = std::fs::remove_file(db_path);
     }
 }

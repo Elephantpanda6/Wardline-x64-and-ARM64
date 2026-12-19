@@ -93,6 +93,7 @@ pub struct StreamingScrubber {
     first_byte_buckets: [Vec<usize>; 256],
     max_len: usize,
     pending: Vec<u8>,
+    pending_head: usize,
     redacted_prefix: usize,
     in_redacted_span: bool,
     scrubbed_hits: usize,
@@ -130,6 +131,7 @@ impl StreamingScrubber {
             first_byte_buckets,
             max_len,
             pending: Vec::new(),
+            pending_head: 0,
             redacted_prefix: 0,
             in_redacted_span: false,
             scrubbed_hits: 0,
@@ -152,19 +154,22 @@ impl StreamingScrubber {
         self.drain(true)
     }
 
-    /// Collects every match span across all secrets using an O(1) first-byte bucket table,
-    /// merges overlapping spans (including spans continuing across chunk boundaries via
+    /// Collects match spans starting within `0..emit_limit` using an O(1) first-byte bucket
+    /// table, merges overlapping spans (including spans continuing across chunk boundaries via
     /// `redacted_prefix` / `in_redacted_span`), and emits all bytes before the hold-back frontier
-    /// while strictly bounding `self.pending.len() <= max_len - 1`.
+    /// while strictly bounding live buffered bytes to `<= max_len - 1` with amortized O(1)
+    /// compaction via `pending_head`.
     fn drain(&mut self, final_flush: bool) -> Vec<u8> {
-        if self.pending.is_empty() {
+        let buf_len = self.pending.len().saturating_sub(self.pending_head);
+        if buf_len == 0 {
+            self.pending.clear();
+            self.pending_head = 0;
             if final_flush {
                 self.redacted_prefix = 0;
                 self.in_redacted_span = false;
             }
             return Vec::new();
         }
-        let buf_len = self.pending.len();
         let hold_back = if final_flush {
             0
         } else {
@@ -175,17 +180,22 @@ impl StreamingScrubber {
             return Vec::new();
         }
 
-        // Single-pass scan with first-byte buckets (sorted longest-first) and on-the-fly merge.
+        let emit_limit = if final_flush { buf_len } else { safe_limit };
+        let live = &self.pending[self.pending_head..];
+
+        // Single-pass scan bounded to `0..emit_limit` with first-byte buckets (sorted
+        // longest-first) and on-the-fly merge. Any secret starting at `>= emit_limit` stays
+        // in `pending` and merges via `redacted_prefix`/`in_redacted_span` if overlapping.
         let mut merged: Vec<(usize, usize, usize)> = Vec::new();
-        for pos in 0..buf_len {
-            let bucket = &self.first_byte_buckets[usize::from(self.pending[pos])];
+        for pos in 0..emit_limit {
+            let bucket = &self.first_byte_buckets[usize::from(live[pos])];
             if bucket.is_empty() {
                 continue;
             }
             let remaining = buf_len - pos;
             for &secret_idx in bucket {
                 let needle = self.secrets[secret_idx].1.as_bytes();
-                if needle.len() <= remaining && &self.pending[pos..pos + needle.len()] == needle {
+                if needle.len() <= remaining && &live[pos..pos + needle.len()] == needle {
                     let end = pos + needle.len();
                     if let Some(last) = merged.last_mut() {
                         if pos < last.1 {
@@ -199,7 +209,6 @@ impl StreamingScrubber {
             }
         }
 
-        let emit_limit = if final_flush { buf_len } else { safe_limit };
         let mut active_end = if self.in_redacted_span {
             self.redacted_prefix.min(buf_len)
         } else {
@@ -230,7 +239,7 @@ impl StreamingScrubber {
                     break;
                 }
                 if s > cur {
-                    out.extend_from_slice(&self.pending[cur..s]);
+                    out.extend_from_slice(&live[cur..s]);
                 }
                 let gid = &self.secrets[secret_idx].0;
                 out.extend_from_slice(format!("[WARDLINE_REDACTED:{gid}]").as_bytes());
@@ -245,17 +254,29 @@ impl StreamingScrubber {
                 cur = e.max(cur);
             }
             if !crossed_limit && cur < emit_limit {
-                out.extend_from_slice(&self.pending[cur..emit_limit]);
+                out.extend_from_slice(&live[cur..emit_limit]);
                 cur = emit_limit;
             }
             cur
         };
 
         if cursor > 0 {
-            let rem = buf_len - cursor;
-            self.pending.copy_within(cursor..buf_len, 0);
-            self.pending[rem..buf_len].zeroize();
-            self.pending.truncate(rem);
+            let consume_end = self.pending_head + cursor;
+            self.pending[self.pending_head..consume_end].zeroize();
+            self.pending_head = consume_end;
+
+            if self.pending_head == self.pending.len() {
+                self.pending.clear();
+                self.pending_head = 0;
+            } else if self.pending_head >= self.max_len.max(4096) {
+                let live_start = self.pending_head;
+                let total_len = self.pending.len();
+                let rem = total_len - live_start;
+                self.pending.copy_within(live_start..total_len, 0);
+                self.pending[rem..total_len].zeroize();
+                self.pending.truncate(rem);
+                self.pending_head = 0;
+            }
         }
         out
     }
@@ -346,9 +367,14 @@ mod tests {
         let mut out = Vec::new();
         for chunk in payload.chunks(37) {
             out.extend_from_slice(&rep.push_chunk(chunk));
+            let live_len = rep.pending.len().saturating_sub(rep.pending_head);
             assert!(
-                rep.pending.len() <= rep.max_len.saturating_sub(1),
-                "pending buffer grew unbounded: {}",
+                live_len <= rep.max_len.saturating_sub(1),
+                "live pending window grew unbounded: {live_len}"
+            );
+            assert!(
+                rep.pending.len() <= rep.max_len.max(4096) + rep.max_len + 37,
+                "backing pending buffer grew unbounded: {}",
                 rep.pending.len()
             );
         }
@@ -356,6 +382,7 @@ mod tests {
         assert_eq!(out, b"[WARDLINE_REDACTED:rep]");
         assert_eq!(rep.scrubbed_hits(), 1);
         assert!(rep.pending.is_empty());
+        assert_eq!(rep.pending_head, 0);
 
         let mut alt = StreamingScrubber::new(vec![("alt".into(), b"abab".to_vec())]);
         let mut alt_payload = b"pre:".to_vec();
@@ -366,15 +393,22 @@ mod tests {
         let mut alt_out = Vec::new();
         for chunk in alt_payload.chunks(19) {
             alt_out.extend_from_slice(&alt.push_chunk(chunk));
+            let live_len = alt.pending.len().saturating_sub(alt.pending_head);
             assert!(
-                alt.pending.len() <= alt.max_len.saturating_sub(1),
-                "pending buffer grew unbounded on alternating overlap: {}",
+                live_len <= alt.max_len.saturating_sub(1),
+                "live pending window grew unbounded on alternating overlap: {live_len}"
+            );
+            assert!(
+                alt.pending.len() <= alt.max_len.max(4096) + alt.max_len + 19,
+                "backing pending buffer grew unbounded on alternating overlap: {}",
                 alt.pending.len()
             );
         }
         alt_out.extend_from_slice(&alt.finish());
         assert_eq!(alt_out, b"pre:[WARDLINE_REDACTED:alt]:post");
         assert_eq!(alt.scrubbed_hits(), 1);
+        assert!(alt.pending.is_empty());
+        assert_eq!(alt.pending_head, 0);
     }
 
     #[test]
@@ -419,5 +453,64 @@ mod tests {
             "0=[WARDLINE_REDACTED:tok]|1=[WARDLINE_REDACTED:tok]|2=[WARDLINE_REDACTED:tok]|3=[WARDLINE_REDACTED:tok]|4=[WARDLINE_REDACTED:tok]|5=[WARDLINE_REDACTED:tok]|6=[WARDLINE_REDACTED:tok]|end"
         );
         assert_eq!(scrubber.scrubbed_hits(), 7);
+    }
+
+    #[test]
+    fn large_4kib_secret_in_4byte_chunks_is_linear_and_matches_whole_slice() {
+        let big_secret: Vec<u8> = (0..4096usize)
+            .map(|i| b'A' + ((i * 7 + i / 13) % 26) as u8)
+            .collect();
+        let mut payload = vec![b'.'; 8192];
+        payload.extend_from_slice(&big_secret);
+        payload.extend_from_slice(&vec![b'-'; 8192]);
+        payload.extend_from_slice(&big_secret);
+        payload.extend_from_slice(&vec![b'_'; 4096]);
+
+        let mut whole = StreamingScrubber::new(vec![("big".into(), big_secret.clone())]);
+        let mut expected = whole.push_chunk(&payload);
+        expected.extend_from_slice(&whole.finish());
+
+        let mut streamed = StreamingScrubber::new(vec![("big".into(), big_secret)]);
+        let start = std::time::Instant::now();
+        let mut actual = Vec::new();
+        for ch in payload.chunks(4) {
+            actual.extend_from_slice(&streamed.push_chunk(ch));
+        }
+        actual.extend_from_slice(&streamed.finish());
+        let elapsed = start.elapsed();
+
+        assert_eq!(actual, expected);
+        assert_eq!(streamed.scrubbed_hits(), 2);
+        assert_eq!(whole.scrubbed_hits(), 2);
+        assert!(streamed.pending.is_empty());
+        assert_eq!(streamed.pending_head, 0);
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "4 KiB secret streamed in 4-byte chunks took {elapsed:?}"
+        );
+
+        // Verify overlapping secrets across every chunk size 1..=20 match whole-slice scrubbing.
+        let s1 = b"ABCDEFGH".to_vec();
+        let s2 = b"FGH1234567".to_vec();
+        let overlap_input = b"XABCDEFGH1234567Y_ABCDEFGH_FGH1234567_Z";
+        let mut whole_ov =
+            StreamingScrubber::new(vec![("s1".into(), s1.clone()), ("s2".into(), s2.clone())]);
+        let mut expected_ov = whole_ov.push_chunk(overlap_input);
+        expected_ov.extend_from_slice(&whole_ov.finish());
+
+        for chunk_sz in 1..=20 {
+            let mut st =
+                StreamingScrubber::new(vec![("s1".into(), s1.clone()), ("s2".into(), s2.clone())]);
+            let mut got = Vec::new();
+            for ch in overlap_input.chunks(chunk_sz) {
+                got.extend_from_slice(&st.push_chunk(ch));
+            }
+            got.extend_from_slice(&st.finish());
+            assert_eq!(
+                got, expected_ov,
+                "chunk_size={chunk_sz} diverged from whole-slice scrubbing"
+            );
+            assert_eq!(st.scrubbed_hits(), whole_ov.scrubbed_hits());
+        }
     }
 }

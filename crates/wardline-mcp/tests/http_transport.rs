@@ -3,14 +3,16 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use wardline_guard::protocol::{GuardRequest, GuardResponse};
 use wardline_mcp::http::{
-    parse_http_request_slice, start_mcp_http_server, McpHttpConfig, MCP_HTTP_PROTOCOL_VERSION,
+    parse_http_request_slice, start_mcp_http_server, McpHttpConfig, MAX_IO_TIMEOUT_MS,
+    MCP_HTTP_PROTOCOL_VERSION,
 };
 use wardline_mcp::{GuardTransport, McpServer};
 
@@ -1022,4 +1024,403 @@ fn s5a_m2_rejects_bare_lf_and_bare_cr_header_desync() {
 
     handle.shutdown();
     handle.join();
+}
+
+struct GatedTransport {
+    slow_entered: Arc<(Mutex<bool>, Condvar)>,
+    slow_release: Arc<(Mutex<bool>, Condvar)>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl GatedTransport {
+    fn send_concurrent(&self, req: &GuardRequest) -> Result<GuardResponse, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let is_slow = matches!(
+            req,
+            GuardRequest::BrokerFileRead { path, .. } if path == "slow"
+        );
+        if is_slow {
+            {
+                let (lock, cv) = &*self.slow_entered;
+                let mut entered = lock.lock().unwrap();
+                *entered = true;
+                cv.notify_all();
+            }
+            let (lock, cv) = &*self.slow_release;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                let (guard, timeout_res) =
+                    cv.wait_timeout(released, Duration::from_secs(3)).unwrap();
+                released = guard;
+                if timeout_res.timed_out() {
+                    break;
+                }
+            }
+            return Ok(GuardResponse::Ok {
+                payload: json!({ "lane": "slow" }),
+            });
+        }
+        Ok(GuardResponse::Ok {
+            payload: json!({ "lane": "fast" }),
+        })
+    }
+}
+
+impl GuardTransport for GatedTransport {
+    fn send(&mut self, req: GuardRequest) -> Result<GuardResponse, String> {
+        self.send_concurrent(&req)
+    }
+
+    fn try_send_shared(
+        &self,
+        req: GuardRequest,
+    ) -> Result<Result<GuardResponse, String>, Box<GuardRequest>> {
+        Ok(self.send_concurrent(&req))
+    }
+}
+
+#[test]
+fn i4_mcp_1_concurrent_post_not_head_of_line_blocked_by_slow_tool_call() {
+    let slow_entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let slow_release = Arc::new((Mutex::new(false), Condvar::new()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let transport = GatedTransport {
+        slow_entered: Arc::clone(&slow_entered),
+        slow_release: Arc::clone(&slow_release),
+        calls: Arc::clone(&calls),
+    };
+    let server = Arc::new(Mutex::new(McpServer::new(transport)));
+    let handle = start_mcp_http_server(server, McpHttpConfig::default()).expect("start server");
+    let addr = handle.bind_addr();
+    let auth_hdr = format!("Bearer {}", handle.auth_token());
+
+    // Initialize session.
+    let init_resp = send_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[("Authorization", &auth_hdr)],
+        br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+    );
+    assert_eq!(init_resp.status, 200);
+    let sid = init_resp.headers["mcp-session-id"].clone();
+
+    // Launch a slow tools/call on a background thread.
+    let auth_bg = auth_hdr.clone();
+    let sid_bg = sid.clone();
+    let slow_thread = thread::spawn(move || {
+        send_http(
+            addr,
+            "POST",
+            "/mcp",
+            &[("Authorization", &auth_bg), ("Mcp-Session-Id", &sid_bg)],
+            br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"wardline_fs_read","arguments":{"path":"slow"}}}"#,
+        )
+    });
+
+    // Wait deterministically until the slow call is actively inside transport.send().
+    {
+        let (lock, cv) = &*slow_entered;
+        let mut entered = lock.lock().unwrap();
+        while !*entered {
+            let (guard, timeout_res) = cv.wait_timeout(entered, Duration::from_secs(3)).unwrap();
+            entered = guard;
+            assert!(
+                !timeout_res.timed_out(),
+                "slow call never entered transport"
+            );
+        }
+    }
+
+    // While the slow call is blocked in Guard IPC, /healthz, ping, AND a second concurrent
+    // tools/call MUST complete immediately without waiting for the slow call.
+    let start = Instant::now();
+    let health = send_http(addr, "GET", "/healthz", &[], b"");
+    assert_eq!(health.status, 200);
+
+    let ping = send_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[("Authorization", &auth_hdr), ("Mcp-Session-Id", &sid)],
+        br#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#,
+    );
+    assert_eq!(ping.status, 200);
+
+    let fast_call = send_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[("Authorization", &auth_hdr), ("Mcp-Session-Id", &sid)],
+        br#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"wardline_fs_read","arguments":{"path":"fast"}}}"#,
+    );
+    assert_eq!(fast_call.status, 200);
+    assert!(fast_call.body.contains("fast"));
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "concurrent requests were head-of-line blocked by slow tool call: {:?}",
+        start.elapsed()
+    );
+
+    // Release slow call and verify it completes cleanly.
+    {
+        let (lock, cv) = &*slow_release;
+        let mut released = lock.lock().unwrap();
+        *released = true;
+        cv.notify_all();
+    }
+    let slow_reply = slow_thread.join().expect("slow thread join");
+    assert_eq!(slow_reply.status, 200);
+    assert!(slow_reply.body.contains("slow"));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    handle.shutdown();
+    handle.join();
+}
+
+struct DelayedTransport {
+    delay: Duration,
+    calls: Arc<AtomicUsize>,
+}
+
+impl DelayedTransport {
+    fn send_concurrent(&self) -> Result<GuardResponse, String> {
+        let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+        thread::sleep(self.delay);
+        Ok(GuardResponse::Ok {
+            payload: json!({ "completed_call": idx }),
+        })
+    }
+}
+
+impl GuardTransport for DelayedTransport {
+    fn send(&mut self, _req: GuardRequest) -> Result<GuardResponse, String> {
+        self.send_concurrent()
+    }
+
+    fn try_send_shared(
+        &self,
+        _req: GuardRequest,
+    ) -> Result<Result<GuardResponse, String>, Box<GuardRequest>> {
+        Ok(self.send_concurrent())
+    }
+}
+
+#[test]
+fn i4_mcp_2_and_1_response_write_succeeds_after_exceeding_io_timeout_and_batch_stops_late_items() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let transport = DelayedTransport {
+        delay: Duration::from_millis(320),
+        calls: Arc::clone(&calls),
+    };
+    let server = Arc::new(Mutex::new(McpServer::new(transport)));
+    let handle = start_mcp_http_server(
+        server,
+        McpHttpConfig {
+            io_timeout_ms: 150,
+            ..McpHttpConfig::default()
+        },
+    )
+    .expect("start delayed server");
+    let addr = handle.bind_addr();
+    let auth_hdr = format!("Bearer {}", handle.auth_token());
+
+    let init_resp = send_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[("Authorization", &auth_hdr)],
+        br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+    );
+    assert_eq!(init_resp.status, 200);
+    let sid = init_resp.headers["mcp-session-id"].clone();
+
+    // 1. Single legitimate tool call taking 320 ms (> io_timeout 150 ms) MUST reset write
+    //    deadline before flushing so the client receives the full 200 OK response (not 0 bytes).
+    let slow_ok = send_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[("Authorization", &auth_hdr), ("Mcp-Session-Id", &sid)],
+        br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"wardline_learn","arguments":{}}}"#,
+    );
+    assert_eq!(slow_ok.status, 200);
+    assert!(slow_ok.body.contains("completed_call"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // 2. Two-item batch where item #1 consumes > io_timeout (320 ms > 150 ms) MUST NOT dispatch
+    //    item #2 after the deadline has elapsed, returning 408 Request Timeout instead.
+    let batch_timeout = send_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[("Authorization", &auth_hdr), ("Mcp-Session-Id", &sid)],
+        br#"[{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"wardline_learn","arguments":{}}},{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"wardline_learn","arguments":{}}}]"#,
+    );
+    assert_eq!(batch_timeout.status, 408);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "second batch item must NOT execute after deadline elapsed"
+    );
+
+    handle.shutdown();
+    handle.join();
+}
+
+#[test]
+fn i4_mcp_3_delete_mcp_revokes_session_mid_flight_without_echoing_session_id() {
+    let slow_entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let slow_release = Arc::new((Mutex::new(false), Condvar::new()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let transport = GatedTransport {
+        slow_entered: Arc::clone(&slow_entered),
+        slow_release: Arc::clone(&slow_release),
+        calls: Arc::clone(&calls),
+    };
+    let server = Arc::new(Mutex::new(McpServer::new(transport)));
+    let handle = start_mcp_http_server(server, McpHttpConfig::default()).expect("start server");
+    let addr = handle.bind_addr();
+    let auth_hdr = format!("Bearer {}", handle.auth_token());
+
+    let init_resp = send_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[("Authorization", &auth_hdr)],
+        br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+    );
+    assert_eq!(init_resp.status, 200);
+    let sid = init_resp.headers["mcp-session-id"].clone();
+
+    // Start an in-flight POST /mcp tools/call.
+    let auth_bg = auth_hdr.clone();
+    let sid_bg = sid.clone();
+    let inflight = thread::spawn(move || {
+        send_http(
+            addr,
+            "POST",
+            "/mcp",
+            &[("Authorization", &auth_bg), ("Mcp-Session-Id", &sid_bg)],
+            br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"wardline_fs_read","arguments":{"path":"slow"}}}"#,
+        )
+    });
+
+    {
+        let (lock, cv) = &*slow_entered;
+        let mut entered = lock.lock().unwrap();
+        while !*entered {
+            let (guard, timeout_res) = cv.wait_timeout(entered, Duration::from_secs(3)).unwrap();
+            entered = guard;
+            assert!(
+                !timeout_res.timed_out(),
+                "slow call never entered transport"
+            );
+        }
+    }
+
+    // Revoke the session via DELETE /mcp while POST /mcp is mid-flight.
+    let del_resp = send_http(
+        addr,
+        "DELETE",
+        "/mcp",
+        &[("Authorization", &auth_hdr), ("Mcp-Session-Id", &sid)],
+        b"",
+    );
+    assert_eq!(del_resp.status, 204);
+
+    // Any new POST /mcp using the revoked session must return 404 without touching transport.
+    let after_del = send_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[("Authorization", &auth_hdr), ("Mcp-Session-Id", &sid)],
+        br#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"wardline_fs_read","arguments":{"path":"fast"}}}"#,
+    );
+    assert_eq!(after_del.status, 404);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Release the in-flight call: after execution completes, re-checking sessions detects
+    // revocation -> rejects with 404 and MUST NOT echo the revoked Mcp-Session-Id header.
+    {
+        let (lock, cv) = &*slow_release;
+        let mut released = lock.lock().unwrap();
+        *released = true;
+        cv.notify_all();
+    }
+    let inflight_resp = inflight.join().expect("join inflight");
+    assert_eq!(inflight_resp.status, 404);
+    assert!(
+        !inflight_resp.headers.contains_key("mcp-session-id"),
+        "revoked Mcp-Session-Id must not be echoed"
+    );
+
+    handle.shutdown();
+    handle.join();
+}
+
+#[test]
+fn i5_f7_rejects_excessive_io_timeout_ms_without_overflow_panic() {
+    let server = Arc::new(Mutex::new(McpServer::new(MockGuardTransport::new(vec![]))));
+    let err_max = start_mcp_http_server(
+        Arc::clone(&server),
+        McpHttpConfig {
+            io_timeout_ms: u64::MAX,
+            ..McpHttpConfig::default()
+        },
+    )
+    .err()
+    .expect("u64::MAX io_timeout_ms must fail closed");
+    assert!(err_max.contains("io_timeout_ms"));
+
+    let err_over = start_mcp_http_server(
+        server,
+        McpHttpConfig {
+            io_timeout_ms: MAX_IO_TIMEOUT_MS + 1,
+            ..McpHttpConfig::default()
+        },
+    )
+    .err()
+    .expect("io_timeout_ms > MAX_IO_TIMEOUT_MS must fail closed");
+    assert!(err_over.contains("io_timeout_ms"));
+
+    // Verify McpHttpHandle::join drains an active in-flight connection cleanly before returning.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let drain_srv = Arc::new(Mutex::new(McpServer::new(DelayedTransport {
+        delay: Duration::from_millis(120),
+        calls: Arc::clone(&calls),
+    })));
+    let handle = start_mcp_http_server(drain_srv, McpHttpConfig::default()).expect("start server");
+    let addr = handle.bind_addr();
+    let auth_hdr = format!("Bearer {}", handle.auth_token());
+    let init_resp = send_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[("Authorization", &auth_hdr)],
+        br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+    );
+    assert_eq!(init_resp.status, 200);
+    let sid = init_resp.headers["mcp-session-id"].clone();
+
+    let client_thread = thread::spawn(move || {
+        send_http(
+            addr,
+            "POST",
+            "/mcp",
+            &[("Authorization", &auth_hdr), ("Mcp-Session-Id", &sid)],
+            br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"wardline_learn","arguments":{}}}"#,
+        )
+    });
+
+    let wait_start = Instant::now();
+    while calls.load(Ordering::SeqCst) == 0 && wait_start.elapsed() < Duration::from_secs(2) {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    handle.shutdown();
+    handle.join();
+    let reply = client_thread.join().expect("client join");
+    assert_eq!(reply.status, 200);
 }

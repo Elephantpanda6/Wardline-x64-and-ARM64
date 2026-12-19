@@ -23,6 +23,7 @@ wardline-log = { path = "../crates/wardline-log" }
 wardline-mcp = { path = "../crates/wardline-mcp" }
 wardline-policy = { path = "../crates/wardline-policy" }
 wardline-vault = { path = "../crates/wardline-vault" }
+wardline-verify = { path = "../crates/wardline-verify" }
 
 [[bin]]
 name = "fuzz_policy_toml"
@@ -97,4 +98,39 @@ doc = false
 [[bin]]
 name = "fuzz_secret_detector"
 path = "fuzz_targets/fuzz_secret_detector.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_binary_inspect"
+path = "fuzz_targets/fuzz_binary_inspect.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_cedar_policy"
+path = "fuzz_targets/fuzz_cedar_policy.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_egress_proxy"
+path = "fuzz_targets/fuzz_egress_proxy.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_mcp_gateway_wrap"
+path = "fuzz_targets/fuzz_mcp_gateway_wrap.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_incident_bundle"
+path = "fuzz_targets/fuzz_incident_bundle.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_cert_policy_sig"
+path = "fuzz_targets/fuzz_cert_policy_sig.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_vault_streaming_scrub"
+path = "fuzz_targets/fuzz_vault_streaming_scrub.rs"
 doc = false

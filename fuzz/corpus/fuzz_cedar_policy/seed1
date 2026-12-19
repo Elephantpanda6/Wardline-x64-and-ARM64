@@ -1,0 +1,2 @@
+permit(principal == Agent::"worker", action == Action::"fs_read", resource);
+forbid(principal, action, resource) when { context.tainted == true };

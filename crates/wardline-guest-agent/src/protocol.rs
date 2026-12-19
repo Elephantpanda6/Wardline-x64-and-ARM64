@@ -172,8 +172,14 @@ pub fn read_guest_frame<R: Read>(reader: &mut R) -> io::Result<Option<GuestReque
             format!("guest frame length {len} outside 1..={MAX_GUEST_FRAME_BYTES}"),
         ));
     }
-    let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf)?;
+    let mut buf = Vec::with_capacity(len.min(64 * 1024));
+    let read = reader.by_ref().take(len as u64).read_to_end(&mut buf)?;
+    if read != len {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("truncated guest frame: expected {len} bytes, got {read}"),
+        ));
+    }
     let req = serde_json::from_slice::<GuestRequest>(&buf).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,

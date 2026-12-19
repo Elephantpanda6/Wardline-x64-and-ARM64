@@ -184,6 +184,121 @@ pub fn build(b: *std.Build) void {
         .root_module = hcs_runner_mod,
     });
 
+    const guest_init_x64_mod = b.createModule(.{
+        .root_source_file = b.path("platforms/guest-init/wardline_guest_init.zig"),
+        .target = b.resolveTargetQuery(.{
+            .cpu_arch = .x86_64,
+            .os_tag = .linux,
+            .abi = .musl,
+        }),
+        .optimize = optimize,
+        .single_threaded = true,
+    });
+    const guest_init_x64_exe = b.addExecutable(.{
+        .name = "wardline-guest-init",
+        .root_module = guest_init_x64_mod,
+    });
+    const guest_init_x64_install = b.addInstallArtifact(guest_init_x64_exe, .{
+        .dest_dir = .{ .override = .{ .custom = "linux-x64" } },
+    });
+
+    const guest_init_arm64_mod = b.createModule(.{
+        .root_source_file = b.path("platforms/guest-init/wardline_guest_init.zig"),
+        .target = b.resolveTargetQuery(.{
+            .cpu_arch = .aarch64,
+            .os_tag = .linux,
+            .abi = .musl,
+        }),
+        .optimize = optimize,
+        .single_threaded = true,
+    });
+    const guest_init_arm64_exe = b.addExecutable(.{
+        .name = "wardline-guest-init",
+        .root_module = guest_init_arm64_mod,
+    });
+    const guest_init_arm64_install = b.addInstallArtifact(guest_init_arm64_exe, .{
+        .dest_dir = .{ .override = .{ .custom = "linux-arm64" } },
+    });
+
+    const guest_init_step = b.step(
+        "guest-init",
+        "Build static Linux PID 1 guest init + AF_VSOCK/virtio-console bridge (x86_64 & aarch64 musl)",
+    );
+    guest_init_step.dependOn(&guest_init_x64_install.step);
+    guest_init_step.dependOn(&guest_init_arm64_install.step);
+    if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) {
+        guest_init_step.dependOn(&b.addInstallArtifact(guest_init_x64_exe, .{}).step);
+    } else if (builtin.os.tag == .linux and builtin.cpu.arch == .aarch64) {
+        guest_init_step.dependOn(&b.addInstallArtifact(guest_init_arm64_exe, .{}).step);
+    }
+
+    const guest_init_host_mod = b.createModule(.{
+        .root_source_file = b.path("platforms/guest-init/wardline_guest_init.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    });
+    const test_guest_init_host = b.addTest(.{
+        .name = "guest-init-host-tests",
+        .root_module = guest_init_host_mod,
+    });
+
+    const bhyve_x64_mod = b.createModule(.{
+        .root_source_file = b.path("platforms/bsd/wardline_bhyve_runner.zig"),
+        .target = b.resolveTargetQuery(.{
+            .cpu_arch = .x86_64,
+            .os_tag = .freebsd,
+        }),
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const bhyve_x64_exe = b.addExecutable(.{
+        .name = "wardline-bhyve-runner",
+        .root_module = bhyve_x64_mod,
+    });
+    const bhyve_x64_install = b.addInstallArtifact(bhyve_x64_exe, .{
+        .dest_dir = .{ .override = .{ .custom = "freebsd-x64" } },
+    });
+
+    const bhyve_arm64_mod = b.createModule(.{
+        .root_source_file = b.path("platforms/bsd/wardline_bhyve_runner.zig"),
+        .target = b.resolveTargetQuery(.{
+            .cpu_arch = .aarch64,
+            .os_tag = .freebsd,
+        }),
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const bhyve_arm64_exe = b.addExecutable(.{
+        .name = "wardline-bhyve-runner",
+        .root_module = bhyve_arm64_mod,
+    });
+    const bhyve_arm64_install = b.addInstallArtifact(bhyve_arm64_exe, .{
+        .dest_dir = .{ .override = .{ .custom = "freebsd-arm64" } },
+    });
+
+    const bhyve_runner_step = b.step(
+        "bhyve-runner",
+        "Build native FreeBSD bhyve L2 MicroVM runner (x86_64 & aarch64 FreeBSD)",
+    );
+    bhyve_runner_step.dependOn(&bhyve_x64_install.step);
+    bhyve_runner_step.dependOn(&bhyve_arm64_install.step);
+    if (builtin.os.tag == .freebsd and builtin.cpu.arch == .x86_64) {
+        bhyve_runner_step.dependOn(&b.addInstallArtifact(bhyve_x64_exe, .{}).step);
+    } else if (builtin.os.tag == .freebsd and builtin.cpu.arch == .aarch64) {
+        bhyve_runner_step.dependOn(&b.addInstallArtifact(bhyve_arm64_exe, .{}).step);
+    }
+
+    const bhyve_runner_host_mod = b.createModule(.{
+        .root_source_file = b.path("platforms/bsd/wardline_bhyve_runner.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .link_libc = (builtin.os.tag == .freebsd),
+    });
+    const test_bhyve_runner_host = b.addTest(.{
+        .name = "bhyve-runner-host-tests",
+        .root_module = bhyve_runner_host_mod,
+    });
+
     const test_win_x64 = b.addTest(.{ .name = "win-x64-tests", .root_module = win_x64_mod });
     const test_win_arm64 = b.addTest(.{ .name = "win-arm64-tests", .root_module = win_arm64_mod });
     const test_linux_x64 = b.addTest(.{ .name = "linux-x64-tests", .root_module = linux_x64_mod });
@@ -196,6 +311,8 @@ pub fn build(b: *std.Build) void {
         "Run shared & host Zig tests natively and verify cross-target test builds",
     );
     test_step.dependOn(&b.addRunArtifact(test_common_host).step);
+    test_step.dependOn(&b.addRunArtifact(test_guest_init_host).step);
+    test_step.dependOn(&b.addRunArtifact(test_bhyve_runner_host).step);
 
     if (builtin.os.tag == .windows and builtin.cpu.arch == .x86_64) {
         test_step.dependOn(&b.addRunArtifact(test_win_x64).step);
@@ -216,21 +333,26 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addInstallArtifact(test_linux_arm64, .{}).step);
         test_step.dependOn(&b.addInstallArtifact(test_win_x64, .{}).step);
         test_step.dependOn(&b.addInstallArtifact(test_win_arm64, .{}).step);
+        test_step.dependOn(&b.addInstallArtifact(test_hcs_runner, .{}).step);
     } else if (builtin.os.tag == .linux and builtin.cpu.arch == .aarch64) {
         test_step.dependOn(&b.addRunArtifact(test_linux_arm64).step);
         test_step.dependOn(&b.addInstallArtifact(test_linux_x64, .{}).step);
         test_step.dependOn(&b.addInstallArtifact(test_win_x64, .{}).step);
         test_step.dependOn(&b.addInstallArtifact(test_win_arm64, .{}).step);
+        test_step.dependOn(&b.addInstallArtifact(test_hcs_runner, .{}).step);
     } else if (builtin.os.tag == .macos and builtin.cpu.arch == .x86_64) {
         test_step.dependOn(&b.addRunArtifact(test_macos_x64).step);
         test_step.dependOn(&b.addInstallArtifact(test_macos_arm64, .{}).step);
         test_step.dependOn(&b.addInstallArtifact(test_linux_x64, .{}).step);
+        test_step.dependOn(&b.addInstallArtifact(test_hcs_runner, .{}).step);
     } else if (builtin.os.tag == .macos and builtin.cpu.arch == .aarch64) {
         test_step.dependOn(&b.addRunArtifact(test_macos_arm64).step);
         test_step.dependOn(&b.addInstallArtifact(test_macos_x64, .{}).step);
         test_step.dependOn(&b.addInstallArtifact(test_linux_arm64, .{}).step);
+        test_step.dependOn(&b.addInstallArtifact(test_hcs_runner, .{}).step);
     } else {
         test_step.dependOn(&b.addInstallArtifact(test_win_x64, .{}).step);
         test_step.dependOn(&b.addInstallArtifact(test_linux_x64, .{}).step);
+        test_step.dependOn(&b.addInstallArtifact(test_hcs_runner, .{}).step);
     }
 }

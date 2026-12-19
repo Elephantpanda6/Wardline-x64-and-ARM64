@@ -184,9 +184,12 @@ func DecodeIPCFrame(r io.Reader) (*GuardResponse, error) {
 	if n == 0 || n > MaxIPCFrameBytes {
 		return nil, fmt.Errorf("invalid IPC frame length %d", n)
 	}
-	buf := make([]byte, n)
-	if _, err := io.ReadFull(r, buf); err != nil {
+	buf, err := io.ReadAll(io.LimitReader(r, int64(n)))
+	if err != nil {
 		return nil, err
+	}
+	if len(buf) != int(n) {
+		return nil, io.ErrUnexpectedEOF
 	}
 	var resp GuardResponse
 	if err := json.Unmarshal(buf, &resp); err != nil {

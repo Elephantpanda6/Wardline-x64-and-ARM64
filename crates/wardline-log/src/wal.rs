@@ -899,14 +899,18 @@ fn read_next_frame<R: Read>(
             format!("invalid frame length {frame_len}"),
         ));
     }
-    let mut payload = vec![0u8; frame_len];
-    reader.read_exact(&mut payload).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::UnexpectedEof {
-            LogError::CorruptFrame(offset, format!("truncated frame body: {e}"))
-        } else {
-            LogError::Io(e)
-        }
-    })?;
+    let mut payload = Vec::with_capacity(frame_len.min(64 * 1024));
+    let n = reader
+        .by_ref()
+        .take(frame_len as u64)
+        .read_to_end(&mut payload)
+        .map_err(LogError::Io)?;
+    if n != frame_len {
+        return Err(LogError::CorruptFrame(
+            offset,
+            format!("truncated frame body: expected {frame_len} bytes, got {n}"),
+        ));
+    }
 
     let frame = decode_canonical_frame(&payload, offset)?;
     let next_offset = offset + 8 + frame_len as u64;
@@ -989,6 +993,7 @@ fn verify_log_file_inner(
     path: &Path,
     expected_seal_pubkey: Option<&[u8; 32]>,
     collect_mode: FrameCollectMode,
+    expected_checkpoint: Option<(u64, [u8; 32])>,
 ) -> Result<(LogVerifyReport, Vec<AuditFrame>), LogError> {
     let file = File::open(path)?;
     let locked = FileReadLock::acquire_shared(file)?;
@@ -1008,6 +1013,7 @@ fn verify_log_file_inner(
         _ => std::collections::VecDeque::new(),
     };
     let mut saw_freeze = false;
+    let mut saw_expected_checkpoint = false;
 
     let vk = match expected_seal_pubkey {
         Some(bytes) => Some(VerifyingKey::from_bytes(bytes).map_err(|_| LogError::InvalidSeal(0))?),
@@ -1046,6 +1052,22 @@ fn verify_log_file_inner(
                 frame.seq,
                 "BLAKE3 record digest mismatch (frame altered)".into(),
             ));
+        }
+
+        if let Some((cp_seq, cp_hash)) = expected_checkpoint {
+            if frame.seq == cp_seq {
+                if frame.record_hash != cp_hash {
+                    return Err(LogError::ChainTamper(
+                        cp_seq,
+                        format!(
+                            "checkpoint hash mismatch at seq {cp_seq} (expected {}, got {}; history rewrite detected)",
+                            hex::encode(cp_hash),
+                            hex::encode(frame.record_hash)
+                        ),
+                    ));
+                }
+                saw_expected_checkpoint = true;
+            }
         }
 
         last_frame_sealed = false;
@@ -1098,6 +1120,17 @@ fn verify_log_file_inner(
         }
     }
 
+    if let Some((cp_seq, _)) = expected_checkpoint {
+        if !saw_expected_checkpoint {
+            return Err(LogError::ChainTamper(
+                cp_seq,
+                format!(
+                    "audit log truncated before expected checkpoint seq {cp_seq} (total_frames={expected_seq})"
+                ),
+            ));
+        }
+    }
+
     if vk.is_some() {
         if expected_seq == 0 || verified_seals == 0 {
             return Err(LogError::InvalidSeal(0));
@@ -1145,7 +1178,7 @@ pub fn verify_and_read_log_frames(
     path: &Path,
     expected_seal_pubkey: Option<&[u8; 32]>,
 ) -> Result<(LogVerifyReport, Vec<AuditFrame>), LogError> {
-    verify_log_file_inner(path, expected_seal_pubkey, FrameCollectMode::All)
+    verify_log_file_inner(path, expected_seal_pubkey, FrameCollectMode::All, None)
 }
 
 /// Verifies the full WAL hash chain and seals in a single streaming pass while keeping
@@ -1155,10 +1188,23 @@ pub fn verify_log_file_tail_window(
     expected_seal_pubkey: Option<&[u8; 32]>,
     max_tail: usize,
 ) -> Result<(LogVerifyReport, Vec<AuditFrame>), LogError> {
+    verify_log_file_tail_window_with_checkpoint(path, expected_seal_pubkey, max_tail, None)
+}
+
+/// Verifies the full WAL hash chain and seals in a single streaming pass while keeping
+/// at most `max_tail` most-recent [`AuditFrame`] records in memory and pinning an earlier
+/// observed checkpoint `(seq, record_hash)` against full-history rewrite or truncation.
+pub fn verify_log_file_tail_window_with_checkpoint(
+    path: &Path,
+    expected_seal_pubkey: Option<&[u8; 32]>,
+    max_tail: usize,
+    expected_checkpoint: Option<(u64, [u8; 32])>,
+) -> Result<(LogVerifyReport, Vec<AuditFrame>), LogError> {
     verify_log_file_inner(
         path,
         expected_seal_pubkey,
         FrameCollectMode::TailWindow(max_tail),
+        expected_checkpoint,
     )
 }
 
@@ -1166,7 +1212,7 @@ pub fn verify_log_file(
     path: &Path,
     expected_seal_pubkey: Option<&[u8; 32]>,
 ) -> Result<LogVerifyReport, LogError> {
-    verify_log_file_inner(path, expected_seal_pubkey, FrameCollectMode::None)
+    verify_log_file_inner(path, expected_seal_pubkey, FrameCollectMode::None, None)
         .map(|(report, _)| report)
 }
 
@@ -1621,6 +1667,134 @@ mod tests {
         assert_eq!(verify_log_file(&log_path, None).unwrap().total_frames, 2);
         drop(lock2);
         drop(lock1);
+
+        let _ = std::fs::remove_file(&log_path);
+    }
+
+    #[test]
+    fn read_next_frame_rejects_truncated_16mib_header_without_giant_allocation() {
+        let mut hdr = Vec::with_capacity(8);
+        hdr.extend_from_slice(&WAL_MAGIC);
+        hdr.extend_from_slice(&(MAX_FRAME_LEN as u32).to_le_bytes());
+
+        let mut cursor = std::io::Cursor::new(hdr.clone());
+        let err = read_next_frame(&mut cursor, 0).unwrap_err();
+        assert!(
+            matches!(err, LogError::CorruptFrame(0, ref msg) if msg.contains("truncated frame body")),
+            "expected CorruptFrame on 8-byte 16 MiB header, got {err:?}"
+        );
+
+        let log_path = std::env::temp_dir().join(format!(
+            "wardline_wal_trunc_16m_{}.wlog",
+            std::process::id()
+        ));
+        std::fs::write(&log_path, &hdr).unwrap();
+        assert!(matches!(
+            verify_log_file(&log_path, None),
+            Err(LogError::CorruptFrame(0, _))
+        ));
+        let _ = std::fs::remove_file(&log_path);
+    }
+
+    #[test]
+    fn verify_log_file_tail_window_with_checkpoint_catches_history_rewrite_and_truncation() {
+        let log_path =
+            std::env::temp_dir().join(format!("wardline_wal_tail_cp_{}.wlog", std::process::id()));
+        let _ = std::fs::remove_file(&log_path);
+
+        let writer = WalWriter::new(&log_path, None, 10).unwrap();
+        let mut checkpoint_frame = None;
+        for i in 0..60u64 {
+            let f = writer
+                .append(
+                    1_700_000_000_000 + i,
+                    AuditEvent::PolicyDecision {
+                        action: format!("orig_{i}"),
+                        decision: "allow".into(),
+                        reason: "ok".into(),
+                        rule_id: None,
+                        cert_id: None,
+                    },
+                )
+                .unwrap();
+            if i == 49 {
+                checkpoint_frame = Some((f.seq, f.record_hash));
+            }
+        }
+        let cp = checkpoint_frame.expect("checkpoint at seq 49");
+
+        // Append 100 more frames so seq 49 is well outside the 50-frame tail window (110..160).
+        for i in 60..160u64 {
+            writer
+                .append(
+                    1_700_000_000_000 + i,
+                    AuditEvent::PolicyDecision {
+                        action: format!("orig_{i}"),
+                        decision: "allow".into(),
+                        reason: "ok".into(),
+                        rule_id: None,
+                        cert_id: None,
+                    },
+                )
+                .unwrap();
+        }
+        drop(writer);
+
+        let (report, tail) =
+            verify_log_file_tail_window_with_checkpoint(&log_path, None, 50, Some(cp)).unwrap();
+        assert_eq!(report.total_frames, 160);
+        assert_eq!(tail.len(), 50);
+        assert_eq!(tail[0].seq, 110);
+        assert_eq!(tail[49].seq, 159);
+
+        // Full-history rewrite: rebuild a valid 160-frame chain from seq 0 with altered history.
+        std::fs::remove_file(&log_path).unwrap();
+        let rewritten = WalWriter::new(&log_path, None, 10).unwrap();
+        for i in 0..160u64 {
+            rewritten
+                .append(
+                    1_700_000_000_000 + i,
+                    AuditEvent::PolicyDecision {
+                        action: if i == 0 {
+                            "rewritten_genesis".into()
+                        } else {
+                            format!("orig_{i}")
+                        },
+                        decision: "allow".into(),
+                        reason: "ok".into(),
+                        rule_id: None,
+                        cert_id: None,
+                    },
+                )
+                .unwrap();
+        }
+        drop(rewritten);
+
+        // Without checkpoint, the rewritten unsigned chain looks internally valid;
+        // WITH checkpoint (seq 49, cp_hash), the full-history rewrite MUST be caught!
+        assert!(verify_log_file_tail_window(&log_path, None, 50).is_ok());
+        let err =
+            verify_log_file_tail_window_with_checkpoint(&log_path, None, 50, Some(cp)).unwrap_err();
+        assert!(
+            matches!(err, LogError::ChainTamper(49, _)),
+            "expected ChainTamper at checkpoint seq 49 on history rewrite, got {err:?}"
+        );
+
+        // Truncated WAL shorter than checkpoint seq 49 MUST also fail closed!
+        std::fs::remove_file(&log_path).unwrap();
+        let truncated = WalWriter::new(&log_path, None, 10).unwrap();
+        for i in 0..20u64 {
+            truncated
+                .append(1_700_000_000_000 + i, AuditEvent::Checkpoint)
+                .unwrap();
+        }
+        drop(truncated);
+        let trunc_err =
+            verify_log_file_tail_window_with_checkpoint(&log_path, None, 50, Some(cp)).unwrap_err();
+        assert!(
+            matches!(trunc_err, LogError::ChainTamper(49, _)),
+            "expected ChainTamper at checkpoint seq 49 on truncation, got {trunc_err:?}"
+        );
 
         let _ = std::fs::remove_file(&log_path);
     }

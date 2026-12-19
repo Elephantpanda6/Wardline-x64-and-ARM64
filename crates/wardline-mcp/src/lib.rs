@@ -24,6 +24,7 @@ pub use poisoning::{
 };
 
 use std::io::{BufRead, Write};
+use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD as B64;
@@ -65,7 +66,7 @@ pub fn read_line_bounded<R: BufRead>(
             break;
         }
         if let Some(nl_pos) = avail.iter().position(|&b| b == b'\n') {
-            if buf.len() + nl_pos > max_bytes {
+            if nl_pos > max_bytes.saturating_sub(buf.len()) {
                 let to_consume = nl_pos + 1;
                 reader.consume(to_consume);
                 return Err(std::io::Error::new(
@@ -78,20 +79,46 @@ pub fn read_line_bounded<R: BufRead>(
             break;
         }
         let chunk_len = avail.len();
-        if buf.len() + chunk_len > max_bytes {
+        if chunk_len > max_bytes.saturating_sub(buf.len()) {
+            let max_drain_bytes = max_bytes.saturating_mul(4);
+            let mut drained: usize = chunk_len;
             reader.consume(chunk_len);
-            // Drain remaining bytes until newline or EOF so caller stream stays aligned.
+            if drained > max_drain_bytes {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "oversized newline-free stream exceeded drain limit",
+                ));
+            }
+            // Drain remaining bytes until newline or EOF so caller stream stays aligned,
+            // aborting with BrokenPipe if discarded bytes exceed max_drain_bytes.
             loop {
                 let rest = reader.fill_buf()?;
                 if rest.is_empty() {
                     break;
                 }
                 if let Some(p) = rest.iter().position(|&b| b == b'\n') {
+                    if p > max_drain_bytes.saturating_sub(drained) {
+                        let budget = max_drain_bytes.saturating_sub(drained);
+                        reader.consume(budget);
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "oversized newline-free stream exceeded drain limit",
+                        ));
+                    }
                     reader.consume(p + 1);
                     break;
                 }
                 let n = rest.len();
+                if n > max_drain_bytes.saturating_sub(drained) {
+                    let budget = max_drain_bytes.saturating_sub(drained);
+                    reader.consume(budget);
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "oversized newline-free stream exceeded drain limit",
+                    ));
+                }
                 reader.consume(n);
+                drained += n;
             }
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -115,8 +142,19 @@ pub fn server_name() -> &'static str {
 
 pub trait GuardTransport {
     fn send(&mut self, req: GuardRequest) -> Result<GuardResponse, String>;
+
+    /// Optional concurrent dispatch path for stateless or internally synchronized transports
+    /// (such as [`NamedPipeTransport`]). Return `Ok(result)` when dispatched via `&self`, or
+    /// `Err(req)` to fall back to [`GuardTransport::send`] under a transport-local write lock.
+    fn try_send_shared(
+        &self,
+        req: GuardRequest,
+    ) -> Result<Result<GuardResponse, String>, Box<GuardRequest>> {
+        Err(Box::new(req))
+    }
 }
 
+#[derive(Debug, Clone)]
 pub struct NamedPipeTransport {
     pipe_name: String,
 }
@@ -127,12 +165,23 @@ impl NamedPipeTransport {
             pipe_name: pipe_name.into(),
         }
     }
+
+    fn send_inner(&self, req: &GuardRequest) -> Result<GuardResponse, String> {
+        send_pipe_request(&self.pipe_name, req)
+            .map_err(|e| format!("pipe request failed '{}': {e}", self.pipe_name))
+    }
 }
 
 impl GuardTransport for NamedPipeTransport {
     fn send(&mut self, req: GuardRequest) -> Result<GuardResponse, String> {
-        send_pipe_request(&self.pipe_name, &req)
-            .map_err(|e| format!("pipe request failed '{}': {e}", self.pipe_name))
+        self.send_inner(&req)
+    }
+
+    fn try_send_shared(
+        &self,
+        req: GuardRequest,
+    ) -> Result<Result<GuardResponse, String>, Box<GuardRequest>> {
+        Ok(self.send_inner(&req))
     }
 }
 
@@ -632,8 +681,30 @@ fn guard_response_to_mcp_tool_result(resp: GuardResponse) -> Value {
     }
 }
 
+pub(crate) enum PreparedJsonRpc<T> {
+    Notification,
+    Immediate(Value),
+    GuardCall {
+        id: Value,
+        request: GuardRequest,
+        transport: Arc<RwLock<T>>,
+    },
+}
+
+enum ScopedStep<'a> {
+    Inner(&'a mut GuardRequest),
+    Leaf(&'a mut GuardRequest),
+}
+
+fn peel_scoped(req: &mut GuardRequest) -> ScopedStep<'_> {
+    match req {
+        GuardRequest::Scoped { request, .. } => ScopedStep::Inner(request.as_mut()),
+        other => ScopedStep::Leaf(other),
+    }
+}
+
 pub struct McpServer<T: GuardTransport> {
-    transport: T,
+    transport: Arc<RwLock<T>>,
     learn: Option<LearnRecorder>,
     operator_cert: Option<WardCertChain>,
     holder_authority: Option<CertAuthority>,
@@ -642,7 +713,7 @@ pub struct McpServer<T: GuardTransport> {
 impl<T: GuardTransport> McpServer<T> {
     pub fn new(transport: T) -> Self {
         Self {
-            transport,
+            transport: Arc::new(RwLock::new(transport)),
             learn: None,
             operator_cert: None,
             holder_authority: None,
@@ -651,7 +722,7 @@ impl<T: GuardTransport> McpServer<T> {
 
     pub fn with_learn(transport: T) -> Self {
         Self {
-            transport,
+            transport: Arc::new(RwLock::new(transport)),
             learn: Some(LearnRecorder::default()),
             operator_cert: None,
             holder_authority: None,
@@ -671,34 +742,43 @@ impl<T: GuardTransport> McpServer<T> {
         self
     }
 
-    fn inject_operator_cert(req: &mut GuardRequest, cert: &WardCertChain) -> bool {
-        match req {
-            GuardRequest::Scoped { request, .. } => Self::inject_operator_cert(request, cert),
-            GuardRequest::RunTool { cert_chain, .. }
-            | GuardRequest::HttpFetch { cert_chain, .. }
-            | GuardRequest::BrokerFileRead { cert_chain, .. }
-            | GuardRequest::BrokerFileWrite { cert_chain, .. }
-            | GuardRequest::OpaqueMint { cert_chain, .. }
-            | GuardRequest::EscrowBegin { cert_chain, .. }
-            | GuardRequest::EscrowCommit { cert_chain, .. }
-            | GuardRequest::EscrowRollback { cert_chain }
-            | GuardRequest::SessionAdvancePhase { cert_chain, .. }
-            | GuardRequest::PolicyReload { cert_chain }
-            | GuardRequest::ConsoleSnapshot { cert_chain }
-            | GuardRequest::ApprovalDecide { cert_chain, .. }
-            | GuardRequest::CertRevokeList { cert_chain }
-            | GuardRequest::SubagentSpawn { cert_chain, .. }
-            | GuardRequest::SubagentList { cert_chain }
-            | GuardRequest::SubagentRevoke { cert_chain, .. } => {
-                *cert_chain = Some(cert.clone());
-                true
+    fn inject_operator_cert(mut req: &mut GuardRequest, cert: &WardCertChain) -> bool {
+        loop {
+            match peel_scoped(req) {
+                ScopedStep::Inner(inner) => {
+                    req = inner;
+                }
+                ScopedStep::Leaf(leaf) => {
+                    return match leaf {
+                        GuardRequest::RunTool { cert_chain, .. }
+                        | GuardRequest::HttpFetch { cert_chain, .. }
+                        | GuardRequest::BrokerFileRead { cert_chain, .. }
+                        | GuardRequest::BrokerFileWrite { cert_chain, .. }
+                        | GuardRequest::OpaqueMint { cert_chain, .. }
+                        | GuardRequest::EscrowBegin { cert_chain, .. }
+                        | GuardRequest::EscrowCommit { cert_chain, .. }
+                        | GuardRequest::EscrowRollback { cert_chain }
+                        | GuardRequest::SessionAdvancePhase { cert_chain, .. }
+                        | GuardRequest::PolicyReload { cert_chain }
+                        | GuardRequest::ConsoleSnapshot { cert_chain }
+                        | GuardRequest::ApprovalDecide { cert_chain, .. }
+                        | GuardRequest::CertRevokeList { cert_chain }
+                        | GuardRequest::SubagentSpawn { cert_chain, .. }
+                        | GuardRequest::SubagentList { cert_chain }
+                        | GuardRequest::SubagentRevoke { cert_chain, .. } => {
+                            *cert_chain = Some(cert.clone());
+                            true
+                        }
+                        GuardRequest::Scoped { .. }
+                        | GuardRequest::Health
+                        | GuardRequest::CapabilityLearn
+                        | GuardRequest::ProvenanceStatus
+                        | GuardRequest::OpaqueInspect { .. }
+                        | GuardRequest::EscrowStatus
+                        | GuardRequest::Authenticated { .. } => false,
+                    };
+                }
             }
-            GuardRequest::Health
-            | GuardRequest::CapabilityLearn
-            | GuardRequest::ProvenanceStatus
-            | GuardRequest::OpaqueInspect { .. }
-            | GuardRequest::EscrowStatus
-            | GuardRequest::Authenticated { .. } => false,
         }
     }
 
@@ -972,9 +1052,9 @@ impl<T: GuardTransport> McpServer<T> {
         }
     }
 
-    pub fn handle_json_line(&mut self, line: &str) -> Option<Value> {
+    pub(crate) fn prepare_json_line(&mut self, line: &str) -> PreparedJsonRpc<T> {
         if line.len() > MAX_RPC_FRAME_BYTES {
-            return Some(rpc_err(
+            return PreparedJsonRpc::Immediate(rpc_err(
                 Value::Null,
                 -32600,
                 format!("JSON-RPC frame exceeds {MAX_RPC_FRAME_BYTES} byte limit"),
@@ -984,10 +1064,16 @@ impl<T: GuardTransport> McpServer<T> {
         // from explicit `"id": null` (valid JSON-RPC 2.0 request requiring a response).
         let raw_val: Value = match serde_json::from_str(line) {
             Ok(v) => v,
-            Err(e) => return Some(rpc_err(Value::Null, -32700, format!("parse error: {e}"))),
+            Err(e) => {
+                return PreparedJsonRpc::Immediate(rpc_err(
+                    Value::Null,
+                    -32700,
+                    format!("parse error: {e}"),
+                ))
+            }
         };
         let Some(obj) = raw_val.as_object() else {
-            return Some(rpc_err(
+            return PreparedJsonRpc::Immediate(rpc_err(
                 Value::Null,
                 -32600,
                 "JSON-RPC payload must be an object",
@@ -999,7 +1085,7 @@ impl<T: GuardTransport> McpServer<T> {
         let req: JsonRpcRequest = match serde_json::from_value(raw_val) {
             Ok(r) => r,
             Err(e) => {
-                return Some(rpc_err(
+                return PreparedJsonRpc::Immediate(rpc_err(
                     raw_id.filter(is_valid_rpc_id).unwrap_or(Value::Null),
                     -32600,
                     format!("invalid request: {e}"),
@@ -1008,7 +1094,7 @@ impl<T: GuardTransport> McpServer<T> {
         };
         if let Some(ref id_val) = raw_id {
             if !is_valid_rpc_id(id_val) {
-                return Some(rpc_err(
+                return PreparedJsonRpc::Immediate(rpc_err(
                     Value::Null,
                     -32600,
                     "JSON-RPC id must be null, number, or string <= 256 bytes",
@@ -1017,16 +1103,16 @@ impl<T: GuardTransport> McpServer<T> {
         }
         if req.jsonrpc != "2.0" {
             let id = raw_id.unwrap_or(Value::Null);
-            return Some(rpc_err(id, -32600, "jsonrpc must be '2.0'"));
+            return PreparedJsonRpc::Immediate(rpc_err(id, -32600, "jsonrpc must be '2.0'"));
         }
 
         if !has_id {
-            return None;
+            return PreparedJsonRpc::Notification;
         }
         let id = raw_id.unwrap_or(Value::Null);
 
         match req.method.as_str() {
-            "initialize" => Some(rpc_ok(
+            "initialize" => PreparedJsonRpc::Immediate(rpc_ok(
                 id,
                 json!({
                     "protocolVersion": "2024-11-05",
@@ -1037,12 +1123,21 @@ impl<T: GuardTransport> McpServer<T> {
                     }
                 }),
             )),
-            "ping" => Some(rpc_ok(id, json!({}))),
-            "tools/list" => Some(rpc_ok(id, tool_catalog_for(self.operator_cert.is_some()))),
+            "ping" => PreparedJsonRpc::Immediate(rpc_ok(id, json!({}))),
+            "tools/list" => PreparedJsonRpc::Immediate(rpc_ok(
+                id,
+                tool_catalog_for(self.operator_cert.is_some()),
+            )),
             "tools/call" => {
                 let name = match req.params.get("name").and_then(|v| v.as_str()) {
                     Some(n) => n.to_string(),
-                    None => return Some(rpc_err(id, -32602, "missing tool 'name'")),
+                    None => {
+                        return PreparedJsonRpc::Immediate(rpc_err(
+                            id,
+                            -32602,
+                            "missing tool 'name'",
+                        ))
+                    }
                 };
                 let args = req
                     .params
@@ -1054,7 +1149,7 @@ impl<T: GuardTransport> McpServer<T> {
                         .as_object()
                         .is_some_and(|m| m.contains_key("cert_chain"))
                 {
-                    return Some(rpc_ok(
+                    return PreparedJsonRpc::Immediate(rpc_ok(
                         id,
                         guard_response_to_mcp_tool_result(GuardResponse::denied(
                             "cert_chain is operator-bound for this session and cannot be overridden by the model",
@@ -1064,12 +1159,12 @@ impl<T: GuardTransport> McpServer<T> {
                 }
                 let guard_req = match self.build_guard_request(&name, args) {
                     Ok(g) => g,
-                    Err(msg) => return Some(rpc_err(id, -32602, msg)),
+                    Err(msg) => return PreparedJsonRpc::Immediate(rpc_err(id, -32602, msg)),
                 };
                 let guard_req = match self.attach_operator_cert_and_pop(guard_req) {
                     Ok(g) => g,
                     Err(msg) => {
-                        return Some(rpc_ok(
+                        return PreparedJsonRpc::Immediate(rpc_ok(
                             id,
                             guard_response_to_mcp_tool_result(GuardResponse::Error {
                                 code: "cert_pop_error".into(),
@@ -1081,16 +1176,62 @@ impl<T: GuardTransport> McpServer<T> {
                 if let Some(ref mut rec) = self.learn {
                     rec.record_guard_request(&guard_req);
                 }
-                let resp = match self.transport.send(guard_req) {
-                    Ok(r) => r,
-                    Err(msg) => GuardResponse::Error {
-                        code: "guard_transport".into(),
-                        message: msg,
-                    },
-                };
-                Some(rpc_ok(id, guard_response_to_mcp_tool_result(resp)))
+                PreparedJsonRpc::GuardCall {
+                    id,
+                    request: guard_req,
+                    transport: Arc::clone(&self.transport),
+                }
             }
-            other => Some(rpc_err(id, -32601, format!("method not found: {other}"))),
+            other => PreparedJsonRpc::Immediate(rpc_err(
+                id,
+                -32601,
+                format!("method not found: {other}"),
+            )),
+        }
+    }
+
+    pub(crate) fn dispatch_guard_call(
+        transport: &RwLock<T>,
+        req: GuardRequest,
+    ) -> Result<GuardResponse, String> {
+        let req = {
+            let guard = transport
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match guard.try_send_shared(req) {
+                Ok(res) => return res,
+                Err(returned_req) => *returned_req,
+            }
+        };
+        let mut guard = transport
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.send(req)
+    }
+
+    pub(crate) fn finish_guard_call(id: Value, res: Result<GuardResponse, String>) -> Value {
+        let resp = match res {
+            Ok(r) => r,
+            Err(msg) => GuardResponse::Error {
+                code: "guard_transport".into(),
+                message: msg,
+            },
+        };
+        rpc_ok(id, guard_response_to_mcp_tool_result(resp))
+    }
+
+    pub fn handle_json_line(&mut self, line: &str) -> Option<Value> {
+        match self.prepare_json_line(line) {
+            PreparedJsonRpc::Notification => None,
+            PreparedJsonRpc::Immediate(v) => Some(v),
+            PreparedJsonRpc::GuardCall {
+                id,
+                request,
+                transport,
+            } => {
+                let res = Self::dispatch_guard_call(&transport, request);
+                Some(Self::finish_guard_call(id, res))
+            }
         }
     }
 
@@ -1134,7 +1275,7 @@ impl<T: GuardTransport> McpServer<T> {
 mod tests {
     use super::*;
     use std::collections::VecDeque;
-    use std::io::Cursor;
+    use std::io::{BufReader, Cursor, ErrorKind};
 
     struct MockTransport {
         seen: Vec<GuardRequest>,
@@ -1219,7 +1360,7 @@ mod tests {
             .unwrap()
             .contains("LOLBin"));
         assert_eq!(lines[5]["error"]["code"], -32601);
-        assert_eq!(srv.transport.seen.len(), 3);
+        assert_eq!(srv.transport.read().unwrap().seen.len(), 3);
     }
 
     #[test]
@@ -1264,5 +1405,69 @@ mod tests {
         assert!(call_resp.get("error").is_none());
         let diff = srv.render_learn_diff_toml(None).unwrap();
         assert!(diff.contains("workspace_read"));
+    }
+
+    #[test]
+    fn i5_f4_read_line_bounded_caps_oversized_newline_free_stream_with_broken_pipe() {
+        // An endless stream of 'a' without any newline must abort with BrokenPipe once
+        // discarded drain bytes exceed max_bytes * 4 (never looping forever or overflowing).
+        let mut infinite_reader = BufReader::with_capacity(8, std::io::repeat(b'a'));
+        let err = read_line_bounded(&mut infinite_reader, 16)
+            .expect_err("newline-free infinite stream must abort");
+        assert_eq!(err.kind(), ErrorKind::BrokenPipe);
+        assert!(
+            err.to_string().contains("exceeded drain limit"),
+            "unexpected error: {err}"
+        );
+
+        // No integer overflow when max_bytes == usize::MAX.
+        let mut tiny = BufReader::new(Cursor::new(b"hello\n".as_slice()));
+        assert_eq!(
+            read_line_bounded(&mut tiny, usize::MAX).unwrap(),
+            Some("hello".to_string())
+        );
+    }
+
+    #[test]
+    fn i5_f7_inject_operator_cert_handles_deep_scoped_chain_iteratively() {
+        let root = CertAuthority::generate();
+        let holder = CertAuthority::generate();
+        let cert = root
+            .issue_root(
+                "org/deep",
+                holder.public_key_bytes(),
+                1,
+                u64::MAX / 2,
+                wardline_core::IsolationLevel::L1,
+                None,
+                1,
+                vec![],
+            )
+            .unwrap();
+        let mut req = GuardRequest::BrokerFileRead {
+            path: "a.txt".into(),
+            max_bytes: None,
+            as_opaque_handle: false,
+            allowed_hosts: vec![],
+            allow_fs_write: None,
+            cert_chain: None,
+        };
+        for i in 0..500 {
+            req = GuardRequest::Scoped {
+                agent_id: format!("agent-{i}"),
+                request: Box::new(req),
+            };
+        }
+        assert!(McpServer::<NamedPipeTransport>::inject_operator_cert(
+            &mut req, &cert
+        ));
+        let mut cursor = &req;
+        while let GuardRequest::Scoped { request, .. } = cursor {
+            cursor = request.as_ref();
+        }
+        match cursor {
+            GuardRequest::BrokerFileRead { cert_chain, .. } => assert!(cert_chain.is_some()),
+            other => panic!("unexpected leaf: {other:?}"),
+        }
     }
 }

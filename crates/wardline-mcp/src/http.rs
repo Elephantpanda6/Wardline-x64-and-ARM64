@@ -18,7 +18,7 @@ use std::net::{Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 #[cfg(feature = "tls")]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -27,7 +27,7 @@ use rand::RngCore;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::{GuardTransport, McpServer};
+use crate::{GuardTransport, McpServer, PreparedJsonRpc};
 
 /// MCP Streamable HTTP specification protocol version implemented by this transport.
 pub const MCP_HTTP_PROTOCOL_VERSION: &str = "2025-03-26";
@@ -37,8 +37,11 @@ pub const MAX_HTTP_SESSIONS: usize = 256;
 pub const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
 /// Maximum number of JSON-RPC messages permitted in a single batch array.
 pub const MAX_JSONRPC_BATCH_LEN: usize = 64;
+/// Maximum permitted per-connection socket I/O timeout in milliseconds (24 hours).
+pub const MAX_IO_TIMEOUT_MS: u64 = 86_400_000;
 const MAX_CONCURRENT_HTTP_CONNS: usize = 64;
 const MAX_CHUNK_LINE_BYTES: usize = 4096;
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Configuration for the Wardline MCP Streamable HTTP (`2025-03-26`) transport.
 #[derive(Debug, Clone)]
@@ -86,6 +89,7 @@ pub struct McpHttpHandle {
     bind_addr: SocketAddr,
     auth_token: String,
     shutdown: Arc<AtomicBool>,
+    active_conns: Arc<AtomicUsize>,
     join_handle: Option<JoinHandle<()>>,
 }
 
@@ -105,10 +109,18 @@ impl McpHttpHandle {
         self.shutdown.store(true, Ordering::SeqCst);
     }
 
-    /// Blocks until the accept loop thread exits.
+    fn drain_active_conns(&self) {
+        let drain_deadline = deadline_from_timeout(SHUTDOWN_DRAIN_TIMEOUT);
+        while self.active_conns.load(Ordering::Acquire) > 0 && Instant::now() < drain_deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Blocks until the accept loop thread exits and in-flight connections drain (bounded to 5 s).
     pub fn join(mut self) {
         if let Some(handle) = self.join_handle.take() {
             let _ = handle.join();
+            self.drain_active_conns();
         }
     }
 }
@@ -118,6 +130,7 @@ impl Drop for McpHttpHandle {
         self.shutdown.store(true, Ordering::SeqCst);
         if let Some(handle) = self.join_handle.take() {
             let _ = handle.join();
+            self.drain_active_conns();
         }
     }
 }
@@ -149,8 +162,18 @@ impl SessionStore {
         id
     }
 
-    fn contains(&self, id: &str) -> bool {
-        self.sessions.contains(id)
+    fn contains(&mut self, id: &str) -> bool {
+        if !self.sessions.contains(id) {
+            return false;
+        }
+        if let Some(pos) = self.order.iter().position(|item| item == id) {
+            if pos + 1 < self.order.len() {
+                if let Some(sid) = self.order.remove(pos) {
+                    self.order.push_back(sid);
+                }
+            }
+        }
+        true
     }
 
     fn remove(&mut self, id: &str) -> bool {
@@ -162,10 +185,31 @@ impl SessionStore {
     }
 }
 
+fn lock_sessions(sessions: &Mutex<SessionStore>) -> MutexGuard<'_, SessionStore> {
+    sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn deadline_from_timeout(io_timeout: Duration) -> Instant {
+    let bounded = io_timeout.min(Duration::from_millis(MAX_IO_TIMEOUT_MS));
+    Instant::now()
+        .checked_add(bounded)
+        .or_else(|| Instant::now().checked_add(Duration::from_secs(60)))
+        .unwrap_or_else(Instant::now)
+}
+
+#[derive(Clone, Copy)]
+struct RequestDeadlines {
+    deadline: Instant,
+    io_timeout: Duration,
+}
+
 struct HttpRuntimeState {
     auth_token: String,
     allowed_origins: Vec<String>,
     max_body_bytes: usize,
+    io_timeout: Duration,
     enforce_loopback_host: bool,
     #[cfg(feature = "tls")]
     tls_config: Option<Arc<rustls::ServerConfig>>,
@@ -313,9 +357,9 @@ fn is_origin_allowed(origin_raw: &str, allowed_origins: &[String]) -> bool {
 /// Fails closed if:
 /// - `config.bind_addr` resolves to a non-loopback interface without an explicit `auth_token`.
 /// - `config.auth_token` is explicitly set to an empty/whitespace string.
-/// - `config.max_body_bytes` or `config.io_timeout_ms` is zero.
+/// - `config.max_body_bytes` is zero, or `config.io_timeout_ms` is zero or exceeds `MAX_IO_TIMEOUT_MS`.
 /// - Under `--features tls`, only one of `tls_cert_pem` / `tls_key_pem` is provided or PEM loading fails.
-pub fn start_mcp_http_server<T: GuardTransport + Send + 'static>(
+pub fn start_mcp_http_server<T: GuardTransport + Send + Sync + 'static>(
     server: Arc<Mutex<McpServer<T>>>,
     config: McpHttpConfig,
 ) -> Result<McpHttpHandle, String> {
@@ -324,6 +368,11 @@ pub fn start_mcp_http_server<T: GuardTransport + Send + 'static>(
     }
     if config.io_timeout_ms == 0 {
         return Err("io_timeout_ms must be greater than zero".into());
+    }
+    if config.io_timeout_ms > MAX_IO_TIMEOUT_MS {
+        return Err(format!(
+            "io_timeout_ms must not exceed {MAX_IO_TIMEOUT_MS} ms (24 hours)"
+        ));
     }
 
     let explicit_token = match config.auth_token.as_deref() {
@@ -390,11 +439,13 @@ pub fn start_mcp_http_server<T: GuardTransport + Send + 'static>(
     let shutdown_loop = Arc::clone(&shutdown);
     let sessions = Arc::new(Mutex::new(SessionStore::new()));
     let active_conns = Arc::new(AtomicUsize::new(0));
+    let active_conns_loop = Arc::clone(&active_conns);
     let io_timeout = Duration::from_millis(config.io_timeout_ms);
     let state = Arc::new(HttpRuntimeState {
         auth_token: auth_token.clone(),
         allowed_origins: config.allowed_origins,
         max_body_bytes: config.max_body_bytes,
+        io_timeout,
         enforce_loopback_host: bind_addr.ip().is_loopback(),
         #[cfg(feature = "tls")]
         tls_config,
@@ -406,12 +457,12 @@ pub fn start_mcp_http_server<T: GuardTransport + Send + 'static>(
             while !shutdown_loop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut tcp, _peer)) => {
-                        let mut cur = active_conns.load(Ordering::Acquire);
+                        let mut cur = active_conns_loop.load(Ordering::Acquire);
                         let admitted = loop {
                             if cur >= MAX_CONCURRENT_HTTP_CONNS {
                                 break false;
                             }
-                            match active_conns.compare_exchange_weak(
+                            match active_conns_loop.compare_exchange_weak(
                                 cur,
                                 cur + 1,
                                 Ordering::AcqRel,
@@ -439,7 +490,7 @@ pub fn start_mcp_http_server<T: GuardTransport + Send + 'static>(
                             drop(tcp);
                             continue;
                         }
-                        let guard = ActiveConnGuard(Arc::clone(&active_conns));
+                        let guard = ActiveConnGuard(Arc::clone(&active_conns_loop));
                         let server_c = Arc::clone(&server);
                         let sessions_c = Arc::clone(&sessions);
                         let state_c = Arc::clone(&state);
@@ -447,13 +498,7 @@ pub fn start_mcp_http_server<T: GuardTransport + Send + 'static>(
                             .name("wardline-mcp-http-conn".to_string())
                             .spawn(move || {
                                 let _conn_guard = guard;
-                                handle_tcp_connection(
-                                    tcp,
-                                    io_timeout,
-                                    &server_c,
-                                    &sessions_c,
-                                    &state_c,
-                                );
+                                handle_tcp_connection(tcp, &server_c, &sessions_c, &state_c);
                             })
                             .is_err()
                         {
@@ -480,6 +525,7 @@ pub fn start_mcp_http_server<T: GuardTransport + Send + 'static>(
         bind_addr,
         auth_token,
         shutdown,
+        active_conns,
         join_handle: Some(join_handle),
     })
 }
@@ -492,6 +538,10 @@ struct DeadlineTcpStream {
 impl DeadlineTcpStream {
     fn new(inner: TcpStream, deadline: Instant) -> Self {
         Self { inner, deadline }
+    }
+
+    pub(crate) fn reset_deadline(&mut self, new_deadline: Instant) {
+        self.deadline = new_deadline;
     }
 
     fn remaining(&self) -> io::Result<Duration> {
@@ -535,11 +585,17 @@ trait DeadlineRead: Read {
     fn set_read_timeout_opt(&self, _timeout: Option<Duration>) -> io::Result<()> {
         Ok(())
     }
+
+    fn reset_deadline(&mut self, _new_deadline: Instant) {}
 }
 
 impl DeadlineRead for DeadlineTcpStream {
     fn set_read_timeout_opt(&self, timeout: Option<Duration>) -> io::Result<()> {
         self.inner.set_read_timeout(timeout)
+    }
+
+    fn reset_deadline(&mut self, new_deadline: Instant) {
+        DeadlineTcpStream::reset_deadline(self, new_deadline);
     }
 }
 
@@ -548,13 +604,16 @@ impl DeadlineRead for rustls::StreamOwned<rustls::ServerConnection, DeadlineTcpS
     fn set_read_timeout_opt(&self, timeout: Option<Duration>) -> io::Result<()> {
         self.get_ref().inner.set_read_timeout(timeout)
     }
+
+    fn reset_deadline(&mut self, new_deadline: Instant) {
+        self.sock.reset_deadline(new_deadline);
+    }
 }
 
 impl DeadlineRead for io::Cursor<&[u8]> {}
 
 fn handle_tcp_connection<T: GuardTransport>(
     tcp: TcpStream,
-    io_timeout: Duration,
     server: &Arc<Mutex<McpServer<T>>>,
     sessions: &Arc<Mutex<SessionStore>>,
     state: &HttpRuntimeState,
@@ -562,9 +621,9 @@ fn handle_tcp_connection<T: GuardTransport>(
     if tcp.set_nonblocking(false).is_err() {
         return;
     }
-    let _ = tcp.set_read_timeout(Some(io_timeout));
-    let _ = tcp.set_write_timeout(Some(io_timeout));
-    let deadline = Instant::now() + io_timeout;
+    let _ = tcp.set_read_timeout(Some(state.io_timeout));
+    let _ = tcp.set_write_timeout(Some(state.io_timeout));
+    let deadline = deadline_from_timeout(state.io_timeout);
     let mut deadline_stream = DeadlineTcpStream::new(tcp, deadline);
 
     #[cfg(feature = "tls")]
@@ -572,6 +631,12 @@ fn handle_tcp_connection<T: GuardTransport>(
         if let Ok(conn) = rustls::ServerConnection::new(Arc::clone(tls_cfg)) {
             let mut tls_stream = rustls::StreamOwned::new(conn, deadline_stream);
             handle_http_stream(&mut tls_stream, deadline, server, sessions, state);
+            tls_stream.sock.reset_deadline(deadline_from_timeout(
+                state.io_timeout.min(Duration::from_secs(2)),
+            ));
+            tls_stream.conn.send_close_notify();
+            let _ = tls_stream.flush();
+            tls_stream.sock.shutdown_write();
         }
         return;
     }
@@ -684,21 +749,40 @@ impl ChunkReaderState {
     }
 
     fn read_line<R: DeadlineRead>(&mut self, stream: &mut R) -> Result<String, HttpReadError> {
+        let mut scan_from = self.pos;
         loop {
-            if let Some(rel) = self.buf[self.pos..].windows(2).position(|w| w == b"\r\n") {
-                if rel > MAX_CHUNK_LINE_BYTES {
-                    return Err(HttpReadError::BadRequest(
-                        "chunk header line too long".into(),
-                    ));
+            let max_end = self
+                .pos
+                .saturating_add(MAX_CHUNK_LINE_BYTES)
+                .saturating_add(2);
+            let search_end = self.buf.len().min(max_end);
+            if scan_from < search_end {
+                if let Some(offset) = self.buf[scan_from..search_end]
+                    .windows(2)
+                    .position(|w| w == b"\r\n")
+                {
+                    let rel = (scan_from - self.pos) + offset;
+                    if rel > MAX_CHUNK_LINE_BYTES {
+                        return Err(HttpReadError::BadRequest(
+                            "chunk header line too long".into(),
+                        ));
+                    }
+                    let line = std::str::from_utf8(&self.buf[self.pos..self.pos + rel])
+                        .map_err(|_| {
+                            HttpReadError::BadRequest("invalid UTF-8 in chunk header".into())
+                        })?
+                        .to_string();
+                    self.pos += rel + 2;
+                    self.maybe_compact();
+                    return Ok(line);
                 }
-                let line = std::str::from_utf8(&self.buf[self.pos..self.pos + rel])
-                    .map_err(|_| HttpReadError::BadRequest("invalid UTF-8 in chunk header".into()))?
-                    .to_string();
-                self.pos += rel + 2;
-                self.maybe_compact();
-                return Ok(line);
+                scan_from = search_end.saturating_sub(1).max(self.pos);
             }
-            if self.buf.len().saturating_sub(self.pos) > MAX_CHUNK_LINE_BYTES {
+            let buffered = self.buf.len().saturating_sub(self.pos);
+            if buffered > MAX_CHUNK_LINE_BYTES + 1
+                || (buffered == MAX_CHUNK_LINE_BYTES + 1
+                    && self.buf[self.pos + MAX_CHUNK_LINE_BYTES] != b'\r')
+            {
                 return Err(HttpReadError::BadRequest(
                     "chunk header line too long".into(),
                 ));
@@ -803,11 +887,13 @@ fn read_http_headers<R: DeadlineRead>(
 ) -> Result<ParsedHttpHeaders, HttpReadError> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
+    let mut scan_from: usize = 0;
 
     let header_end = loop {
-        if let Some(end) = find_header_end(&buf) {
-            break end;
+        if let Some(rel_end) = find_header_end(&buf[scan_from..]) {
+            break scan_from + rel_end;
         }
+        scan_from = buf.len().saturating_sub(3);
         if buf.len() >= MAX_HTTP_HEADER_BYTES {
             return Err(HttpReadError::HeadersTooLarge);
         }
@@ -1144,6 +1230,9 @@ fn handle_http_stream<S, T>(
     let head = match read_http_headers(stream, Some(deadline)) {
         Ok(h) => h,
         Err(err) => {
+            stream.reset_deadline(deadline_from_timeout(
+                state.io_timeout.min(Duration::from_secs(2)),
+            ));
             write_read_error(stream, err);
             return;
         }
@@ -1152,6 +1241,7 @@ fn handle_http_stream<S, T>(
     // Security check #1: Loopback Host header validation (anti-DNS-rebinding) on ALL routes.
     if state.enforce_loopback_host {
         if let Err(msg) = check_loopback_host_header(&head.headers) {
+            stream.reset_deadline(deadline_from_timeout(state.io_timeout));
             let _ = write_json_error(stream, 403, "Forbidden", &msg);
             return;
         }
@@ -1161,12 +1251,14 @@ fn handle_http_stream<S, T>(
     match find_unique_header(&head.headers, "sec-fetch-site") {
         Ok(Some(sfs)) => {
             if !sfs.eq_ignore_ascii_case("same-origin") && !sfs.eq_ignore_ascii_case("none") {
+                stream.reset_deadline(deadline_from_timeout(state.io_timeout));
                 let _ = write_json_error(stream, 403, "Forbidden", "Sec-Fetch-Site not allowed");
                 return;
             }
         }
         Ok(None) => {}
         Err(msg) => {
+            stream.reset_deadline(deadline_from_timeout(state.io_timeout));
             let _ = write_json_error(stream, 403, "Forbidden", &msg);
             return;
         }
@@ -1176,12 +1268,14 @@ fn handle_http_stream<S, T>(
     match find_unique_header(&head.headers, "origin") {
         Ok(Some(origin)) => {
             if !is_origin_allowed(origin, &state.allowed_origins) {
+                stream.reset_deadline(deadline_from_timeout(state.io_timeout));
                 let _ = write_json_error(stream, 403, "Forbidden", "Origin not allowed");
                 return;
             }
         }
         Ok(None) => {}
         Err(msg) => {
+            stream.reset_deadline(deadline_from_timeout(state.io_timeout));
             let _ = write_json_error(stream, 403, "Forbidden", &msg);
             return;
         }
@@ -1189,6 +1283,7 @@ fn handle_http_stream<S, T>(
 
     // Health endpoint (no secrets exposed; handled before reading any body).
     if head.path == "/healthz" {
+        stream.reset_deadline(deadline_from_timeout(state.io_timeout));
         if head.method == "GET" {
             let body = serde_json::to_vec(&json!({
                 "status": "ok",
@@ -1222,12 +1317,14 @@ fn handle_http_stream<S, T>(
     }
 
     if head.path != "/mcp" {
+        stream.reset_deadline(deadline_from_timeout(state.io_timeout));
         let _ = write_json_error(stream, 404, "Not Found", "unknown endpoint");
         return;
     }
 
     // Security check #4: Constant-time Bearer token check on /mcp BEFORE reading any body.
     if !check_bearer_auth(&head.headers, &state.auth_token) {
+        stream.reset_deadline(deadline_from_timeout(state.io_timeout));
         let body = br#"{"error":"unauthorized"}"#;
         let _ = write_http_response(
             stream,
@@ -1254,15 +1351,23 @@ fn handle_http_stream<S, T>(
             ) {
                 Ok(b) => b,
                 Err(err) => {
+                    stream.reset_deadline(deadline_from_timeout(
+                        state.io_timeout.min(Duration::from_secs(2)),
+                    ));
                     write_read_error(stream, err);
                     return;
                 }
             };
-            handle_mcp_post(stream, &head.headers, &body, server, sessions);
+            let deadlines = RequestDeadlines {
+                deadline,
+                io_timeout: state.io_timeout,
+            };
+            handle_mcp_post(stream, &head.headers, &body, deadlines, server, sessions);
         }
-        "GET" => handle_mcp_get(stream, &head.headers, sessions),
-        "DELETE" => handle_mcp_delete(stream, &head.headers, sessions),
+        "GET" => handle_mcp_get(stream, &head.headers, state.io_timeout, sessions),
+        "DELETE" => handle_mcp_delete(stream, &head.headers, state.io_timeout, sessions),
         _ => {
+            stream.reset_deadline(deadline_from_timeout(state.io_timeout));
             let _ = write_http_response(
                 stream,
                 405,
@@ -1278,11 +1383,13 @@ fn handle_http_stream<S, T>(
     }
 }
 
-fn handle_mcp_get<W: Write>(
-    stream: &mut W,
+fn handle_mcp_get<S: DeadlineRead + Write>(
+    stream: &mut S,
     headers: &[(String, String)],
+    io_timeout: Duration,
     sessions: &Arc<Mutex<SessionStore>>,
 ) {
+    stream.reset_deadline(deadline_from_timeout(io_timeout));
     let sid = match find_unique_header(headers, "mcp-session-id") {
         Ok(Some(s)) if !s.is_empty() => s,
         Ok(_) => {
@@ -1294,18 +1401,7 @@ fn handle_mcp_get<W: Write>(
             return;
         }
     };
-    let exists = match sessions.lock() {
-        Ok(store) => store.contains(sid),
-        Err(_) => {
-            let _ = write_json_error(
-                stream,
-                500,
-                "Internal Server Error",
-                "session store lock poisoned",
-            );
-            return;
-        }
-    };
+    let exists = lock_sessions(sessions).contains(sid);
     if !exists {
         let _ = write_json_error(stream, 404, "Not Found", "unknown MCP session");
         return;
@@ -1324,11 +1420,13 @@ fn handle_mcp_get<W: Write>(
     );
 }
 
-fn handle_mcp_delete<W: Write>(
-    stream: &mut W,
+fn handle_mcp_delete<S: DeadlineRead + Write>(
+    stream: &mut S,
     headers: &[(String, String)],
+    io_timeout: Duration,
     sessions: &Arc<Mutex<SessionStore>>,
 ) {
+    stream.reset_deadline(deadline_from_timeout(io_timeout));
     let sid = match find_unique_header(headers, "mcp-session-id") {
         Ok(Some(s)) if !s.is_empty() => s,
         Ok(_) => {
@@ -1340,18 +1438,7 @@ fn handle_mcp_delete<W: Write>(
             return;
         }
     };
-    let removed = match sessions.lock() {
-        Ok(mut store) => store.remove(sid),
-        Err(_) => {
-            let _ = write_json_error(
-                stream,
-                500,
-                "Internal Server Error",
-                "session store lock poisoned",
-            );
-            return;
-        }
-    };
+    let removed = lock_sessions(sessions).remove(sid);
     if !removed {
         let _ = write_json_error(stream, 404, "Not Found", "unknown MCP session");
         return;
@@ -1365,38 +1452,30 @@ fn handle_mcp_delete<W: Write>(
     );
 }
 
-fn handle_mcp_post<W: Write, T: GuardTransport>(
-    stream: &mut W,
+fn handle_mcp_post<S: DeadlineRead + Write, T: GuardTransport>(
+    stream: &mut S,
     headers: &[(String, String)],
     body: &[u8],
+    deadlines: RequestDeadlines,
     server: &Arc<Mutex<McpServer<T>>>,
     sessions: &Arc<Mutex<SessionStore>>,
 ) {
     let req_sid = match find_unique_header(headers, "mcp-session-id") {
         Ok(s) => s,
         Err(msg) => {
+            stream.reset_deadline(deadline_from_timeout(deadlines.io_timeout));
             let _ = write_json_error(stream, 400, "Bad Request", &msg);
             return;
         }
     };
     if let Some(sid) = req_sid {
         if sid.is_empty() {
+            stream.reset_deadline(deadline_from_timeout(deadlines.io_timeout));
             let _ = write_json_error(stream, 400, "Bad Request", "empty Mcp-Session-Id header");
             return;
         }
-        let exists = match sessions.lock() {
-            Ok(store) => store.contains(sid),
-            Err(_) => {
-                let _ = write_json_error(
-                    stream,
-                    500,
-                    "Internal Server Error",
-                    "session store lock poisoned",
-                );
-                return;
-            }
-        };
-        if !exists {
+        if !lock_sessions(sessions).contains(sid) {
+            stream.reset_deadline(deadline_from_timeout(deadlines.io_timeout));
             let _ = write_json_error(stream, 404, "Not Found", "unknown MCP session");
             return;
         }
@@ -1405,6 +1484,7 @@ fn handle_mcp_post<W: Write, T: GuardTransport>(
     let body_str = match std::str::from_utf8(body) {
         Ok(s) => s.trim(),
         Err(_) => {
+            stream.reset_deadline(deadline_from_timeout(deadlines.io_timeout));
             let _ = write_json_error(stream, 400, "Bad Request", "request body must be UTF-8");
             return;
         }
@@ -1421,6 +1501,7 @@ fn handle_mcp_post<W: Write, T: GuardTransport>(
                 }
             }))
             .unwrap_or_default();
+            stream.reset_deadline(deadline_from_timeout(deadlines.io_timeout));
             let _ = write_http_response(
                 stream,
                 400,
@@ -1447,6 +1528,7 @@ fn handle_mcp_post<W: Write, T: GuardTransport>(
                     }
                 }))
                 .unwrap_or_default();
+                stream.reset_deadline(deadline_from_timeout(deadlines.io_timeout));
                 let _ = write_http_response(
                     stream,
                     400,
@@ -1472,6 +1554,7 @@ fn handle_mcp_post<W: Write, T: GuardTransport>(
                     && obj.contains_key("id")
             });
         if !is_single_init {
+            stream.reset_deadline(deadline_from_timeout(deadlines.io_timeout));
             let _ = write_json_error(stream, 400, "Bad Request", "missing Mcp-Session-Id header");
             return;
         }
@@ -1481,6 +1564,7 @@ fn handle_mcp_post<W: Write, T: GuardTransport>(
             .and_then(Value::as_str)
             == Some("initialize")
     }) {
+        stream.reset_deadline(deadline_from_timeout(deadlines.io_timeout));
         let _ = write_json_error(
             stream,
             400,
@@ -1493,35 +1577,56 @@ fn handle_mcp_post<W: Write, T: GuardTransport>(
     let mut responses = Vec::with_capacity(items.len());
     let mut initialized_ok = false;
 
-    {
-        let Ok(mut srv) = server.lock() else {
+    for item in &items {
+        // Abort before dispatching any late item once the request deadline has elapsed.
+        if Instant::now() >= deadlines.deadline {
+            stream.reset_deadline(deadline_from_timeout(deadlines.io_timeout));
             let _ = write_json_error(
                 stream,
-                500,
-                "Internal Server Error",
-                "MCP server lock poisoned",
+                408,
+                "Request Timeout",
+                "request deadline exceeded before dispatch",
             );
             return;
+        }
+        // Re-verify session existence before each item to close POST/DELETE races.
+        if let Some(sid) = req_sid {
+            if !lock_sessions(sessions).contains(sid) {
+                stream.reset_deadline(deadline_from_timeout(deadlines.io_timeout));
+                let _ = write_json_error(stream, 404, "Not Found", "unknown MCP session");
+                return;
+            }
+        }
+
+        let is_init = item.get("method").and_then(Value::as_str) == Some("initialize");
+        let requested_proto = item
+            .get("params")
+            .and_then(|p| p.get("protocolVersion"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let line = match serde_json::to_string(item) {
+            Ok(s) => s,
+            Err(e) => {
+                responses.push(json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32600, "message": format!("serialization error: {e}") }
+                }));
+                continue;
+            }
         };
-        for item in &items {
-            let is_init = item.get("method").and_then(Value::as_str) == Some("initialize");
-            let requested_proto = item
-                .get("params")
-                .and_then(|p| p.get("protocolVersion"))
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-            let line = match serde_json::to_string(item) {
-                Ok(s) => s,
-                Err(e) => {
-                    responses.push(json!({
-                        "jsonrpc": "2.0",
-                        "id": Value::Null,
-                        "error": { "code": -32600, "message": format!("serialization error: {e}") }
-                    }));
-                    continue;
-                }
-            };
-            if let Some(mut resp) = srv.handle_json_line(&line) {
+
+        // Hold server lock ONLY for fast in-memory JSON-RPC preparation, never across blocking IPC.
+        let prepared = {
+            let mut srv = server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            srv.prepare_json_line(&line)
+        };
+
+        match prepared {
+            PreparedJsonRpc::Notification => {}
+            PreparedJsonRpc::Immediate(mut resp) => {
                 if is_init && resp.get("error").is_none() {
                     if let Some(result_obj) = resp.get_mut("result").and_then(Value::as_object_mut)
                     {
@@ -1538,27 +1643,52 @@ fn handle_mcp_post<W: Write, T: GuardTransport>(
                 }
                 responses.push(resp);
             }
+            PreparedJsonRpc::GuardCall {
+                id,
+                request,
+                transport,
+            } => {
+                if Instant::now() >= deadlines.deadline {
+                    stream.reset_deadline(deadline_from_timeout(deadlines.io_timeout));
+                    let _ = write_json_error(
+                        stream,
+                        408,
+                        "Request Timeout",
+                        "request deadline exceeded before tool dispatch",
+                    );
+                    return;
+                }
+                if let Some(sid) = req_sid {
+                    if !lock_sessions(sessions).contains(sid) {
+                        stream.reset_deadline(deadline_from_timeout(deadlines.io_timeout));
+                        let _ = write_json_error(stream, 404, "Not Found", "unknown MCP session");
+                        return;
+                    }
+                }
+                let res = McpServer::<T>::dispatch_guard_call(&transport, request);
+                responses.push(McpServer::<T>::finish_guard_call(id, res));
+            }
         }
     }
 
+    // Re-check session after execution completes so a mid-flight DELETE /mcp never gets its
+    // revoked Mcp-Session-Id echoed back as active.
     let active_sid: Option<String> = if let Some(existing) = req_sid {
+        if !lock_sessions(sessions).contains(existing) {
+            stream.reset_deadline(deadline_from_timeout(deadlines.io_timeout));
+            let _ = write_json_error(stream, 404, "Not Found", "unknown MCP session");
+            return;
+        }
         Some(existing.to_string())
     } else if initialized_ok {
-        match sessions.lock() {
-            Ok(mut store) => Some(store.create()),
-            Err(_) => {
-                let _ = write_json_error(
-                    stream,
-                    500,
-                    "Internal Server Error",
-                    "session store lock poisoned",
-                );
-                return;
-            }
-        }
+        Some(lock_sessions(sessions).create())
     } else {
         None
     };
+
+    // Reset write deadline before sending response so legitimate long tool calls (> io_timeout)
+    // always have a fresh I/O window to flush the HTTP response cleanly.
+    stream.reset_deadline(deadline_from_timeout(deadlines.io_timeout));
 
     // Pure notifications (no response messages) return 202 Accepted with empty body per spec.
     if responses.is_empty() {
@@ -1606,5 +1736,53 @@ fn handle_mcp_post<W: Write, T: GuardTransport>(
             hdrs.push(("Mcp-Session-Id", sid.as_str()));
         }
         let _ = write_http_response(stream, 200, "OK", &hdrs, &body);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn i4_mcp_4_session_store_uses_lru_eviction_and_recovers_poisoned_mutex() {
+        let mut store = SessionStore::new();
+        let mut ids = Vec::with_capacity(MAX_HTTP_SESSIONS);
+        for _ in 0..MAX_HTTP_SESSIONS {
+            ids.push(store.create());
+        }
+
+        // Touch the oldest session (ids[0]) so it becomes MRU and must NOT be evicted next.
+        assert!(store.contains(&ids[0]));
+        let newest = store.create();
+
+        assert!(
+            store.contains(&ids[0]),
+            "recently accessed session must survive LRU eviction"
+        );
+        assert!(
+            !store.contains(&ids[1]),
+            "least-recently-used session must be evicted first"
+        );
+        assert!(store.contains(&newest));
+
+        // Poisoning the mutex must NOT permanently brick SessionStore access.
+        #[cfg(panic = "unwind")]
+        {
+            let shared = Arc::new(Mutex::new(store));
+            let shared_c = Arc::clone(&shared);
+            let _ = thread::spawn(move || {
+                let _guard = shared_c.lock().unwrap();
+                panic!("simulated session lock panic");
+            })
+            .join();
+            assert!(shared.is_poisoned());
+            assert!(lock_sessions(&shared).contains(&ids[0]));
+        }
+    }
+
+    #[test]
+    fn i5_f7_deadline_from_timeout_never_overflows_on_max_duration() {
+        let dl = deadline_from_timeout(Duration::MAX);
+        assert!(dl >= Instant::now());
     }
 }

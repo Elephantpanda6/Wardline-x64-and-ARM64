@@ -494,43 +494,6 @@ pub fn validate_response_encoding_headers(
     Ok(chunked_count == 1)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn record_cert_request_bytes(
-    budgets: Option<&BudgetStore>,
-    budget_key: &str,
-    host_max_bytes: Option<u64>,
-    global_max_bytes: Option<u64>,
-    cert_budgets: &[(String, u64)],
-    total_read: u64,
-    budget_tripped: bool,
-    live_cap: u64,
-) -> Result<(), EgressError> {
-    if let Some(b_store) = budgets {
-        let host_rec = b_store.record_received_bytes(budget_key, total_read, host_max_bytes);
-        let global_rec = if global_max_bytes.is_some() {
-            b_store.record_received_bytes(GLOBAL_BUDGET_KEY, total_read, global_max_bytes)
-        } else {
-            Ok(())
-        };
-        let mut cert_rec: Result<(), EgressError> = Ok(());
-        for (ckey, cmax) in cert_budgets {
-            let r = b_store.record_received_bytes(ckey, total_read, Some(*cmax));
-            if cert_rec.is_ok() && r.is_err() {
-                cert_rec = r;
-            }
-        }
-        if budget_tripped {
-            return Err(EgressError::ByteBudgetExceeded(live_cap));
-        }
-        host_rec?;
-        global_rec?;
-        cert_rec?;
-    } else if budget_tripped {
-        return Err(EgressError::ByteBudgetExceeded(live_cap));
-    }
-    Ok(())
-}
-
 fn scrub_bytes_bounded(
     scrubber: &mut StreamingScrubber,
     input: &[u8],
@@ -561,33 +524,24 @@ fn scrub_bytes_bounded(
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn read_and_scrub_buffered_response<F>(
+fn read_and_scrub_buffered_response(
     stream: &mut TransportStream,
     method: NetMethod,
     live_cap: u64,
     max_scrubbed_bytes: u64,
     deadline: Instant,
-    in_flight: &mut InFlightBudgetGuard<&BudgetStore>,
+    mut in_flight: InFlightBudgetGuard<&BudgetStore>,
     scrub_secrets: Vec<(String, SecretBytes)>,
-    mut record_bytes: F,
-) -> Result<EgressResponse, EgressError>
-where
-    F: FnMut(u64, bool) -> Result<(), EgressError>,
-{
-    let head = match read_response_head_streaming(stream, live_cap, deadline, in_flight) {
+) -> Result<EgressResponse, EgressError> {
+    let head = match read_response_head_streaming(stream, live_cap, deadline, &mut in_flight, None)
+    {
         Ok(h) => h,
         Err(HeadReadFailure::BudgetTripped { total_read }) => {
-            let rec_res = record_bytes(total_read, true);
-            in_flight.release_all();
-            rec_res?;
+            let _ = in_flight.commit_and_release(total_read);
             return Err(EgressError::ByteBudgetExceeded(live_cap));
         }
         Err(HeadReadFailure::Error { err, total_read }) => {
-            if total_read > 0 {
-                let _ = record_bytes(total_read, false);
-            }
-            in_flight.release_all();
+            let _ = in_flight.commit_and_release(total_read);
             return Err(err);
         }
     };
@@ -605,20 +559,14 @@ where
 
     if !expect_body {
         if !head.initial_body.is_empty() {
-            if total_read > 0 {
-                let _ = record_bytes(total_read, false);
-            }
-            in_flight.release_all();
+            let _ = in_flight.commit_and_release(total_read);
             return Err(EgressError::Transport(
                 "unexpected response body on bodyless HTTP response".into(),
             ));
         }
     } else {
         if head.content_length.is_some_and(|cl| body_wire_read > cl) {
-            if total_read > 0 {
-                let _ = record_bytes(total_read, false);
-            }
-            in_flight.release_all();
+            let _ = in_flight.commit_and_release(total_read);
             return Err(EgressError::Transport(
                 "unexpected trailing bytes after upstream Content-Length".into(),
             ));
@@ -632,10 +580,7 @@ where
                         decoded.zeroize();
                     }
                     Err(err) => {
-                        if total_read > 0 {
-                            let _ = record_bytes(total_read, false);
-                        }
-                        in_flight.release_all();
+                        let _ = in_flight.commit_and_release(total_read);
                         return Err(err);
                     }
                 }
@@ -657,10 +602,7 @@ where
         while need_more {
             if Instant::now() >= deadline {
                 chunk.zeroize();
-                if total_read > 0 {
-                    let _ = record_bytes(total_read, false);
-                }
-                in_flight.release_all();
+                let _ = in_flight.commit_and_release(total_read);
                 return Err(EgressError::Transport(
                     "upstream HTTP response timed out".into(),
                 ));
@@ -671,10 +613,7 @@ where
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) => {
                     chunk.zeroize();
-                    if total_read > 0 {
-                        let _ = record_bytes(total_read, false);
-                    }
-                    in_flight.release_all();
+                    let _ = in_flight.commit_and_release(total_read);
                     return Err(EgressError::Transport(e.to_string()));
                 }
             };
@@ -686,8 +625,7 @@ where
             body_wire_read = body_wire_read.saturating_add(n as u64);
             if head.content_length.is_some_and(|cl| body_wire_read > cl) {
                 chunk.zeroize();
-                let _ = record_bytes(total_read, false);
-                in_flight.release_all();
+                let _ = in_flight.commit_and_release(total_read);
                 return Err(EgressError::Transport(
                     "unexpected trailing bytes after upstream Content-Length".into(),
                 ));
@@ -701,10 +639,7 @@ where
                     }
                     Err(err) => {
                         chunk.zeroize();
-                        if total_read > 0 {
-                            let _ = record_bytes(total_read, false);
-                        }
-                        in_flight.release_all();
+                        let _ = in_flight.commit_and_release(total_read);
                         return Err(err);
                     }
                 }
@@ -726,8 +661,10 @@ where
         chunk.zeroize();
     }
 
-    let rec_res = record_bytes(total_read, budget_tripped);
-    in_flight.release_all();
+    let rec_res = in_flight.commit_and_release(total_read);
+    if budget_tripped {
+        return Err(EgressError::ByteBudgetExceeded(live_cap));
+    }
     rec_res?;
 
     if expect_body {
@@ -1094,10 +1031,13 @@ pub fn execute_egress_with_cert_budgets(
     // 3. DNS resolution & anti-SSRF IP pinning.
     let addrs = resolve_and_pin_addresses(&host, port, &policy.manifest.network)?;
 
-    // 4. Single atomic multi-bucket budget commit right before TCP dial.
-    if let Some(b_store) = budgets {
-        b_store.check_and_reserve_many(&budget_entries)?;
-    }
+    // 4. Single atomic multi-bucket budget commit right before TCP dial, capturing post-commit
+    // remaining byte allowances without redundant `remaining_bytes` redb opens.
+    let reserved_remaining = if let Some(b_store) = budgets {
+        Some(b_store.check_and_reserve_many_with_remaining(&budget_entries)?)
+    } else {
+        None
+    };
 
     let max_ms = policy
         .manifest
@@ -1173,17 +1113,9 @@ pub fn execute_egress_with_cert_budgets(
         let rem_cert = cap.saturating_sub(outgoing_bytes);
         live_cap = live_cap.min(rem_cert);
     }
-    if let Some(b_store) = budgets {
-        if let Some(rem) = b_store.remaining_bytes(&budget_key, host_max_bytes)? {
+    if let Some(remaining_list) = reserved_remaining {
+        for rem in remaining_list.into_iter().flatten() {
             live_cap = live_cap.min(rem);
-        }
-        if let Some(rem_g) = b_store.remaining_bytes(GLOBAL_BUDGET_KEY, global_max_bytes)? {
-            live_cap = live_cap.min(rem_g);
-        }
-        for (ckey, cmax) in cert_budgets {
-            if let Some(rem_c) = b_store.remaining_bytes(ckey, Some(*cmax))? {
-                live_cap = live_cap.min(rem_c);
-            }
         }
     } else {
         if let Some(hmax) = host_max_bytes {
@@ -1201,33 +1133,22 @@ pub fn execute_egress_with_cert_budgets(
     let mut budget_candidates: Vec<(&str, Option<u64>)> =
         Vec::with_capacity(2 + cert_budgets.len());
     budget_candidates.push((budget_key.as_str(), host_max_bytes));
-    budget_candidates.push((GLOBAL_BUDGET_KEY, global_max_bytes));
+    if global_max_bytes.is_some() {
+        budget_candidates.push((GLOBAL_BUDGET_KEY, global_max_bytes));
+    }
     for (ckey, cmax) in cert_budgets {
         budget_candidates.push((ckey.as_str(), Some(*cmax)));
     }
-    let mut in_flight = InFlightBudgetGuard::new(budgets, &budget_candidates);
+    let in_flight = InFlightBudgetGuard::new(budgets, &budget_candidates);
 
-    let record_bytes = |total_read: u64, budget_tripped: bool| {
-        record_cert_request_bytes(
-            budgets,
-            &budget_key,
-            host_max_bytes,
-            global_max_bytes,
-            cert_budgets,
-            total_read,
-            budget_tripped,
-            live_cap,
-        )
-    };
     read_and_scrub_buffered_response(
         &mut stream,
         req.method,
         live_cap,
         max_scrubbed_bytes,
         deadline,
-        &mut in_flight,
+        in_flight,
         scrub_pairs,
-        record_bytes,
     )
 }
 
@@ -1535,10 +1456,13 @@ impl EgressClient {
             self.allow_loopback_upstream_for_tests,
         )?;
 
-        // 4. Single atomic multi-bucket budget commit right before TCP dial.
-        if let Some(b_store) = self.budgets.as_deref() {
-            b_store.check_and_reserve_many(&budget_entries)?;
-        }
+        // 4. Single atomic multi-bucket budget commit right before TCP dial, capturing post-commit
+        // remaining byte allowances without redundant `remaining_bytes` redb opens.
+        let reserved_remaining = if let Some(b_store) = self.budgets.as_deref() {
+            Some(b_store.check_and_reserve_many_with_remaining(&budget_entries)?)
+        } else {
+            None
+        };
 
         let max_ms = self
             .policy
@@ -1613,12 +1537,9 @@ impl EgressClient {
             .map_err(|e| EgressError::Transport(e.to_string()))?;
 
         let mut live_cap = self.max_scrubbed_response_bytes();
-        if let Some(b_store) = self.budgets.as_deref() {
-            if let Some(rem) = b_store.remaining_bytes(&budget_key, host_max_bytes)? {
+        if let Some(remaining_list) = reserved_remaining {
+            for rem in remaining_list.into_iter().flatten() {
                 live_cap = live_cap.min(rem);
-            }
-            if let Some(rem_g) = b_store.remaining_bytes(GLOBAL_BUDGET_KEY, global_max_bytes)? {
-                live_cap = live_cap.min(rem_g);
             }
         } else {
             if let Some(hmax) = host_max_bytes {
@@ -1655,33 +1576,6 @@ impl EgressClient {
         }
     }
 
-    pub(crate) fn record_stream_bytes(
-        &self,
-        budget_key: &str,
-        host_max_bytes: Option<u64>,
-        global_max_bytes: Option<u64>,
-        total_read: u64,
-        budget_tripped: bool,
-        live_cap: u64,
-    ) -> Result<(), EgressError> {
-        if let Some(b_store) = self.budgets.as_deref() {
-            let host_rec = b_store.record_received_bytes(budget_key, total_read, host_max_bytes);
-            let global_rec = if global_max_bytes.is_some() {
-                b_store.record_received_bytes(GLOBAL_BUDGET_KEY, total_read, global_max_bytes)
-            } else {
-                Ok(())
-            };
-            if budget_tripped {
-                return Err(EgressError::ByteBudgetExceeded(live_cap));
-            }
-            host_rec?;
-            global_rec?;
-        } else if budget_tripped {
-            return Err(EgressError::ByteBudgetExceeded(live_cap));
-        }
-        Ok(())
-    }
-
     /// Executes a buffered HTTP/HTTPS request enforcing policy, DNS SSRF pinning, budgets,
     /// vault secret injection, and response secret scrubbing.
     pub fn execute(&self, req: &EgressRequest) -> Result<EgressResponse, EgressError> {
@@ -1695,33 +1589,21 @@ impl EgressClient {
             deadline,
             ..
         } = self.open_upstream(req, false)?;
-        let mut in_flight = InFlightBudgetGuard::new(
-            self.budgets(),
-            &[
-                (budget_key.as_str(), host_max_bytes),
-                (GLOBAL_BUDGET_KEY, global_max_bytes),
-            ],
-        );
+        let mut budget_candidates: Vec<(&str, Option<u64>)> = Vec::with_capacity(2);
+        budget_candidates.push((budget_key.as_str(), host_max_bytes));
+        if global_max_bytes.is_some() {
+            budget_candidates.push((GLOBAL_BUDGET_KEY, global_max_bytes));
+        }
+        let in_flight = InFlightBudgetGuard::new(self.budgets(), &budget_candidates);
         let max_scrubbed_bytes = self.max_scrubbed_response_bytes();
-        let record_bytes = |total_read: u64, budget_tripped: bool| {
-            self.record_stream_bytes(
-                &budget_key,
-                host_max_bytes,
-                global_max_bytes,
-                total_read,
-                budget_tripped,
-                live_cap,
-            )
-        };
         read_and_scrub_buffered_response(
             &mut stream,
             req.method,
             live_cap,
             max_scrubbed_bytes,
             deadline,
-            &mut in_flight,
+            in_flight,
             scrub_secrets,
-            record_bytes,
         )
     }
 }

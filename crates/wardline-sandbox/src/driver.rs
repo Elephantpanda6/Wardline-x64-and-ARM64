@@ -277,6 +277,9 @@ pub fn select_backend_for_tier_configured(
                 if let Some(cfg) = l2 {
                     b.image_dir = cfg.image_dir.clone();
                     b.image_pubkey = cfg.image_pubkey;
+                    if let Some(port) = cfg.vsock_port {
+                        b.vsock_port = port;
+                    }
                 }
                 b.honors(IsolationLevel::L2, caps)?;
                 Ok(Box::new(b))

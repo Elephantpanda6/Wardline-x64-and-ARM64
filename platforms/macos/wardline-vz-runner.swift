@@ -140,7 +140,26 @@ func emitJson(_ obj: [String: Any], toStderr: Bool) {
     }
 }
 
-func failClosed(code: String, message: String, extra: [String: Any] = [:]) -> Int32 {
+func writeResultFile(_ obj: [String: Any], path: String?) {
+    guard let rawPath = path, !rawPath.isEmpty, !rawPath.contains("\0") else {
+        return
+    }
+    guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+          var str = String(data: data, encoding: .utf8) else {
+        return
+    }
+    str.append("\n")
+    if let outData = str.data(using: .utf8) {
+        try? outData.write(to: URL(fileURLWithPath: rawPath), options: .atomic)
+    }
+}
+
+func failClosed(
+    code: String,
+    message: String,
+    extra: [String: Any] = [:],
+    resultFile: String? = nil
+) -> Int32 {
     var payload: [String: Any] = [
         "status": "error",
         "code": code,
@@ -150,6 +169,7 @@ func failClosed(code: String, message: String, extra: [String: Any] = [:]) -> In
     for (k, v) in extra {
         payload[k] = v
     }
+    writeResultFile(payload, path: resultFile)
     emitJson(payload, toStderr: true)
     return 1
 }
@@ -263,6 +283,16 @@ func validateRegularNonSymlinkFile(_ path: String, label: String) -> (path: Stri
 
 #if canImport(Darwin)
 func configureVsockFd(_ fd: Int32, timeoutMs: UInt64) -> Bool {
+    let flags = Darwin.fcntl(fd, F_GETFL)
+    if flags < 0 {
+        return false
+    }
+    if (flags & O_NONBLOCK) != 0 {
+        if Darwin.fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) != 0 {
+            return false
+        }
+    }
+
     var noSigPipe: Int32 = 1
     let sigRc = withUnsafePointer(to: &noSigPipe) { ptr in
         Darwin.setsockopt(
@@ -277,11 +307,16 @@ func configureVsockFd(_ fd: Int32, timeoutMs: UInt64) -> Bool {
         return false
     }
     let clampedMs = max(100, min(timeoutMs, 3_600_000))
-    var tv = timeval(
+    let rcvTimeoutMs = clampedMs + 2500
+    var rcvTv = timeval(
+        tv_sec: Int(rcvTimeoutMs / 1000),
+        tv_usec: Int32((rcvTimeoutMs % 1000) * 1000)
+    )
+    var sndTv = timeval(
         tv_sec: Int(clampedMs / 1000),
         tv_usec: Int32((clampedMs % 1000) * 1000)
     )
-    let rcvRc = withUnsafePointer(to: &tv) { ptr in
+    let rcvRc = withUnsafePointer(to: &rcvTv) { ptr in
         Darwin.setsockopt(
             fd,
             SOL_SOCKET,
@@ -290,7 +325,7 @@ func configureVsockFd(_ fd: Int32, timeoutMs: UInt64) -> Bool {
             socklen_t(MemoryLayout<timeval>.size)
         )
     }
-    let sndRc = withUnsafePointer(to: &tv) { ptr in
+    let sndRc = withUnsafePointer(to: &sndTv) { ptr in
         Darwin.setsockopt(
             fd,
             SOL_SOCKET,
@@ -413,16 +448,23 @@ func handleCheck() -> Int32 {
     return 0
 }
 
-func runVzSpec(specJson: String, execCmd: String, execArgs: [String], timeoutMs: UInt64) -> Int32 {
+func runVzSpec(
+    specJson: String,
+    execCmd: String,
+    execArgs: [String],
+    envPairs: [[String]],
+    timeoutMs: UInt64,
+    resultFile: String?
+) -> Int32 {
     guard let data = specJson.data(using: .utf8) else {
-        return failClosed(code: "invalid_json", message: "vz-spec-json is not valid UTF-8")
+        return failClosed(code: "invalid_json", message: "vz-spec-json is not valid UTF-8", resultFile: resultFile)
     }
     guard let rawObj = try? JSONSerialization.jsonObject(with: data, options: []),
           rawObj is [String: Any] else {
-        return failClosed(code: "invalid_json", message: "vz-spec-json must be a JSON object")
+        return failClosed(code: "invalid_json", message: "vz-spec-json must be a JSON object", resultFile: resultFile)
     }
     if let netErr = validateZeroNetworkInJsonObject(rawObj) {
-        return failClosed(code: "network_forbidden", message: netErr)
+        return failClosed(code: "network_forbidden", message: netErr, resultFile: resultFile)
     }
 
     let spec: VzVmSpec
@@ -431,18 +473,57 @@ func runVzSpec(specJson: String, execCmd: String, execArgs: [String], timeoutMs:
     } catch {
         return failClosed(
             code: "invalid_spec",
-            message: "failed decoding VzVmSpec JSON: \(error.localizedDescription)"
+            message: "failed decoding VzVmSpec JSON: \(error.localizedDescription)",
+            resultFile: resultFile
         )
     }
 
     let kernelCheck = validateRegularNonSymlinkFile(spec.bootLoader.kernelPath, label: "kernel")
     guard let trimmedKernelPath = kernelCheck.path else {
-        return failClosed(code: "invalid_kernel", message: kernelCheck.error ?? "invalid kernel path")
+        return failClosed(
+            code: "invalid_kernel",
+            message: kernelCheck.error ?? "invalid kernel path",
+            resultFile: resultFile
+        )
     }
-    let rawRootfsPath = spec.bootLoader.rootfsPath ?? spec.bootLoader.initialRamdiskPath ?? ""
-    let rootfsCheck = validateRegularNonSymlinkFile(rawRootfsPath, label: "rootfs")
-    guard let trimmedRootfsPath = rootfsCheck.path else {
-        return failClosed(code: "invalid_rootfs", message: rootfsCheck.error ?? "invalid rootfs path")
+
+    let explicitRootfs = spec.bootLoader.rootfsPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let explicitInitrd = spec.bootLoader.initialRamdiskPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let trimmedRootfsPath: String
+    var trimmedInitrdPath: String? = nil
+
+    if !explicitRootfs.isEmpty {
+        let rootfsCheck = validateRegularNonSymlinkFile(explicitRootfs, label: "rootfs")
+        guard let checkedRootfs = rootfsCheck.path else {
+            return failClosed(
+                code: "invalid_rootfs",
+                message: rootfsCheck.error ?? "invalid rootfs path",
+                resultFile: resultFile
+            )
+        }
+        trimmedRootfsPath = checkedRootfs
+        if !explicitInitrd.isEmpty {
+            let initrdCheck = validateRegularNonSymlinkFile(explicitInitrd, label: "initial_ramdisk")
+            guard let checkedInitrd = initrdCheck.path else {
+                return failClosed(
+                    code: "invalid_initrd",
+                    message: initrdCheck.error ?? "invalid initial_ramdisk path",
+                    resultFile: resultFile
+                )
+            }
+            trimmedInitrdPath = checkedInitrd
+        }
+    } else {
+        // Legacy compatibility: callers passing only initial_ramdisk_path use it as read-only rootfs.
+        let rootfsCheck = validateRegularNonSymlinkFile(explicitInitrd, label: "rootfs")
+        guard let checkedRootfs = rootfsCheck.path else {
+            return failClosed(
+                code: "invalid_rootfs",
+                message: rootfsCheck.error ?? "invalid rootfs path",
+                resultFile: resultFile
+            )
+        }
+        trimmedRootfsPath = checkedRootfs
     }
 
     #if canImport(Virtualization)
@@ -450,7 +531,8 @@ func runVzSpec(specJson: String, execCmd: String, execArgs: [String], timeoutMs:
         guard VZVirtualMachine.isSupported else {
             return failClosed(
                 code: "vz_unsupported",
-                message: "Virtualization.framework reports VZVirtualMachine.isSupported == false on this host"
+                message: "Virtualization.framework reports VZVirtualMachine.isSupported == false on this host",
+                resultFile: resultFile
             )
         }
 
@@ -467,6 +549,9 @@ func runVzSpec(specJson: String, execCmd: String, execArgs: [String], timeoutMs:
 
         let kernelURL = URL(fileURLWithPath: trimmedKernelPath)
         let bootLoader = VZLinuxBootLoader(kernelURL: kernelURL)
+        if let initrdPath = trimmedInitrdPath {
+            bootLoader.initialRamdiskURL = URL(fileURLWithPath: initrdPath)
+        }
         bootLoader.commandLine = spec.bootLoader.commandLine ?? "console=hvc0 root=/dev/vda ro init=/init"
         config.bootLoader = bootLoader
 
@@ -481,9 +566,33 @@ func runVzSpec(specJson: String, execCmd: String, execArgs: [String], timeoutMs:
         } catch {
             return failClosed(
                 code: "storage_attach_failed",
-                message: "failed attaching read-only rootfs block device: \(error.localizedDescription)"
+                message: "failed attaching read-only rootfs block device: \(error.localizedDescription)",
+                resultFile: resultFile
             )
         }
+
+        // Attach virtio-rng entropy device so Linux 5.10+ CRNG getrandom() does not stall on boot.
+        config.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
+
+        // Attach virtio-console serial port backed by /dev/null so console=hvc0 has a live console device.
+        guard let devNullRd = FileHandle(forReadingAtPath: "/dev/null"),
+              let devNullWr = FileHandle(forWritingAtPath: "/dev/null") else {
+            return failClosed(
+                code: "serial_attach_failed",
+                message: "failed opening /dev/null for virtio console serial port attachment",
+                resultFile: resultFile
+            )
+        }
+        defer {
+            try? devNullRd.close()
+            try? devNullWr.close()
+        }
+        let serialPort = VZVirtioConsoleDeviceSerialPortConfiguration()
+        serialPort.attachment = VZFileHandleSerialPortAttachment(
+            fileHandleForReading: devNullRd,
+            fileHandleForWriting: devNullWr
+        )
+        config.serialPorts = [serialPort]
 
         // Strict vsock-only IPC and explicitly ZERO network devices.
         config.socketDevices = [VZVirtioSocketDeviceConfiguration()]
@@ -500,7 +609,8 @@ func runVzSpec(specJson: String, execCmd: String, execArgs: [String], timeoutMs:
                     "error_domain": nsErr.domain,
                     "error_code": nsErr.code,
                     "entitlement_required": "com.apple.security.virtualization",
-                ]
+                ],
+                resultFile: resultFile
             )
         }
 
@@ -522,7 +632,8 @@ func runVzSpec(specJson: String, execCmd: String, execArgs: [String], timeoutMs:
             return failClosed(
                 code: "vz_start_timeout",
                 message: "Virtualization.framework VM start timed out after 10s",
-                extra: ["entitlement_required": "com.apple.security.virtualization"]
+                extra: ["entitlement_required": "com.apple.security.virtualization"],
+                resultFile: resultFile
             )
         }
 
@@ -535,7 +646,8 @@ func runVzSpec(specJson: String, execCmd: String, execArgs: [String], timeoutMs:
                     "error_domain": nsErr.domain,
                     "error_code": nsErr.code,
                     "entitlement_required": "com.apple.security.virtualization",
-                ]
+                ],
+                resultFile: resultFile
             )
         }
 
@@ -592,7 +704,8 @@ func runVzSpec(specJson: String, execCmd: String, execArgs: [String], timeoutMs:
         guard let connection = maybeConnection else {
             return failClosed(
                 code: "vsock_connect_failed",
-                message: "guest agent vsock port \(vsockPort) unreachable: \(lastConnErr)"
+                message: "guest agent vsock port \(vsockPort) unreachable: \(lastConnErr)",
+                resultFile: resultFile
             )
         }
         // Close vsock connection BEFORE the earlier defer stops the VM.
@@ -604,38 +717,59 @@ func runVzSpec(specJson: String, execCmd: String, execArgs: [String], timeoutMs:
 
         #if canImport(Darwin)
         return withExtendedLifetime(connection) { () -> Int32 in
-            let fd = connection.fileDescriptor
+            // Enforce strict Virtualization.framework queue affinity when reading fileDescriptor.
+            let fd: Int32 = vmQueue.sync {
+                connection.fileDescriptor
+            }
             guard fd >= 0 else {
                 return failClosed(
                     code: "vsock_invalid_fd",
-                    message: "VZVirtioSocketConnection returned invalid file descriptor (\(fd))"
+                    message: "VZVirtioSocketConnection returned invalid file descriptor (\(fd))",
+                    resultFile: resultFile
                 )
             }
             guard configureVsockFd(fd, timeoutMs: timeoutMs) else {
                 return failClosed(
                     code: "vsock_sockopt_failed",
-                    message: "failed configuring SO_NOSIGPIPE/SO_RCVTIMEO/SO_SNDTIMEO on vsock fd"
+                    message: "failed configuring blocking mode and SO_NOSIGPIPE/SO_RCVTIMEO/SO_SNDTIMEO on vsock fd",
+                    resultFile: resultFile
                 )
             }
+            let maxFrameBytes = 4 * 1024 * 1024
             let guestTimeoutMs = UInt32(min(timeoutMs, UInt64(UInt32.max)))
             let reqObj: [String: Any] = [
                 "op": "exec",
                 "executable": execCmd,
                 "args": execArgs,
-                "working_dir": ".",
-                "env": [[String]](),
+                "working_dir": NSNull(),
+                "env": envPairs,
                 "timeout_ms": guestTimeoutMs,
             ]
             guard let reqPayload = try? JSONSerialization.data(withJSONObject: reqObj, options: []) else {
-                return failClosed(code: "encode_failed", message: "failed encoding guest exec request")
+                return failClosed(code: "encode_failed", message: "failed encoding guest exec request", resultFile: resultFile)
+            }
+            guard reqPayload.count > 0 && reqPayload.count <= maxFrameBytes else {
+                return failClosed(
+                    code: "request_too_large",
+                    message: "guest exec request frame size \(reqPayload.count) exceeds 4 MiB limit",
+                    resultFile: resultFile
+                )
             }
             var lenLE = UInt32(reqPayload.count).littleEndian
             let header = withUnsafeBytes(of: &lenLE) { Data($0) }
             guard writeAllFd(fd, data: header), writeAllFd(fd, data: reqPayload) else {
-                return failClosed(code: "vsock_write_failed", message: "failed sending guest exec request over vsock")
+                return failClosed(
+                    code: "vsock_write_failed",
+                    message: "failed sending guest exec request over vsock",
+                    resultFile: resultFile
+                )
             }
             guard let respHdr = readExactFd(fd, count: 4) else {
-                return failClosed(code: "vsock_read_failed", message: "failed reading guest response frame header")
+                return failClosed(
+                    code: "vsock_read_failed",
+                    message: "failed reading guest response frame header",
+                    resultFile: resultFile
+                )
             }
             let respLen = Int(
                 UInt32(respHdr[0])
@@ -643,26 +777,95 @@ func runVzSpec(specJson: String, execCmd: String, execArgs: [String], timeoutMs:
                     | (UInt32(respHdr[2]) << 16)
                     | (UInt32(respHdr[3]) << 24)
             )
-            guard respLen > 0, respLen <= 4 * 1024 * 1024,
+            guard respLen > 0, respLen <= maxFrameBytes,
                   let respBody = readExactFd(fd, count: respLen),
                   let respObj = try? JSONSerialization.jsonObject(with: respBody, options: []) as? [String: Any] else {
-                return failClosed(code: "vsock_protocol_error", message: "invalid guest response frame (len=\(respLen))")
+                return failClosed(
+                    code: "vsock_protocol_error",
+                    message: "invalid guest response frame (len=\(respLen))",
+                    resultFile: resultFile
+                )
             }
             guard let status = respObj["status"] as? String, status == "exec_result" else {
                 let msg = respObj["message"] as? String ?? "guest agent returned non-exec_result"
-                return failClosed(code: "guest_exec_error", message: msg)
+                return failClosed(code: "guest_exec_error", message: msg, resultFile: resultFile)
             }
-            if let outB64 = respObj["stdout_b64"] as? String, let outBytes = Data(base64Encoded: outB64) {
-                writeStdoutData(outBytes)
+
+            var decodedStdout = Data()
+            if let rawOut = respObj["stdout_b64"] {
+                guard let outB64 = rawOut as? String else {
+                    return failClosed(
+                        code: "invalid_guest_base64",
+                        message: "guest agent returned non-string stdout_b64",
+                        resultFile: resultFile
+                    )
+                }
+                if !outB64.isEmpty {
+                    guard let outBytes = Data(base64Encoded: outB64) else {
+                        return failClosed(
+                            code: "invalid_guest_base64",
+                            message: "guest agent returned invalid base64 in stdout_b64",
+                            resultFile: resultFile
+                        )
+                    }
+                    decodedStdout = outBytes
+                }
             }
-            if let errB64 = respObj["stderr_b64"] as? String, let errBytes = Data(base64Encoded: errB64) {
-                writeStderrData(errBytes)
+
+            var decodedStderr = Data()
+            if let rawErr = respObj["stderr_b64"] {
+                guard let errB64 = rawErr as? String else {
+                    return failClosed(
+                        code: "invalid_guest_base64",
+                        message: "guest agent returned non-string stderr_b64",
+                        resultFile: resultFile
+                    )
+                }
+                if !errB64.isEmpty {
+                    guard let errBytes = Data(base64Encoded: errB64) else {
+                        return failClosed(
+                            code: "invalid_guest_base64",
+                            message: "guest agent returned invalid base64 in stderr_b64",
+                            resultFile: resultFile
+                        )
+                    }
+                    decodedStderr = errBytes
+                }
             }
-            if (respObj["timed_out"] as? Bool) == true {
+
+            if !decodedStdout.isEmpty {
+                writeStdoutData(decodedStdout)
+            }
+            if !decodedStderr.isEmpty {
+                writeStderrData(decodedStderr)
+            }
+
+            let timedOut = (respObj["timed_out"] as? Bool) ?? false
+            let stdoutTruncated = (respObj["stdout_truncated"] as? Bool) ?? false
+            let stderrTruncated = (respObj["stderr_truncated"] as? Bool) ?? false
+            let rawExitCode = (respObj["exit_code"] as? Int) ?? (timedOut ? 124 : 1)
+            let resultExitCode: UInt32
+            if timedOut {
+                resultExitCode = 124
+            } else if rawExitCode >= 0 {
+                resultExitCode = UInt32(clamping: rawExitCode)
+            } else {
+                let masked = rawExitCode & 0xFF
+                resultExitCode = UInt32(masked == 0 ? 1 : masked)
+            }
+
+            writeResultFile([
+                "status": "ok",
+                "exit_code": resultExitCode,
+                "timed_out": timedOut,
+                "stdout_truncated": stdoutTruncated,
+                "stderr_truncated": stderrTruncated,
+            ], path: resultFile)
+
+            if timedOut {
                 writeStderr("wardline-vz-runner: guest command timed out after \(guestTimeoutMs)ms\n")
                 return 124
             }
-            let rawExitCode = (respObj["exit_code"] as? Int) ?? 1
             if rawExitCode == 0 {
                 return 0
             }
@@ -670,14 +873,19 @@ func runVzSpec(specJson: String, execCmd: String, execArgs: [String], timeoutMs:
             return Int32(masked == 0 ? 1 : masked)
         }
         #else
-        return failClosed(code: "darwin_unavailable", message: "Darwin vsock file descriptor I/O unavailable")
+        return failClosed(
+            code: "darwin_unavailable",
+            message: "Darwin vsock file descriptor I/O unavailable",
+            resultFile: resultFile
+        )
         #endif
     }
     #endif
 
     return failClosed(
         code: "vz_unavailable",
-        message: "Virtualization.framework requires macOS 12.0+ with Apple Hypervisor support"
+        message: "Virtualization.framework requires macOS 12.0+ with Apple Hypervisor support",
+        resultFile: resultFile
     )
 }
 
@@ -691,7 +899,19 @@ func runMain() -> Int32 {
     var specJson: String? = nil
     var execCmd: String? = nil
     var execArgs: [String] = []
+    var envPairs: [[String]] = []
     var timeoutMs: UInt64 = 15_000
+    var resultFile: String? = nil
+
+    // Pre-scan for --result-file so argument validation errors also report out-of-band.
+    var scanIdx = 1
+    while scanIdx + 1 < args.count {
+        if args[scanIdx] == "--result-file" {
+            resultFile = args[scanIdx + 1]
+            break
+        }
+        scanIdx += 1
+    }
 
     var idx = 1
     while idx < args.count {
@@ -702,40 +922,57 @@ func runMain() -> Int32 {
             idx += 1
         case "--vz-spec-json":
             guard idx + 1 < args.count else {
-                return failClosed(code: "invalid_args", message: "--vz-spec-json requires a JSON argument")
+                return failClosed(code: "invalid_args", message: "--vz-spec-json requires a JSON argument", resultFile: resultFile)
             }
             specJson = args[idx + 1]
             idx += 2
         case "--exec":
             guard idx + 1 < args.count else {
-                return failClosed(code: "invalid_args", message: "--exec requires a command argument")
+                return failClosed(code: "invalid_args", message: "--exec requires a command argument", resultFile: resultFile)
             }
             execCmd = args[idx + 1]
             idx += 2
         case "--args-json":
             guard idx + 1 < args.count else {
-                return failClosed(code: "invalid_args", message: "--args-json requires a JSON array argument")
+                return failClosed(code: "invalid_args", message: "--args-json requires a JSON array argument", resultFile: resultFile)
             }
             guard let argsData = args[idx + 1].data(using: .utf8),
                   let parsedArgs = try? JSONDecoder().decode([String].self, from: argsData) else {
-                return failClosed(code: "invalid_args", message: "--args-json must be a valid JSON array of strings")
+                return failClosed(code: "invalid_args", message: "--args-json must be a valid JSON array of strings", resultFile: resultFile)
             }
             execArgs = parsedArgs
             idx += 2
+        case "--env-json":
+            guard idx + 1 < args.count else {
+                return failClosed(code: "invalid_args", message: "--env-json requires a JSON array argument", resultFile: resultFile)
+            }
+            guard let envData = args[idx + 1].data(using: .utf8),
+                  let parsedEnv = try? JSONDecoder().decode([[String]].self, from: envData),
+                  parsedEnv.allSatisfy({ $0.count == 2 }) else {
+                return failClosed(code: "invalid_args", message: "--env-json must be a valid JSON array of [key, value] string pairs", resultFile: resultFile)
+            }
+            envPairs = parsedEnv
+            idx += 2
         case "--timeout-ms":
             guard idx + 1 < args.count else {
-                return failClosed(code: "invalid_args", message: "--timeout-ms requires a millisecond integer argument")
+                return failClosed(code: "invalid_args", message: "--timeout-ms requires a millisecond integer argument", resultFile: resultFile)
             }
             guard let parsedMs = UInt64(args[idx + 1]), parsedMs > 0 else {
-                return failClosed(code: "invalid_args", message: "--timeout-ms must be a positive unsigned integer")
+                return failClosed(code: "invalid_args", message: "--timeout-ms must be a positive unsigned integer", resultFile: resultFile)
             }
             timeoutMs = parsedMs
             idx += 2
+        case "--result-file":
+            guard idx + 1 < args.count else {
+                return failClosed(code: "invalid_args", message: "--result-file requires a path argument", resultFile: resultFile)
+            }
+            resultFile = args[idx + 1]
+            idx += 2
         case "--help", "-h":
-            writeStdout("Usage: wardline-vz-runner [--check | --vz-spec-json <json> --exec <cmd> [--args-json <json-array>] [--timeout-ms <ms>]]\n")
+            writeStdout("Usage: wardline-vz-runner [--check | --vz-spec-json <json> --exec <cmd> [--args-json <json-array>] [--env-json <json-pairs>] [--timeout-ms <ms>] [--result-file <path>]]\n")
             return 0
         default:
-            return failClosed(code: "invalid_args", message: "unrecognized argument '\(arg)'")
+            return failClosed(code: "invalid_args", message: "unrecognized argument '\(arg)'", resultFile: resultFile)
         }
     }
 
@@ -743,12 +980,19 @@ func runMain() -> Int32 {
         return handleCheck()
     }
     guard let spec = specJson, !spec.isEmpty else {
-        return failClosed(code: "invalid_args", message: "missing required --vz-spec-json argument")
+        return failClosed(code: "invalid_args", message: "missing required --vz-spec-json argument", resultFile: resultFile)
     }
     guard let cmd = execCmd, !cmd.isEmpty else {
-        return failClosed(code: "invalid_args", message: "missing required --exec argument")
+        return failClosed(code: "invalid_args", message: "missing required --exec argument", resultFile: resultFile)
     }
-    return runVzSpec(specJson: spec, execCmd: cmd, execArgs: execArgs, timeoutMs: timeoutMs)
+    return runVzSpec(
+        specJson: spec,
+        execCmd: cmd,
+        execArgs: execArgs,
+        envPairs: envPairs,
+        timeoutMs: timeoutMs,
+        resultFile: resultFile
+    )
 }
 
 exit(runMain())

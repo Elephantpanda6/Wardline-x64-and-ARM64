@@ -157,19 +157,18 @@ fn monotonicMs() u64 {
     return sec *| 1000 +| (nsec / 1_000_000);
 }
 
-var macos_fork_mutex: std.atomic.Mutex = .unlocked;
+var macos_fork_mutex: if (builtin.os.tag == .macos) c.pthread_mutex_t else void =
+    if (builtin.os.tag == .macos) c.PTHREAD_MUTEX_INITIALIZER else {};
 
 fn lockMacosFork() void {
     if (comptime builtin.os.tag == .macos) {
-        while (!macos_fork_mutex.tryLock()) {
-            std.atomic.spinLoopHint();
-        }
+        _ = c.pthread_mutex_lock(&macos_fork_mutex);
     }
 }
 
 fn unlockMacosFork() void {
     if (comptime builtin.os.tag == .macos) {
-        macos_fork_mutex.unlock();
+        _ = c.pthread_mutex_unlock(&macos_fork_mutex);
     }
 }
 

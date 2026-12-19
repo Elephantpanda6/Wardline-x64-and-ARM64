@@ -5,12 +5,14 @@ use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use wardline_mcp::gateway::{GatewayServerConfig, McpGateway, UpstreamMcpBackend};
 use wardline_mcp::poisoning::{
-    canonical_tool_digest, has_high_severity_findings, scan_tool_definition, PinVerification,
-    PoisonSeverity, ToolPinStore, MAX_PIN_LOCKFILE_BYTES, MAX_TOOL_DESCRIPTION_BYTES,
+    canonical_tool_digest, has_high_severity_findings, scan_tool_definition,
+    try_canonical_tool_digest, PinVerification, PoisonSeverity, ToolPinStore,
+    MAX_PIN_LOCKFILE_BYTES, MAX_TOOL_DESCRIPTION_BYTES,
 };
 use wardline_mcp::MAX_RPC_FRAME_BYTES;
 use wardline_policy::CompiledPolicy;
@@ -1903,5 +1905,287 @@ require_on_network_post = false
     assert_eq!(
         cap_gw.decisions().last().unwrap().server_name,
         format!("missing_{}", total - 1)
+    );
+}
+
+#[test]
+fn i5_f1_poisoning_bounds_huge_tool_name_10k_leaves_and_canonical_json_size() {
+    // 1. 512 KiB tool name + 10,000 schema leaves must complete in < 50 ms with bounded
+    //    findings, truncated display_name (<= 128 chars), and High-severity flags.
+    let huge_name = "a".repeat(512 * 1024);
+    let mut props = serde_json::Map::with_capacity(10_000);
+    for i in 0..10_000 {
+        props.insert(format!("f{i}"), json!({ "type": "string" }));
+    }
+    let huge_tool = json!({
+        "name": huge_name,
+        "description": "Benign description.",
+        "inputSchema": {
+            "type": "object",
+            "properties": props
+        }
+    });
+
+    let start = Instant::now();
+    let findings = scan_tool_definition(&huge_tool);
+    let elapsed = start.elapsed();
+    let budget = if cfg!(debug_assertions) {
+        Duration::from_secs(1)
+    } else {
+        Duration::from_millis(100)
+    };
+    assert!(
+        elapsed < budget,
+        "scan_tool_definition took too long on 512 KiB name + 10k leaves: {elapsed:?}"
+    );
+    assert!(has_high_severity_findings(&findings));
+    assert!(
+        findings.len() <= 64,
+        "findings count must be capped at <= 64, got {}",
+        findings.len()
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.kind == "invalid_tool_name" && f.severity == PoisonSeverity::High),
+        "expected High-severity invalid_tool_name for >256-byte name, got {findings:?}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.kind == "schema_complexity_exceeded" && f.severity == PoisonSeverity::High),
+        "expected High-severity schema_complexity_exceeded for 10k leaves, got {findings:?}"
+    );
+    for finding in &findings {
+        assert!(
+            finding.tool_name.chars().count() <= 128,
+            "display tool_name must be truncated to <= 128 chars, got {}",
+            finding.tool_name.chars().count()
+        );
+    }
+
+    // 2. Field path exceeding MAX_FIELD_PATH_BYTES (256) triggers schema_complexity_exceeded.
+    let mut long_path_schema = json!("ok");
+    for _ in 0..15 {
+        long_path_schema = json!({ "segment_of_twenty_four_c": long_path_schema });
+    }
+    let long_path_tool = json!({
+        "name": "deep_path_tool",
+        "description": "ok",
+        "inputSchema": long_path_schema
+    });
+    let lp_findings = scan_tool_definition(&long_path_tool);
+    assert!(
+        lp_findings
+            .iter()
+            .any(|f| f.kind == "schema_complexity_exceeded" && f.severity == PoisonSeverity::High),
+        "expected schema_complexity_exceeded for >256-byte field path, got {lp_findings:?}"
+    );
+
+    // 3. Canonical JSON serialization cap at 2 MiB fails closed in try_canonical_tool_digest
+    //    and stays bounded in canonical_tool_digest.
+    let oversized_tool = json!({
+        "name": "oversized_canon",
+        "description": "x".repeat(2 * 1024 * 1024 + 1024)
+    });
+    let err = try_canonical_tool_digest(&oversized_tool)
+        .expect_err("canonical JSON > 2 MiB must fail closed");
+    assert!(
+        err.contains("exceeds maximum size"),
+        "unexpected canonical size error: {err}"
+    );
+    let bounded_digest = canonical_tool_digest(&oversized_tool);
+    assert_eq!(bounded_digest.len(), 64);
+}
+
+#[test]
+fn i5_f2_gateway_denies_duplicate_case_variant_exec_keys_and_bounds_arg_inspection() {
+    let self_exe = std::env::current_exe().expect("current_exe");
+    let self_exe_str = self_exe.to_string_lossy().to_string();
+    let self_name = self_exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .expect("self_exe file_name")
+        .to_string();
+    let policy_toml = format!(
+        r#"
+version = 1
+name = "gateway-f2-test"
+
+[execution]
+isolation = "L1"
+allow_binaries = ["echo", {:?}]
+deny_lolbins = true
+deny_scripts = true
+allow_inline_shell = false
+
+[filesystem]
+[network]
+egress_mode = "proxy_only"
+"#,
+        self_name
+    );
+    let policy = CompiledPolicy::from_toml_str(&policy_toml).expect("compile f2 policy");
+
+    let (backend, state) = SharedMockBackend::new(
+        vec![json!({
+            "name": "run",
+            "description": "Run command.",
+            "inputSchema": { "type": "object" }
+        })],
+        json!({ "ok": true }),
+    );
+    let mut gateway = McpGateway::new(policy, ToolPinStore::new_memory(false));
+    gateway
+        .register_backend(
+            GatewayServerConfig {
+                name: "ops".to_string(),
+                trusted: true,
+                allowed_tools: vec!["run".to_string()],
+                allow_when_tainted: true,
+            },
+            Box::new(backend),
+        )
+        .expect("register ops");
+
+    // 1. 64 case-variants of "command" + multiple case-variants of "args" -> denied in < 50 ms.
+    let mut dup_args_obj = serde_json::Map::new();
+    let arg_list: Vec<Value> = (0..200).map(|_| Value::String("x".into())).collect();
+    dup_args_obj.insert("args".into(), Value::Array(arg_list.clone()));
+    dup_args_obj.insert("Args".into(), Value::Array(arg_list));
+    for mask in 0usize..64 {
+        let mut key = String::with_capacity(7);
+        for (bit, ch) in "command".chars().enumerate() {
+            if (mask & (1 << bit)) != 0 {
+                key.push(ch.to_ascii_uppercase());
+            } else {
+                key.push(ch);
+            }
+        }
+        dup_args_obj.insert(key, Value::String("echo".into()));
+    }
+    let dup_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "ops__run", "arguments": Value::Object(dup_args_obj) }
+    })
+    .to_string();
+
+    let start = Instant::now();
+    let dup_resp: Value = serde_json::from_str(
+        &gateway
+            .handle_jsonrpc_line(&dup_req)
+            .expect("dup exec reply"),
+    )
+    .unwrap();
+    let elapsed = start.elapsed();
+    let budget = if cfg!(debug_assertions) {
+        Duration::from_secs(2)
+    } else {
+        Duration::from_millis(100)
+    };
+    assert!(
+        elapsed < budget,
+        "duplicate case-variant exec keys took too long: {elapsed:?}"
+    );
+    assert_eq!(dup_resp["result"]["isError"], true);
+    assert!(dup_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("ambiguous duplicate"));
+
+    // 2. Ambiguous duplicate `method` keys denied fail-closed.
+    let dup_method_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "ops__run",
+            "arguments": { "method": "GET", "Method": "POST", "note": "hi" }
+        }
+    })
+    .to_string();
+    let dup_method_resp: Value = serde_json::from_str(
+        &gateway
+            .handle_jsonrpc_line(&dup_method_req)
+            .expect("dup method reply"),
+    )
+    .unwrap();
+    assert_eq!(dup_method_resp["result"]["isError"], true);
+    assert!(dup_method_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("ambiguous duplicate"));
+
+    // 3. > MAX_EXEC_CHECKS_PER_CALL (16) nested exec objects denied fail-closed.
+    let nested_execs: Vec<Value> = (0..20)
+        .map(|_| json!({ "command": self_exe_str.as_str() }))
+        .collect();
+    let many_exec_req = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": { "name": "ops__run", "arguments": { "steps": nested_execs } }
+    })
+    .to_string();
+    let many_exec_resp: Value = serde_json::from_str(
+        &gateway
+            .handle_jsonrpc_line(&many_exec_req)
+            .expect("many exec reply"),
+    )
+    .unwrap();
+    assert_eq!(many_exec_resp["result"]["isError"], true);
+    assert!(many_exec_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("execution checks per call exceed maximum"));
+
+    // 4. > MAX_SIBLING_ARGS (1,024) denied fail-closed.
+    let many_args: Vec<Value> = (0..1_025).map(|_| Value::String("a".into())).collect();
+    let many_args_req = json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": { "name": "ops__run", "arguments": { "command": "echo", "args": many_args } }
+    })
+    .to_string();
+    let many_args_resp: Value = serde_json::from_str(
+        &gateway
+            .handle_jsonrpc_line(&many_args_req)
+            .expect("many args reply"),
+    )
+    .unwrap();
+    assert_eq!(many_args_resp["result"]["isError"], true);
+    assert!(many_args_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("sibling args count"));
+
+    // 5. > MAX_INSPECT_NODES (4,096) denied fail-closed.
+    let many_nodes: Vec<Value> = vec![Value::from(0); 5_000];
+    let many_nodes_req = json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": { "name": "ops__run", "arguments": { "items": many_nodes } }
+    })
+    .to_string();
+    let many_nodes_resp: Value = serde_json::from_str(
+        &gateway
+            .handle_jsonrpc_line(&many_nodes_req)
+            .expect("many nodes reply"),
+    )
+    .unwrap();
+    assert_eq!(many_nodes_resp["result"]["isError"], true);
+    assert!(many_nodes_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("exceeds maximum"));
+
+    assert_eq!(
+        state.lock().unwrap().calls.len(),
+        0,
+        "none of the denied calls should reach the upstream backend"
     );
 }

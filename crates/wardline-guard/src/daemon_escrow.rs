@@ -102,6 +102,134 @@ pub(crate) fn canonicalize_path_or_ancestor(path: &Path) -> Option<PathBuf> {
     }
 }
 
+pub(crate) fn remap_path_into_dir(base_dir: &Path, raw_path: &str, shadow_dir: &Path) -> String {
+    let p = Path::new(raw_path);
+    if !p.is_absolute() {
+        return raw_path.to_string();
+    }
+    let Ok(raw_norm) = normalize_host_lexical_path(raw_path) else {
+        return raw_path.to_string();
+    };
+    let mut bases = Vec::new();
+    if let Ok(b) = normalize_host_lexical_path(&base_dir.to_string_lossy()) {
+        bases.push(b);
+    }
+    if let Ok(cb) = canonicalize_if_exists(base_dir.to_path_buf()) {
+        if let Ok(cb_norm) = normalize_host_lexical_path(&cb.to_string_lossy()) {
+            if !bases.contains(&cb_norm) {
+                bases.push(cb_norm);
+            }
+        }
+    }
+    let mut candidates = vec![raw_norm];
+    if let Some(canon_p) = canonicalize_path_or_ancestor(p) {
+        if let Ok(canon_norm) = normalize_host_lexical_path(&canon_p.to_string_lossy()) {
+            if !candidates.contains(&canon_norm) {
+                candidates.push(canon_norm);
+            }
+        }
+    }
+    for cand in &candidates {
+        for base in &bases {
+            if is_host_prefix_match(cand, base) {
+                let base_trimmed = base.trim_end_matches(['\\', '/']);
+                let suffix = cand
+                    .get(base_trimmed.len()..)
+                    .unwrap_or("")
+                    .trim_start_matches(['\\', '/']);
+                let remapped = if suffix.is_empty() {
+                    shadow_dir.to_path_buf()
+                } else {
+                    shadow_dir.join(suffix)
+                };
+                return normalize_host_lexical_path(&remapped.to_string_lossy())
+                    .unwrap_or_else(|_| remapped.to_string_lossy().into_owned());
+            }
+        }
+    }
+    raw_path.to_string()
+}
+
+pub(crate) fn remap_policy_into_dir(
+    base_dir: &Path,
+    policy: &CompiledPolicy,
+    shadow_dir: &Path,
+) -> CompiledPolicy {
+    let mut out = policy.clone();
+    let shadow_norm = normalize_host_lexical_path(&shadow_dir.to_string_lossy())
+        .unwrap_or_else(|_| shadow_dir.to_string_lossy().into_owned());
+    for root in &mut out.read_roots {
+        *root = remap_path_into_dir(base_dir, root, shadow_dir);
+    }
+    out.write_roots = out
+        .write_roots
+        .into_iter()
+        .filter_map(|root| {
+            let remapped = remap_path_into_dir(base_dir, &root, shadow_dir);
+            let p = Path::new(&remapped);
+            if !p.is_absolute() || is_host_prefix_match(&remapped, &shadow_norm) {
+                Some(remapped)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut extra_forbid = Vec::new();
+    for forbidden in &out.manifest.operator_forbid.paths {
+        let remapped = remap_path_into_dir(base_dir, forbidden, shadow_dir);
+        if remapped != *forbidden {
+            extra_forbid.push(remapped);
+        }
+    }
+    out.manifest.operator_forbid.paths.extend(extra_forbid);
+    let mut extra_denied_manifest = Vec::new();
+    for denied in &out.manifest.filesystem.denied_prefixes {
+        let remapped = remap_path_into_dir(base_dir, denied, shadow_dir);
+        if remapped != *denied
+            && !out.manifest.filesystem.denied_prefixes.contains(&remapped)
+            && !extra_denied_manifest.contains(&remapped)
+        {
+            extra_denied_manifest.push(remapped);
+        }
+    }
+    out.manifest
+        .filesystem
+        .denied_prefixes
+        .extend(extra_denied_manifest);
+    let mut extra_denied = Vec::new();
+    for denied in &out.denied_prefixes_raw_lc {
+        let remapped = remap_path_into_dir(base_dir, denied, shadow_dir);
+        let remapped_lc = remapped.to_ascii_lowercase();
+        if remapped_lc != *denied
+            && !out.denied_prefixes_raw_lc.contains(&remapped_lc)
+            && !extra_denied.contains(&remapped_lc)
+        {
+            extra_denied.push(remapped_lc);
+        }
+    }
+    out.denied_prefixes_raw_lc.extend(extra_denied);
+    // Remap absolute `[approvals.require_for]` paths under `base_dir` into `shadow_dir`
+    // strictly for filesystem actions (never remap HTTP/exec rule paths) while keeping
+    // relative paths intact (they resolve relative to `shadow_dir`).
+    for rule in &mut out.manifest.approvals.require_for {
+        if !is_filesystem_approval_action(&rule.action) {
+            continue;
+        }
+        let mut extra_paths = Vec::new();
+        for path in &rule.paths {
+            let remapped = remap_path_into_dir(base_dir, path, shadow_dir);
+            if remapped != *path
+                && !rule.paths.contains(&remapped)
+                && !extra_paths.contains(&remapped)
+            {
+                extra_paths.push(remapped);
+            }
+        }
+        rule.paths.extend(extra_paths);
+    }
+    out
+}
+
 impl GuardEngine {
     /// Checks the configured policy file for changes and applies a fail-closed reload.
     /// Monotonic session phase (`SessionState`) is NEVER reset backwards across reload.
@@ -223,51 +351,7 @@ impl GuardEngine {
     }
 
     pub(crate) fn remap_path_into_escrow(&self, raw_path: &str, shadow_dir: &Path) -> String {
-        let p = Path::new(raw_path);
-        if !p.is_absolute() {
-            return raw_path.to_string();
-        }
-        let Ok(raw_norm) = normalize_host_lexical_path(raw_path) else {
-            return raw_path.to_string();
-        };
-        let mut bases = Vec::new();
-        if let Ok(b) = normalize_host_lexical_path(&self.cfg.base_dir.to_string_lossy()) {
-            bases.push(b);
-        }
-        if let Ok(cb) = canonicalize_if_exists(self.cfg.base_dir.clone()) {
-            if let Ok(cb_norm) = normalize_host_lexical_path(&cb.to_string_lossy()) {
-                if !bases.contains(&cb_norm) {
-                    bases.push(cb_norm);
-                }
-            }
-        }
-        let mut candidates = vec![raw_norm];
-        if let Some(canon_p) = canonicalize_path_or_ancestor(p) {
-            if let Ok(canon_norm) = normalize_host_lexical_path(&canon_p.to_string_lossy()) {
-                if !candidates.contains(&canon_norm) {
-                    candidates.push(canon_norm);
-                }
-            }
-        }
-        for cand in &candidates {
-            for base in &bases {
-                if is_host_prefix_match(cand, base) {
-                    let base_trimmed = base.trim_end_matches(['\\', '/']);
-                    let suffix = cand
-                        .get(base_trimmed.len()..)
-                        .unwrap_or("")
-                        .trim_start_matches(['\\', '/']);
-                    let remapped = if suffix.is_empty() {
-                        shadow_dir.to_path_buf()
-                    } else {
-                        shadow_dir.join(suffix)
-                    };
-                    return normalize_host_lexical_path(&remapped.to_string_lossy())
-                        .unwrap_or_else(|_| remapped.to_string_lossy().into_owned());
-                }
-            }
-        }
-        raw_path.to_string()
+        remap_path_into_dir(&self.cfg.base_dir, raw_path, shadow_dir)
     }
 
     pub(crate) fn remap_policy_into_escrow(
@@ -275,79 +359,7 @@ impl GuardEngine {
         policy: &CompiledPolicy,
         shadow_dir: &Path,
     ) -> CompiledPolicy {
-        let mut out = policy.clone();
-        let shadow_norm = normalize_host_lexical_path(&shadow_dir.to_string_lossy())
-            .unwrap_or_else(|_| shadow_dir.to_string_lossy().into_owned());
-        for root in &mut out.read_roots {
-            *root = self.remap_path_into_escrow(root, shadow_dir);
-        }
-        out.write_roots = out
-            .write_roots
-            .into_iter()
-            .filter_map(|root| {
-                let remapped = self.remap_path_into_escrow(&root, shadow_dir);
-                let p = Path::new(&remapped);
-                if !p.is_absolute() || is_host_prefix_match(&remapped, &shadow_norm) {
-                    Some(remapped)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let mut extra_forbid = Vec::new();
-        for forbidden in &out.manifest.operator_forbid.paths {
-            let remapped = self.remap_path_into_escrow(forbidden, shadow_dir);
-            if remapped != *forbidden {
-                extra_forbid.push(remapped);
-            }
-        }
-        out.manifest.operator_forbid.paths.extend(extra_forbid);
-        let mut extra_denied_manifest = Vec::new();
-        for denied in &out.manifest.filesystem.denied_prefixes {
-            let remapped = self.remap_path_into_escrow(denied, shadow_dir);
-            if remapped != *denied
-                && !out.manifest.filesystem.denied_prefixes.contains(&remapped)
-                && !extra_denied_manifest.contains(&remapped)
-            {
-                extra_denied_manifest.push(remapped);
-            }
-        }
-        out.manifest
-            .filesystem
-            .denied_prefixes
-            .extend(extra_denied_manifest);
-        let mut extra_denied = Vec::new();
-        for denied in &out.denied_prefixes_raw_lc {
-            let remapped = self.remap_path_into_escrow(denied, shadow_dir);
-            let remapped_lc = remapped.to_ascii_lowercase();
-            if remapped_lc != *denied
-                && !out.denied_prefixes_raw_lc.contains(&remapped_lc)
-                && !extra_denied.contains(&remapped_lc)
-            {
-                extra_denied.push(remapped_lc);
-            }
-        }
-        out.denied_prefixes_raw_lc.extend(extra_denied);
-        // Remap absolute `[approvals.require_for]` paths under `base_dir` into `shadow_dir`
-        // strictly for filesystem actions (never remap HTTP/exec rule paths) while keeping
-        // relative paths intact (they resolve relative to `shadow_dir`).
-        for rule in &mut out.manifest.approvals.require_for {
-            if !is_filesystem_approval_action(&rule.action) {
-                continue;
-            }
-            let mut extra_paths = Vec::new();
-            for path in &rule.paths {
-                let remapped = self.remap_path_into_escrow(path, shadow_dir);
-                if remapped != *path
-                    && !rule.paths.contains(&remapped)
-                    && !extra_paths.contains(&remapped)
-                {
-                    extra_paths.push(remapped);
-                }
-            }
-            rule.paths.extend(extra_paths);
-        }
-        out
+        remap_policy_into_dir(&self.cfg.base_dir, policy, shadow_dir)
     }
 
     pub(crate) fn open_escrow(
@@ -366,6 +378,15 @@ impl GuardEngine {
                 message: "an escrow transaction is already active; commit or rollback first".into(),
             });
         }
+        if self.in_flight_host_execs > 0 {
+            return Err(GuardResponse::Error {
+                code: "escrow_busy".into(),
+                message: format!(
+                    "cannot open escrow while {} direct-mode tool execution(s) are still in flight against the host workspace",
+                    self.in_flight_host_execs
+                ),
+            });
+        }
         if self.total_active_escrow_count() >= MAX_CONCURRENT_ESCROWS {
             return Err(GuardResponse::denied(
                 format!(
@@ -377,7 +398,14 @@ impl GuardEngine {
                 ),
             ));
         }
-        let shadow = match ShadowWorkspace::create(&self.cfg.base_dir) {
+        let shadow_res = {
+            let _ws_read = self
+                .workspace_rwlock
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            ShadowWorkspace::create(&self.cfg.base_dir)
+        };
+        let shadow = match shadow_res {
             Ok(s) => s,
             Err(PlatformError::ReparseBlocked(r)) => {
                 return Err(GuardResponse::denied(r, None));
@@ -396,6 +424,7 @@ impl GuardEngine {
             tx_id: tx_id.clone(),
             label: label.clone(),
             shadow,
+            in_flight_execs: 0,
         });
         self.log_event(AuditEvent::EscrowStarted {
             session_id: self.session_id.clone(),
@@ -415,6 +444,24 @@ impl GuardEngine {
         target_phase: SessionPhase,
     ) -> GuardResponse {
         let prev = self.current_session_phase();
+        if prev == SessionPhase::Setup && target_phase == SessionPhase::Run {
+            let busy_count = match self.active_scoped_agent_id.as_deref() {
+                Some(aid) => self
+                    .in_flight_setup_ops
+                    .saturating_add(self.subagents.descendant_in_flight_setup_ops(aid)),
+                None => self
+                    .in_flight_setup_ops
+                    .saturating_add(self.subagents.total_in_flight_setup_ops()),
+            };
+            if busy_count > 0 {
+                return GuardResponse::Error {
+                    code: "phase_transition_busy".into(),
+                    message: format!(
+                        "cannot advance session phase from Setup to Run while {busy_count} Setup-phase operation(s) are still in flight"
+                    ),
+                };
+            }
+        }
         if let Some(ref mut state) = self.cfg.session_state {
             if let Err(err) = state.transition(target_phase) {
                 self.log_event(AuditEvent::ProvenanceViolation {
@@ -706,6 +753,15 @@ impl GuardEngine {
                 message: "no active escrow transaction to roll back".into(),
             };
         };
+        if escrow_ref.in_flight_execs > 0 {
+            return GuardResponse::Error {
+                code: "escrow_busy".into(),
+                message: format!(
+                    "cannot roll back escrow '{}' while {} tool execution(s) are still in flight inside it",
+                    escrow_ref.tx_id, escrow_ref.in_flight_execs
+                ),
+            };
+        }
         let tx_id = escrow_ref.tx_id.clone();
         let act = format!("escrow_rollback:{tx_id}");
         let digest = compute_argv_digest_hex("escrow_rollback", std::slice::from_ref(&tx_id));
@@ -768,6 +824,24 @@ impl GuardEngine {
                 message: "no active escrow transaction to commit".into(),
             };
         };
+        if escrow_ref.in_flight_execs > 0 {
+            return GuardResponse::Error {
+                code: "escrow_busy".into(),
+                message: format!(
+                    "cannot commit escrow '{}' while {} tool execution(s) are still in flight inside it",
+                    escrow_ref.tx_id, escrow_ref.in_flight_execs
+                ),
+            };
+        }
+        if self.in_flight_host_execs > 0 {
+            return GuardResponse::Error {
+                code: "escrow_busy".into(),
+                message: format!(
+                    "cannot commit escrow '{}' while {} direct-mode tool execution(s) are still in flight against the host workspace",
+                    escrow_ref.tx_id, self.in_flight_host_execs
+                ),
+            };
+        }
         let cert_id = verified_cert.map(|c| c.leaf_cert_id.to_string());
         let tx_id = escrow_ref.tx_id.clone();
         let act = format!("escrow_commit:{tx_id}");
@@ -1174,7 +1248,7 @@ impl GuardEngine {
                     write_approval_trigger.expect("write_approval_trigger present");
                 (trig_rule, format!("escrow_commit:{tx_id}"), trig_reason)
             };
-            let Some(ref store) = self.cfg.approvals else {
+            let Some(ref store) = self.approvals else {
                 let msg =
                     "escrow_commit requires approval without active ApprovalStore".to_string();
                 self.record_outcome(
@@ -1288,7 +1362,14 @@ impl GuardEngine {
         }
 
         let escrow = self.active_escrow.take().expect("escrow present");
-        match escrow.shadow.commit_expected_digest(&diff.diff_digest_hex) {
+        let commit_res = {
+            let _ws_write = self
+                .workspace_rwlock
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            escrow.shadow.commit_expected_digest(&diff.diff_digest_hex)
+        };
+        match commit_res {
             Ok(report) => {
                 let files_changed = (report.files_written + report.files_deleted) as u64;
                 self.log_event(AuditEvent::EscrowCommitted {
@@ -1379,7 +1460,7 @@ impl GuardEngine {
     }
 
     pub(crate) fn is_panic_frozen(&self) -> bool {
-        let Some(ref wal) = self.cfg.wal else {
+        let Some(ref wal) = self.wal else {
             return false;
         };
         let log_path = wal.path();
@@ -1401,7 +1482,7 @@ impl GuardEngine {
     ) -> Result<(Vec<serde_json::Value>, Vec<serde_json::Value>), String> {
         let mut seen_ids = HashSet::<Uuid>::new();
         let mut revoked_certs = Vec::new();
-        if let Some(ref crl) = self.cfg.crl {
+        if let Some(ref crl) = self.crl {
             for entry in crl.list_revoked().map_err(|e| e.to_string())? {
                 seen_ids.insert(entry.cert_id);
                 revoked_certs.push(serde_json::json!({
@@ -1427,7 +1508,7 @@ impl GuardEngine {
 
         let mut seen_prefixes = HashSet::<String>::new();
         let mut revoked_prefixes = Vec::new();
-        if let Some(ref crl) = self.cfg.crl {
+        if let Some(ref crl) = self.crl {
             for entry in crl.list_revoked_prefixes().map_err(|e| e.to_string())? {
                 seen_prefixes.insert(entry.prefix.clone());
                 revoked_prefixes.push(serde_json::json!({
@@ -1467,7 +1548,7 @@ impl GuardEngine {
             None => (false, None, None),
         };
 
-        let pending_approvals = match self.cfg.approvals.as_ref() {
+        let pending_approvals = match self.approvals.as_ref() {
             Some(store) => match store.list_pending(now) {
                 Ok(mut tickets) => {
                     tickets.sort_by_key(|t| (t.created_at_unix, t.ticket_id));
@@ -1630,7 +1711,7 @@ impl GuardEngine {
             );
         }
 
-        let Some(ref store) = self.cfg.approvals else {
+        let Some(ref store) = self.approvals else {
             return GuardResponse::Error {
                 code: "approval_store_unavailable".into(),
                 message: "no ApprovalStore is configured on this guard instance".into(),
@@ -1743,7 +1824,7 @@ impl GuardEngine {
         };
 
         if approve {
-            if let Some(ref wal) = self.cfg.wal {
+            if let Some(ref wal) = self.wal {
                 if let Err(e) = wal.append(unix_now_ms(), wal_event) {
                     let _ = store.deny(ticket_id, "wal_fail_closed", unix_now_secs());
                     return GuardResponse::denied(

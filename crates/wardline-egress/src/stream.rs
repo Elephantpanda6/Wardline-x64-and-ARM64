@@ -2,6 +2,7 @@
 
 use std::cmp::Reverse;
 use std::io::{ErrorKind, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -709,12 +710,20 @@ pub(crate) fn read_response_head_streaming(
     live_cap: u64,
     deadline: Instant,
     in_flight: &mut InFlightBudgetGuard<&BudgetStore>,
+    shutdown: Option<&AtomicBool>,
 ) -> Result<ParsedResponseHead, HeadReadFailure> {
     let mut header_buf = Zeroizing::new(Vec::with_capacity(1024));
     let mut scratch = Zeroizing::new([0u8; 4096]);
     let mut total_read: u64 = 0;
 
     loop {
+        if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            scratch.zeroize();
+            return Err(HeadReadFailure::Error {
+                err: EgressError::Transport("proxy shutting down".into()),
+                total_read,
+            });
+        }
         if Instant::now() >= deadline {
             scratch.zeroize();
             return Err(HeadReadFailure::Error {
@@ -725,6 +734,25 @@ pub(crate) fn read_response_head_streaming(
         let n = match stream.read(&mut scratch[..]) {
             Ok(n) => n,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                    scratch.zeroize();
+                    return Err(HeadReadFailure::Error {
+                        err: EgressError::Transport("proxy shutting down".into()),
+                        total_read,
+                    });
+                }
+                if Instant::now() >= deadline {
+                    scratch.zeroize();
+                    return Err(HeadReadFailure::Error {
+                        err: EgressError::Transport(
+                            "upstream response header read timed out".into(),
+                        ),
+                        total_read,
+                    });
+                }
+                continue;
+            }
             Err(e) => {
                 scratch.zeroize();
                 return Err(HeadReadFailure::Error {
@@ -887,46 +915,27 @@ impl EgressClient {
         on_event: &mut dyn FnMut(&SseEvent),
     ) -> Result<SseFetchResult, EgressError> {
         let mut opened = self.open_upstream(req, true)?;
-        let mut in_flight = InFlightBudgetGuard::new(
-            self.budgets(),
-            &[
-                (opened.budget_key.as_str(), opened.host_max_bytes),
-                (GLOBAL_BUDGET_KEY, opened.global_max_bytes),
-            ],
-        );
+        let mut budget_candidates: Vec<(&str, Option<u64>)> = Vec::with_capacity(2);
+        budget_candidates.push((opened.budget_key.as_str(), opened.host_max_bytes));
+        if opened.global_max_bytes.is_some() {
+            budget_candidates.push((GLOBAL_BUDGET_KEY, opened.global_max_bytes));
+        }
+        let mut in_flight = InFlightBudgetGuard::new(self.budgets(), &budget_candidates);
 
         let head = match read_response_head_streaming(
             &mut opened.stream,
             opened.live_cap,
             opened.deadline,
             &mut in_flight,
+            None,
         ) {
             Ok(h) => h,
             Err(HeadReadFailure::BudgetTripped { total_read }) => {
-                let res = self.record_stream_bytes(
-                    &opened.budget_key,
-                    opened.host_max_bytes,
-                    opened.global_max_bytes,
-                    total_read,
-                    true,
-                    opened.live_cap,
-                );
-                in_flight.release_all();
-                res?;
+                let _ = in_flight.commit_and_release(total_read);
                 return Err(EgressError::ByteBudgetExceeded(opened.live_cap));
             }
             Err(HeadReadFailure::Error { err, total_read }) => {
-                if total_read > 0 {
-                    let _ = self.record_stream_bytes(
-                        &opened.budget_key,
-                        opened.host_max_bytes,
-                        opened.global_max_bytes,
-                        total_read,
-                        false,
-                        opened.live_cap,
-                    );
-                }
-                in_flight.release_all();
+                let _ = in_flight.commit_and_release(total_read);
                 return Err(err);
             }
         };
@@ -951,17 +960,7 @@ impl EgressClient {
         let mut budget_tripped = false;
         if !expect_body {
             if !head.initial_body.is_empty() {
-                if total_read > 0 {
-                    let _ = self.record_stream_bytes(
-                        &opened.budget_key,
-                        opened.host_max_bytes,
-                        opened.global_max_bytes,
-                        total_read,
-                        false,
-                        opened.live_cap,
-                    );
-                }
-                in_flight.release_all();
+                let _ = in_flight.commit_and_release(total_read);
                 return Err(EgressError::Transport(
                     "unexpected response body on bodyless HTTP response".into(),
                 ));
@@ -969,17 +968,7 @@ impl EgressClient {
         } else {
             if let Some(cl) = head.content_length {
                 if body_wire_read > cl {
-                    if total_read > 0 {
-                        let _ = self.record_stream_bytes(
-                            &opened.budget_key,
-                            opened.host_max_bytes,
-                            opened.global_max_bytes,
-                            total_read,
-                            false,
-                            opened.live_cap,
-                        );
-                    }
-                    in_flight.release_all();
+                    let _ = in_flight.commit_and_release(total_read);
                     return Err(EgressError::Transport(
                         "unexpected trailing bytes after upstream Content-Length".into(),
                     ));
@@ -996,17 +985,7 @@ impl EgressClient {
                 &mut scrubbed_bytes_emitted,
                 max_scrubbed_bytes,
             ) {
-                if total_read > 0 {
-                    let _ = self.record_stream_bytes(
-                        &opened.budget_key,
-                        opened.host_max_bytes,
-                        opened.global_max_bytes,
-                        total_read,
-                        false,
-                        opened.live_cap,
-                    );
-                }
-                in_flight.release_all();
+                let _ = in_flight.commit_and_release(total_read);
                 return Err(err);
             }
 
@@ -1023,17 +1002,7 @@ impl EgressClient {
             while need_more {
                 if Instant::now() >= opened.deadline {
                     scratch.zeroize();
-                    if total_read > 0 {
-                        let _ = self.record_stream_bytes(
-                            &opened.budget_key,
-                            opened.host_max_bytes,
-                            opened.global_max_bytes,
-                            total_read,
-                            false,
-                            opened.live_cap,
-                        );
-                    }
-                    in_flight.release_all();
+                    let _ = in_flight.commit_and_release(total_read);
                     return Err(EgressError::Transport("SSE stream read timed out".into()));
                 }
                 let n = match opened.stream.read(&mut scratch[..]) {
@@ -1041,17 +1010,7 @@ impl EgressClient {
                     Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                     Err(e) => {
                         scratch.zeroize();
-                        if total_read > 0 {
-                            let _ = self.record_stream_bytes(
-                                &opened.budget_key,
-                                opened.host_max_bytes,
-                                opened.global_max_bytes,
-                                total_read,
-                                false,
-                                opened.live_cap,
-                            );
-                        }
-                        in_flight.release_all();
+                        let _ = in_flight.commit_and_release(total_read);
                         return Err(EgressError::Transport(e.to_string()));
                     }
                 };
@@ -1068,17 +1027,7 @@ impl EgressClient {
                 if let Some(cl) = head.content_length {
                     if body_wire_read > cl {
                         scratch.zeroize();
-                        if total_read > 0 {
-                            let _ = self.record_stream_bytes(
-                                &opened.budget_key,
-                                opened.host_max_bytes,
-                                opened.global_max_bytes,
-                                total_read,
-                                false,
-                                opened.live_cap,
-                            );
-                        }
-                        in_flight.release_all();
+                        let _ = in_flight.commit_and_release(total_read);
                         return Err(EgressError::Transport(
                             "unexpected trailing bytes after upstream Content-Length".into(),
                         ));
@@ -1096,17 +1045,7 @@ impl EgressClient {
                     max_scrubbed_bytes,
                 ) {
                     scratch.zeroize();
-                    if total_read > 0 {
-                        let _ = self.record_stream_bytes(
-                            &opened.budget_key,
-                            opened.host_max_bytes,
-                            opened.global_max_bytes,
-                            total_read,
-                            false,
-                            opened.live_cap,
-                        );
-                    }
-                    in_flight.release_all();
+                    let _ = in_flight.commit_and_release(total_read);
                     return Err(err);
                 }
 
@@ -1124,15 +1063,10 @@ impl EgressClient {
             scratch.zeroize();
         }
 
-        let rec_res = self.record_stream_bytes(
-            &opened.budget_key,
-            opened.host_max_bytes,
-            opened.global_max_bytes,
-            total_read,
-            budget_tripped,
-            opened.live_cap,
-        );
-        in_flight.release_all();
+        let rec_res = in_flight.commit_and_release(total_read);
+        if budget_tripped {
+            return Err(EgressError::ByteBudgetExceeded(opened.live_cap));
+        }
         rec_res?;
 
         if expect_body {

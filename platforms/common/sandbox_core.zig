@@ -3,7 +3,42 @@ const common = @import("common.zig");
 const w = @import("win32_ffi.zig");
 
 pub const alloc = std.heap.page_allocator;
-var acl_mutex: std.atomic.Mutex = .unlocked;
+
+const OsMutex = struct {
+    srw: std.os.windows.SRWLOCK = .{},
+
+    fn lock(self: *OsMutex) void {
+        std.os.windows.ntdll.RtlAcquireSRWLockExclusive(&self.srw);
+    }
+
+    fn unlock(self: *OsMutex) void {
+        std.os.windows.ntdll.RtlReleaseSRWLockExclusive(&self.srw);
+    }
+};
+
+var acl_mutex: OsMutex = .{};
+var spawn_handle_mutex: OsMutex = .{};
+var default_container_seq = std.atomic.Value(u64).init(1);
+
+extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) w.DWORD;
+extern "kernel32" fn CancelSynchronousIo(hThread: w.HANDLE) callconv(.winapi) w.BOOL;
+
+fn isDefaultContainerName(name: []const u8) bool {
+    return name.len == 0 or
+        std.mem.eql(u8, name, "wardline.sandbox.default") or
+        std.mem.eql(u8, name, "wardline.sandbox.stream") or
+        std.mem.eql(u8, name, "wardline.sandbox.session");
+}
+
+fn resolveUniqueContainerNameAlloc(raw_name: []const u8, default_tag: []const u8) ![]u8 {
+    if (!isDefaultContainerName(raw_name)) {
+        return try alloc.dupe(u8, raw_name);
+    }
+    const base = if (raw_name.len == 0) default_tag else raw_name;
+    const pid = GetCurrentProcessId();
+    const seq = default_container_seq.fetchAdd(1, .monotonic);
+    return try std.fmt.allocPrint(alloc, "{s}.{d}.{d}", .{ base, pid, seq });
+}
 
 pub fn utf8ToWideZ(bytes: []const u8) ![:0]u16 {
     const wide_len = std.unicode.calcUtf16LeLen(bytes) catch return error.InvalidUtf8;
@@ -254,8 +289,14 @@ extern "kernel32" fn LoadLibraryExW(
     dwFlags: u32,
 ) callconv(.winapi) ?w.HMODULE;
 
-/// Verifies BOTH `computecore.dll` HCS entry points AND a running Hyper-V Host Compute Service
-/// (`vmcompute`) so Windows Home / hosts without Hyper-V do not false-positive L2 MicroVM support.
+const FnHcsGetServiceProperties = *const fn (
+    propertyQuery: ?[*:0]const u16,
+    result: *?[*:0]u16,
+) callconv(.winapi) w.HRESULT;
+
+/// Verifies `computecore.dll` HCS entry points, a running Hyper-V Host Compute Service
+/// (`vmcompute`), AND an authorized `HcsGetServiceProperties` probe so Windows Home /
+/// non-elevated tokens (where HCS returns `HCS_E_ACCESS_DENIED`) do not false-positive L2 support.
 pub fn checkHcsServiceRunning() u8 {
     const dll_w = std.unicode.wtf8ToWtf16LeStringLiteral("computecore.dll");
     const h = LoadLibraryExW(dll_w, null, LOAD_LIBRARY_SEARCH_SYSTEM32) orelse return 0;
@@ -265,6 +306,9 @@ pub fn checkHcsServiceRunning() u8 {
     {
         return 0;
     }
+    const get_props_raw = w.GetProcAddress(h, "HcsGetServiceProperties") orelse return 0;
+    const get_props: FnHcsGetServiceProperties = @ptrCast(@alignCast(get_props_raw));
+
     const scm = w.OpenSCManagerW(null, null, w.SC_MANAGER_CONNECT) orelse return 0;
     defer _ = w.CloseServiceHandle(scm);
     const svc_w = std.unicode.wtf8ToWtf16LeStringLiteral("vmcompute");
@@ -272,7 +316,15 @@ pub fn checkHcsServiceRunning() u8 {
     defer _ = w.CloseServiceHandle(svc);
     var status = std.mem.zeroes(w.SERVICE_STATUS);
     if (w.QueryServiceStatus(svc, &status) == w.FALSE) return 0;
-    return if (status.dwCurrentState == w.SERVICE_RUNNING) 1 else 0;
+    if (status.dwCurrentState != w.SERVICE_RUNNING) return 0;
+
+    const query_w = std.unicode.wtf8ToWtf16LeStringLiteral("{\"PropertyTypes\":[\"Basic\"]}");
+    var result_w: ?[*:0]u16 = null;
+    const hr = get_props(query_w, &result_w);
+    if (result_w) |res_ptr| {
+        _ = w.LocalFree(@ptrCast(res_ptr));
+    }
+    return if (hr >= 0) 1 else 0;
 }
 
 fn containsIgnoreCaseAscii(haystack: []const u8, needle: []const u8) bool {
@@ -409,9 +461,7 @@ fn modifyContainerAces(
     deny_write_under_utf8: []const u8,
     revoke: bool,
 ) void {
-    while (!acl_mutex.tryLock()) {
-        std.atomic.spinLoopHint();
-    }
+    acl_mutex.lock();
     defer acl_mutex.unlock();
 
     var it = std.mem.splitScalar(u8, paths_utf8, '\n');
@@ -514,11 +564,12 @@ const PipeDrainContext = struct {
     cap: usize,
     written: usize,
     truncated: bool = false,
+    cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 };
 
 fn pipeDrainThread(ctx: *PipeDrainContext) void {
     var tmp: [4096]u8 = undefined;
-    while (true) {
+    while (!ctx.cancelled.load(.acquire)) {
         var n: w.DWORD = 0;
         const ok = w.ReadFile(ctx.handle, &tmp, tmp.len, &n, null);
         if (ok == w.FALSE or n == 0) break;
@@ -534,6 +585,20 @@ fn pipeDrainThread(ctx: *PipeDrainContext) void {
             }
         }
     }
+}
+
+fn joinPipeDrainBounded(thr_opt: ?std.Thread, ctx: *PipeDrainContext, grace_ms: w.DWORD) void {
+    const thr = thr_opt orelse return;
+    const h = thr.getHandle();
+    if (w.WaitForSingleObject(h, grace_ms) == w.WAIT_TIMEOUT) {
+        ctx.cancelled.store(true, .release);
+        var attempt: usize = 0;
+        while (attempt < 20) : (attempt += 1) {
+            _ = CancelSynchronousIo(h);
+            if (w.WaitForSingleObject(h, 50) == w.WAIT_OBJECT_0) break;
+        }
+    }
+    thr.join();
 }
 
 fn createLowRestrictedToken() !w.HANDLE {
@@ -597,7 +662,7 @@ pub fn executeIsolatedChild(
     const env_slice = if (req.env_block_utf8) |p| p[0..req.env_block_len] else "";
     const rw_slice = if (req.rw_paths_utf8) |p| p[0..req.rw_paths_len] else "";
     const ro_slice = if (req.ro_paths_utf8) |p| p[0..req.ro_paths_len] else "";
-    const ac_name_slice = if (req.container_name_utf8) |p| p[0..req.container_name_len] else "wardline.sandbox.default";
+    const raw_ac_name = if (req.container_name_utf8) |p| p[0..req.container_name_len] else "";
 
     const use_appcontainer = req.isolation_level >= @intFromEnum(common.WlIsolationLevel.l1_appcontainer);
     const exe_w = utf8ToWideZ(exe_slice) catch return failResult(io, res, .invalid_arg, 0, "invalid executable UTF-8");
@@ -654,7 +719,7 @@ pub fn executeIsolatedChild(
     var pipe_sa = w.SECURITY_ATTRIBUTES{
         .nLength = @sizeOf(w.SECURITY_ATTRIBUTES),
         .lpSecurityDescriptor = null,
-        .bInheritHandle = w.TRUE,
+        .bInheritHandle = w.FALSE,
     };
     var stdout_rd: w.HANDLE = undefined;
     var stdout_wr: w.HANDLE = undefined;
@@ -678,9 +743,6 @@ pub fn executeIsolatedChild(
         _ = w.CloseHandle(stderr_wr);
     };
 
-    _ = w.SetHandleInformation(stdout_rd, w.HANDLE_FLAG_INHERIT, 0);
-    _ = w.SetHandleInformation(stderr_rd, w.HANDLE_FLAG_INHERIT, 0);
-
     var app_sid: w.PSID = null;
     var ac_name_w: ?[:0]u16 = null;
     defer if (ac_name_w) |n| alloc.free(n);
@@ -698,6 +760,9 @@ pub fn executeIsolatedChild(
 
     var sec_caps = std.mem.zeroes(w.SECURITY_CAPABILITIES);
     if (use_appcontainer) {
+        const ac_name_slice = resolveUniqueContainerNameAlloc(raw_ac_name, "wardline.sandbox.default") catch
+            return failResult(io, res, .appcontainer, 0, "container name alloc failed");
+        defer alloc.free(ac_name_slice);
         const wname = utf8ToWideZ(ac_name_slice) catch return failResult(io, res, .invalid_arg, 0, "invalid container name UTF-8");
         ac_name_w = wname;
         const hr = w.CreateAppContainerProfile(wname.ptr, wname.ptr, wname.ptr, null, 0, &app_sid);
@@ -832,45 +897,73 @@ pub fn executeIsolatedChild(
         .lpAttributeList = attr_mem.ptr,
     };
 
+    var restricted_tok: ?w.HANDLE = null;
+    if (!use_appcontainer) {
+        restricted_tok = createLowRestrictedToken() catch {
+            return failResult(io, res, .token_restriction, w.GetLastError(), "CreateRestrictedToken failed");
+        };
+    }
+    defer if (restricted_tok) |tok| {
+        _ = w.CloseHandle(tok);
+    };
+
     var pi = std.mem.zeroes(w.PROCESS_INFORMATION);
     const creation_flags = w.CREATE_SUSPENDED | w.CREATE_UNICODE_ENVIRONMENT | w.CREATE_NO_WINDOW | w.EXTENDED_STARTUPINFO_PRESENT;
 
-    if (use_appcontainer) {
-        if (w.CreateProcessW(
-            exe_w.ptr,
-            cmd_w.ptr,
-            null,
-            null,
-            w.TRUE,
-            creation_flags,
-            env_w.ptr,
-            if (cwd_w) |c| c.ptr else null,
-            &si_ex.StartupInfo,
-            &pi,
-        ) == w.FALSE) {
-            return failResult(io, res, .appcontainer, w.GetLastError(), "CreateProcessW(AppContainer) failed");
-        }
-    } else {
-        const restricted_tok = createLowRestrictedToken() catch {
-            return failResult(io, res, .token_restriction, w.GetLastError(), "CreateRestrictedToken failed");
-        };
-        defer _ = w.CloseHandle(restricted_tok);
+    {
+        spawn_handle_mutex.lock();
+        defer spawn_handle_mutex.unlock();
 
-        if (w.CreateProcessAsUserW(
-            restricted_tok,
-            exe_w.ptr,
-            cmd_w.ptr,
-            null,
-            null,
-            w.TRUE,
-            creation_flags,
-            env_w.ptr,
-            if (cwd_w) |c| c.ptr else null,
-            &si_ex.StartupInfo,
-            &pi,
-        ) == w.FALSE) {
-            return failResult(io, res, .spawn, w.GetLastError(), "CreateProcessAsUserW(RestrictedToken) failed");
+        if (w.SetHandleInformation(stdout_wr, w.HANDLE_FLAG_INHERIT, w.HANDLE_FLAG_INHERIT) == w.FALSE or
+            w.SetHandleInformation(stderr_wr, w.HANDLE_FLAG_INHERIT, w.HANDLE_FLAG_INHERIT) == w.FALSE)
+        {
+            const err = w.GetLastError();
+            _ = w.SetHandleInformation(stdout_wr, w.HANDLE_FLAG_INHERIT, 0);
+            _ = w.SetHandleInformation(stderr_wr, w.HANDLE_FLAG_INHERIT, 0);
+            return failResult(io, res, .pipe, err, "SetHandleInformation(HANDLE_FLAG_INHERIT) failed");
         }
+        defer {
+            if (stdout_wr_open) _ = w.SetHandleInformation(stdout_wr, w.HANDLE_FLAG_INHERIT, 0);
+            if (stderr_wr_open) _ = w.SetHandleInformation(stderr_wr, w.HANDLE_FLAG_INHERIT, 0);
+        }
+
+        if (use_appcontainer) {
+            if (w.CreateProcessW(
+                exe_w.ptr,
+                cmd_w.ptr,
+                null,
+                null,
+                w.TRUE,
+                creation_flags,
+                env_w.ptr,
+                if (cwd_w) |c| c.ptr else null,
+                &si_ex.StartupInfo,
+                &pi,
+            ) == w.FALSE) {
+                return failResult(io, res, .appcontainer, w.GetLastError(), "CreateProcessW(AppContainer) failed");
+            }
+        } else {
+            if (w.CreateProcessAsUserW(
+                restricted_tok.?,
+                exe_w.ptr,
+                cmd_w.ptr,
+                null,
+                null,
+                w.TRUE,
+                creation_flags,
+                env_w.ptr,
+                if (cwd_w) |c| c.ptr else null,
+                &si_ex.StartupInfo,
+                &pi,
+            ) == w.FALSE) {
+                return failResult(io, res, .spawn, w.GetLastError(), "CreateProcessAsUserW(RestrictedToken) failed");
+            }
+        }
+
+        _ = w.CloseHandle(stdout_wr);
+        stdout_wr_open = false;
+        _ = w.CloseHandle(stderr_wr);
+        stderr_wr_open = false;
     }
 
     const child_proc = pi.hProcess.?;
@@ -884,11 +977,6 @@ pub fn executeIsolatedChild(
         _ = w.TerminateProcess(child_proc, 1);
         return failResult(io, res, .job_creation, err, "AssignProcessToJobObject failed");
     }
-
-    _ = w.CloseHandle(stdout_wr);
-    stdout_wr_open = false;
-    _ = w.CloseHandle(stderr_wr);
-    stderr_wr_open = false;
 
     var stdout_ctx = PipeDrainContext{
         .handle = stdout_rd,
@@ -936,8 +1024,12 @@ pub fn executeIsolatedChild(
         _ = w.WaitForSingleObject(child_proc, 2000);
     }
 
-    if (out_thr) |t| t.join();
-    if (err_thr) |t| t.join();
+    const drain_deadline = w.GetTickCount64() + 2000;
+    const out_grace: w.DWORD = @intCast(drain_deadline -| w.GetTickCount64());
+    joinPipeDrainBounded(out_thr, &stdout_ctx, out_grace);
+    const err_rem = drain_deadline -| w.GetTickCount64();
+    const err_grace: w.DWORD = @intCast(@max(err_rem, @as(u64, 50)));
+    joinPipeDrainBounded(err_thr, &stderr_ctx, err_grace);
     res.stdout_len = stdout_ctx.written;
     res.stderr_len = stderr_ctx.written;
     res.stdout_truncated = if (stdout_ctx.truncated) 1 else 0;
@@ -1064,7 +1156,7 @@ pub fn spawnStreamingChild(
     const env_slice = if (req.env_block_utf8) |p| p[0..req.env_block_len] else "";
     const rw_slice = if (req.rw_paths_utf8) |p| p[0..req.rw_paths_len] else "";
     const ro_slice = if (req.ro_paths_utf8) |p| p[0..req.ro_paths_len] else "";
-    const ac_name_slice = if (req.container_name_utf8) |p| p[0..req.container_name_len] else "wardline.sandbox.stream";
+    const raw_ac_name = if (req.container_name_utf8) |p| p[0..req.container_name_len] else "";
 
     const use_appcontainer = req.isolation_level >= @intFromEnum(common.WlIsolationLevel.l1_appcontainer);
     const exe_w = utf8ToWideZ(exe_slice) catch return failStream(out_handle, detail_ptr, detail_cap, out_detail_len, .invalid_arg, 0, "invalid executable UTF-8");
@@ -1116,7 +1208,7 @@ pub fn spawnStreamingChild(
     var pipe_sa = w.SECURITY_ATTRIBUTES{
         .nLength = @sizeOf(w.SECURITY_ATTRIBUTES),
         .lpSecurityDescriptor = null,
-        .bInheritHandle = w.TRUE,
+        .bInheritHandle = w.FALSE,
     };
     var stdin_rd: w.HANDLE = undefined;
     var stdin_wr: w.HANDLE = undefined;
@@ -1161,12 +1253,11 @@ pub fn spawnStreamingChild(
         _ = w.CloseHandle(stderr_wr);
     };
 
-    _ = w.SetHandleInformation(stdin_wr, w.HANDLE_FLAG_INHERIT, 0);
-    _ = w.SetHandleInformation(stdout_rd, w.HANDLE_FLAG_INHERIT, 0);
-    _ = w.SetHandleInformation(stderr_rd, w.HANDLE_FLAG_INHERIT, 0);
-
     var sec_caps = std.mem.zeroes(w.SECURITY_CAPABILITIES);
     if (use_appcontainer) {
+        const ac_name_slice = resolveUniqueContainerNameAlloc(raw_ac_name, "wardline.sandbox.stream") catch
+            return failStream(out_handle, detail_ptr, detail_cap, out_detail_len, .appcontainer, 0, "container name alloc failed");
+        defer alloc.free(ac_name_slice);
         const wname = utf8ToWideZ(ac_name_slice) catch return failStream(out_handle, detail_ptr, detail_cap, out_detail_len, .invalid_arg, 0, "invalid container name UTF-8");
         cleanup_ctx.ac_name_w = wname;
         if (exe_slice.len > 0) {
@@ -1257,21 +1348,55 @@ pub fn spawnStreamingChild(
         .lpAttributeList = attr_mem.ptr,
     };
 
+    var restricted_tok: ?w.HANDLE = null;
+    if (!use_appcontainer) {
+        restricted_tok = createLowRestrictedToken() catch {
+            return failStream(out_handle, detail_ptr, detail_cap, out_detail_len, .token_restriction, w.GetLastError(), "CreateRestrictedToken failed");
+        };
+    }
+    defer if (restricted_tok) |tok| {
+        _ = w.CloseHandle(tok);
+    };
+
     var pi = std.mem.zeroes(w.PROCESS_INFORMATION);
     const creation_flags = w.CREATE_SUSPENDED | w.CREATE_UNICODE_ENVIRONMENT | w.CREATE_NO_WINDOW | w.EXTENDED_STARTUPINFO_PRESENT;
 
-    if (use_appcontainer) {
-        if (w.CreateProcessW(exe_w.ptr, cmd_w.ptr, null, null, w.TRUE, creation_flags, env_w.ptr, if (cwd_w) |c| c.ptr else null, &si_ex.StartupInfo, &pi) == w.FALSE) {
-            return failStream(out_handle, detail_ptr, detail_cap, out_detail_len, .appcontainer, w.GetLastError(), "CreateProcessW(AppContainer streaming) failed");
+    {
+        spawn_handle_mutex.lock();
+        defer spawn_handle_mutex.unlock();
+
+        if (w.SetHandleInformation(stdin_rd, w.HANDLE_FLAG_INHERIT, w.HANDLE_FLAG_INHERIT) == w.FALSE or
+            w.SetHandleInformation(stdout_wr, w.HANDLE_FLAG_INHERIT, w.HANDLE_FLAG_INHERIT) == w.FALSE or
+            w.SetHandleInformation(stderr_wr, w.HANDLE_FLAG_INHERIT, w.HANDLE_FLAG_INHERIT) == w.FALSE)
+        {
+            const err = w.GetLastError();
+            _ = w.SetHandleInformation(stdin_rd, w.HANDLE_FLAG_INHERIT, 0);
+            _ = w.SetHandleInformation(stdout_wr, w.HANDLE_FLAG_INHERIT, 0);
+            _ = w.SetHandleInformation(stderr_wr, w.HANDLE_FLAG_INHERIT, 0);
+            return failStream(out_handle, detail_ptr, detail_cap, out_detail_len, .pipe, err, "SetHandleInformation(HANDLE_FLAG_INHERIT) failed");
         }
-    } else {
-        const restricted_tok = createLowRestrictedToken() catch {
-            return failStream(out_handle, detail_ptr, detail_cap, out_detail_len, .token_restriction, w.GetLastError(), "CreateRestrictedToken failed");
-        };
-        defer _ = w.CloseHandle(restricted_tok);
-        if (w.CreateProcessAsUserW(restricted_tok, exe_w.ptr, cmd_w.ptr, null, null, w.TRUE, creation_flags, env_w.ptr, if (cwd_w) |c| c.ptr else null, &si_ex.StartupInfo, &pi) == w.FALSE) {
-            return failStream(out_handle, detail_ptr, detail_cap, out_detail_len, .spawn, w.GetLastError(), "CreateProcessAsUserW(streaming) failed");
+        defer {
+            if (stdin_rd_open) _ = w.SetHandleInformation(stdin_rd, w.HANDLE_FLAG_INHERIT, 0);
+            if (stdout_wr_open) _ = w.SetHandleInformation(stdout_wr, w.HANDLE_FLAG_INHERIT, 0);
+            if (stderr_wr_open) _ = w.SetHandleInformation(stderr_wr, w.HANDLE_FLAG_INHERIT, 0);
         }
+
+        if (use_appcontainer) {
+            if (w.CreateProcessW(exe_w.ptr, cmd_w.ptr, null, null, w.TRUE, creation_flags, env_w.ptr, if (cwd_w) |c| c.ptr else null, &si_ex.StartupInfo, &pi) == w.FALSE) {
+                return failStream(out_handle, detail_ptr, detail_cap, out_detail_len, .appcontainer, w.GetLastError(), "CreateProcessW(AppContainer streaming) failed");
+            }
+        } else {
+            if (w.CreateProcessAsUserW(restricted_tok.?, exe_w.ptr, cmd_w.ptr, null, null, w.TRUE, creation_flags, env_w.ptr, if (cwd_w) |c| c.ptr else null, &si_ex.StartupInfo, &pi) == w.FALSE) {
+                return failStream(out_handle, detail_ptr, detail_cap, out_detail_len, .spawn, w.GetLastError(), "CreateProcessAsUserW(streaming) failed");
+            }
+        }
+
+        _ = w.CloseHandle(stdin_rd);
+        stdin_rd_open = false;
+        _ = w.CloseHandle(stdout_wr);
+        stdout_wr_open = false;
+        _ = w.CloseHandle(stderr_wr);
+        stderr_wr_open = false;
     }
 
     const child_proc = pi.hProcess.?;
@@ -1285,13 +1410,6 @@ pub fn spawnStreamingChild(
         _ = w.CloseHandle(child_proc);
         return failStream(out_handle, detail_ptr, detail_cap, out_detail_len, .job_creation, err, "AssignProcessToJobObject failed");
     }
-
-    _ = w.CloseHandle(stdin_rd);
-    stdin_rd_open = false;
-    _ = w.CloseHandle(stdout_wr);
-    stdout_wr_open = false;
-    _ = w.CloseHandle(stderr_wr);
-    stderr_wr_open = false;
 
     _ = w.ResumeThread(child_thread);
 
@@ -1424,4 +1542,33 @@ test "Windows RO-over-RW path prefix matching and write-deny mask disjointness (
     try std.testing.expectEqual(@as(usize, 4), @sizeOf(w.ACE_HEADER));
     try std.testing.expectEqual(@as(usize, 12), @sizeOf(w.ACCESS_ALLOWED_ACE));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(w.ACCESS_ALLOWED_ACE, "SidStart"));
+}
+
+test "Default AppContainer container_name generates unique <=64-char names and OsMutex locks cleanly (I6-P1)" {
+    var m: OsMutex = .{};
+    m.lock();
+    m.unlock();
+
+    const a = try resolveUniqueContainerNameAlloc("", "wardline.sandbox.default");
+    defer alloc.free(a);
+    const b = try resolveUniqueContainerNameAlloc("wardline.sandbox.default", "wardline.sandbox.default");
+    defer alloc.free(b);
+    const s1 = try resolveUniqueContainerNameAlloc("wardline.sandbox.stream", "wardline.sandbox.stream");
+    defer alloc.free(s1);
+    const s2 = try resolveUniqueContainerNameAlloc("wardline.sandbox.session", "wardline.sandbox.default");
+    defer alloc.free(s2);
+    const custom = try resolveUniqueContainerNameAlloc("wardline.custom.tenant42", "wardline.sandbox.default");
+    defer alloc.free(custom);
+
+    try std.testing.expect(!std.mem.eql(u8, a, b));
+    try std.testing.expect(!std.mem.eql(u8, b, s1));
+    try std.testing.expect(!std.mem.eql(u8, s1, s2));
+    try std.testing.expect(a.len <= 64);
+    try std.testing.expect(b.len <= 64);
+    try std.testing.expect(s1.len <= 64);
+    try std.testing.expect(s2.len <= 64);
+    try std.testing.expect(std.mem.startsWith(u8, a, "wardline.sandbox.default."));
+    try std.testing.expect(std.mem.startsWith(u8, s1, "wardline.sandbox.stream."));
+    try std.testing.expect(std.mem.startsWith(u8, s2, "wardline.sandbox.session."));
+    try std.testing.expectEqualStrings("wardline.custom.tenant42", custom);
 }

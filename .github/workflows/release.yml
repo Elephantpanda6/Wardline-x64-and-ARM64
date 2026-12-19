@@ -59,6 +59,13 @@ jobs:
           (cd "${STAGE}" && LC_ALL=C sha256sum wardline wardline-guard wardline-mcp wardline-verify wardline-guest-agent > SHA256SUMS)
           tar -czf "dist/${{ matrix.artifact }}.tar.gz" -C "${STAGE}" \
             wardline wardline-guard wardline-mcp wardline-verify wardline-guest-agent SHA256SUMS
+      - name: Build native Windows Hyper-V HCS runner
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          zig build hcs-runner -j1
       - name: Package release archive & per-binary SHA256SUMS (macOS)
         if: runner.os == 'macOS'
         run: |
@@ -69,9 +76,17 @@ jobs:
             cp "target/${{ matrix.target }}/release/${bin}" "${STAGE}/${bin}"
             chmod 0755 "${STAGE}/${bin}"
           done
-          (cd "${STAGE}" && LC_ALL=C shasum -a 256 wardline wardline-guard wardline-mcp wardline-verify wardline-guest-agent > SHA256SUMS)
+          SWIFT_TARGET="arm64-apple-macos12.0"
+          if [[ "${{ matrix.target }}" == "x86_64-apple-darwin" ]]; then
+            SWIFT_TARGET="x86_64-apple-macos12.0"
+          fi
+          swiftc -O -target "${SWIFT_TARGET}" platforms/macos/wardline-vz-runner.swift -o "${STAGE}/wardline-vz-runner"
+          chmod 0755 "${STAGE}/wardline-vz-runner"
+          codesign --force --sign - --entitlements platforms/macos/wardline-vz-runner.entitlements "${STAGE}/wardline-vz-runner"
+          codesign -d --entitlements :- "${STAGE}/wardline-vz-runner"
+          (cd "${STAGE}" && LC_ALL=C shasum -a 256 wardline wardline-guard wardline-mcp wardline-verify wardline-guest-agent wardline-vz-runner > SHA256SUMS)
           tar -czf "dist/${{ matrix.artifact }}.tar.gz" -C "${STAGE}" \
-            wardline wardline-guard wardline-mcp wardline-verify wardline-guest-agent SHA256SUMS
+            wardline wardline-guard wardline-mcp wardline-verify wardline-guest-agent wardline-vz-runner SHA256SUMS
       - name: Package release archive & per-binary SHA256SUMS (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -81,13 +96,18 @@ jobs:
           $stageDir = "dist/stage-${{ matrix.artifact }}"
           New-Item -ItemType Directory -Path "dist", $stageDir -Force | Out-Null
           $bins = @("wardline.exe", "wardline-guard.exe", "wardline-mcp.exe", "wardline-verify.exe", "wardline-guest-agent.exe")
-          $lines = foreach ($bin in $bins) {
+          $hcsRunner = "zig-out/bin/wardline-hcs-runner.exe"
+          if (-not (Test-Path $hcsRunner)) { throw "Missing Windows HCS runner binary: $hcsRunner" }
+          $lines = @(foreach ($bin in $bins) {
             $full = Join-Path $releaseDir $bin
             if (-not (Test-Path $full)) { throw "Missing release binary: $full" }
             Copy-Item -Path $full -Destination (Join-Path $stageDir $bin) -Force
             $hash = (Get-FileHash -Algorithm SHA256 -Path $full).Hash.ToLowerInvariant()
             "$hash  $bin"
-          }
+          })
+          Copy-Item -Path $hcsRunner -Destination (Join-Path $stageDir "wardline-hcs-runner.exe") -Force
+          $hcsHash = (Get-FileHash -Algorithm SHA256 -Path $hcsRunner).Hash.ToLowerInvariant()
+          $lines += "$hcsHash  wardline-hcs-runner.exe"
           [System.IO.File]::WriteAllText(
             (Join-Path $stageDir "SHA256SUMS"),
             (($lines -join "`n") + "`n"),

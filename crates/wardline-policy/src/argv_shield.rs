@@ -40,23 +40,15 @@ pub fn normalize_bin_stem(raw: &str) -> String {
     lower
 }
 
-/// Version-tolerant basename matcher (e.g. `python3.12`, `python3`, or PEP 703 `python3.13t`
-/// matches `python`), rejecting unrelated prefix or suffix collisions (e.g. `pythonista`,
-/// `shred`, `git-1evil`, `git.0shell`).
-pub fn bin_matches(candidate: &str, canonical: &str) -> bool {
-    let cand = normalize_bin_stem(candidate);
-    let canon = normalize_bin_stem(canonical);
+fn bin_matches_normalized(cand: &str, canon: &str) -> bool {
     if cand.is_empty() || canon.is_empty() {
         return false;
     }
     if cand == canon {
         return true;
     }
-    let allow_free_threaded_t = matches!(
-        canon.as_str(),
-        "python" | "python3" | "pythonw" | "pythonw3"
-    );
-    if let Some(rest) = cand.strip_prefix(&canon) {
+    let allow_free_threaded_t = matches!(canon, "python" | "python3" | "pythonw" | "pythonw3");
+    if let Some(rest) = cand.strip_prefix(canon) {
         if allow_free_threaded_t && canon.ends_with(|c: char| c.is_ascii_digit()) && rest == "t" {
             return true;
         }
@@ -82,6 +74,15 @@ pub fn bin_matches(candidate: &str, canonical: &str) -> bool {
         }
     }
     false
+}
+
+/// Version-tolerant basename matcher (e.g. `python3.12`, `python3`, or PEP 703 `python3.13t`
+/// matches `python`), rejecting unrelated prefix or suffix collisions (e.g. `pythonista`,
+/// `shred`, `git-1evil`, `git.0shell`).
+pub fn bin_matches(candidate: &str, canonical: &str) -> bool {
+    let cand = normalize_bin_stem(candidate);
+    let canon = normalize_bin_stem(canonical);
+    bin_matches_normalized(&cand, &canon)
 }
 
 fn is_env_assignment(tok: &str) -> bool {
@@ -1191,35 +1192,118 @@ pub fn unwrap_command(executable: &str, args: &[String]) -> Result<UnwrappedComm
     })
 }
 
-fn is_shell_binary(exe: &str) -> bool {
-    const SHELLS: &[&str] = &[
-        "sh",
-        "bash",
-        "dash",
-        "zsh",
-        "ksh",
-        "fish",
-        "ash",
-        "csh",
-        "tcsh",
-        "cmd",
-        "powershell",
-        "pwsh",
-    ];
-    SHELLS.iter().any(|s| bin_matches(exe, s))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShellFamily {
+    Posix,
+    Cmd,
+    PowerShell,
+    Fish,
 }
 
-fn is_interpreter_binary(exe: &str) -> bool {
-    const INTERPS: &[&str] = &[
-        "py", "python", "python2", "python3", "pythonw", "pythonw3", "pypy", "pypy3", "perl",
-        "ruby", "node", "nodejs", "lua", "luajit", "php", "bun", "deno",
-    ];
-    INTERPS.iter().any(|s| bin_matches(exe, s))
+impl ShellFamily {
+    const fn bit(self) -> u8 {
+        match self {
+            Self::Posix => 1 << 0,
+            Self::Cmd => 1 << 1,
+            Self::PowerShell => 1 << 2,
+            Self::Fish => 1 << 3,
+        }
+    }
 }
 
-fn is_awk_binary(exe: &str) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InterpFamily {
+    Python,
+    Node,
+    DenoBun,
+    Php,
+    Perl,
+    Lua,
+    Ruby,
+}
+
+impl InterpFamily {
+    const fn bit(self) -> u8 {
+        match self {
+            Self::Python => 1 << 0,
+            Self::Node => 1 << 1,
+            Self::DenoBun => 1 << 2,
+            Self::Php => 1 << 3,
+            Self::Perl => 1 << 4,
+            Self::Lua => 1 << 5,
+            Self::Ruby => 1 << 6,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArgBinClass {
+    Other,
+    Shell(ShellFamily),
+    Interp(InterpFamily),
+    Awk,
+    Env,
+    Busybox,
+    Find,
+}
+
+fn classify_bin_stem(stem: &str) -> ArgBinClass {
+    if stem.is_empty() {
+        return ArgBinClass::Other;
+    }
+    if bin_matches_normalized(stem, "cmd") {
+        return ArgBinClass::Shell(ShellFamily::Cmd);
+    }
+    if bin_matches_normalized(stem, "powershell") || bin_matches_normalized(stem, "pwsh") {
+        return ArgBinClass::Shell(ShellFamily::PowerShell);
+    }
+    if bin_matches_normalized(stem, "fish") {
+        return ArgBinClass::Shell(ShellFamily::Fish);
+    }
+    const POSIX_SHELLS: &[&str] = &["sh", "bash", "dash", "zsh", "ksh", "ash", "csh", "tcsh"];
+    if POSIX_SHELLS.iter().any(|s| bin_matches_normalized(stem, s)) {
+        return ArgBinClass::Shell(ShellFamily::Posix);
+    }
+
+    const PYTHONS: &[&str] = &[
+        "py", "python", "python2", "python3", "pythonw", "pythonw3", "pypy", "pypy3",
+    ];
+    if PYTHONS.iter().any(|s| bin_matches_normalized(stem, s)) {
+        return ArgBinClass::Interp(InterpFamily::Python);
+    }
+    if bin_matches_normalized(stem, "node") || bin_matches_normalized(stem, "nodejs") {
+        return ArgBinClass::Interp(InterpFamily::Node);
+    }
+    if bin_matches_normalized(stem, "deno") || bin_matches_normalized(stem, "bun") {
+        return ArgBinClass::Interp(InterpFamily::DenoBun);
+    }
+    if bin_matches_normalized(stem, "php") {
+        return ArgBinClass::Interp(InterpFamily::Php);
+    }
+    if bin_matches_normalized(stem, "perl") {
+        return ArgBinClass::Interp(InterpFamily::Perl);
+    }
+    if bin_matches_normalized(stem, "lua") || bin_matches_normalized(stem, "luajit") {
+        return ArgBinClass::Interp(InterpFamily::Lua);
+    }
+    if bin_matches_normalized(stem, "ruby") {
+        return ArgBinClass::Interp(InterpFamily::Ruby);
+    }
+
     const AWKS: &[&str] = &["awk", "gawk", "nawk", "mawk"];
-    AWKS.iter().any(|a| bin_matches(exe, a))
+    if AWKS.iter().any(|a| bin_matches_normalized(stem, a)) {
+        return ArgBinClass::Awk;
+    }
+    if bin_matches_normalized(stem, "env") {
+        return ArgBinClass::Env;
+    }
+    if bin_matches_normalized(stem, "busybox") || bin_matches_normalized(stem, "toybox") {
+        return ArgBinClass::Busybox;
+    }
+    if stem == "find" {
+        return ArgBinClass::Find;
+    }
+    ArgBinClass::Other
 }
 
 /// Detects whitespace-tolerant `system\s*\(` calls in a lowercased AWK program string.
@@ -1235,17 +1319,20 @@ fn has_awk_system_call(lower: &str) -> bool {
     false
 }
 
-fn is_shell_inline_flag(stem: &str, arg: &str) -> bool {
+fn is_shell_inline_flag_for_family(family: Option<ShellFamily>, arg: &str) -> bool {
     if arg == "-" {
         return true;
     }
+    if !arg.starts_with('-') && !arg.starts_with('/') {
+        return false;
+    }
     let al = arg.to_ascii_lowercase();
-    if (stem == "cmd" || bin_matches(stem, "cmd"))
+    if family == Some(ShellFamily::Cmd)
         && (al.starts_with("/c") || al.starts_with("/k") || al.starts_with("/r"))
     {
         return true;
     }
-    if bin_matches(stem, "powershell") || bin_matches(stem, "pwsh") {
+    if family == Some(ShellFamily::PowerShell) {
         let rest = al.strip_prefix('-').or_else(|| al.strip_prefix('/'));
         if let Some(rest) = rest {
             let key = rest.split_once(':').map(|(k, _)| k).unwrap_or(rest);
@@ -1281,7 +1368,7 @@ fn is_shell_inline_flag(stem: &str, arg: &str) -> bool {
             }
         }
     }
-    if bin_matches(stem, "fish")
+    if family == Some(ShellFamily::Fish)
         && (matches!(
             al.as_str(),
             "--command" | "--init-command" | "--interactive"
@@ -1314,8 +1401,8 @@ fn is_shell_inline_flag(stem: &str, arg: &str) -> bool {
         || short_has_bad
 }
 
-fn is_interpreter_inline_flag(
-    exe: &str,
+fn is_interpreter_inline_flag_for_family(
+    family: InterpFamily,
     arg: &str,
     is_first_non_flag: bool,
     secondary_scan: bool,
@@ -1323,25 +1410,20 @@ fn is_interpreter_inline_flag(
     if arg == "-" {
         return true;
     }
-    let is_python = bin_matches(exe, "py")
-        || bin_matches(exe, "python")
-        || bin_matches(exe, "python3")
-        || bin_matches(exe, "python2")
-        || bin_matches(exe, "pythonw")
-        || bin_matches(exe, "pythonw3")
-        || bin_matches(exe, "pypy")
-        || bin_matches(exe, "pypy3");
-    let is_node = bin_matches(exe, "node") || bin_matches(exe, "nodejs");
-    let is_deno_or_bun = bin_matches(exe, "deno") || bin_matches(exe, "bun");
-    let is_php = bin_matches(exe, "php");
-    let is_perl = bin_matches(exe, "perl");
-    let is_lua = bin_matches(exe, "lua") || bin_matches(exe, "luajit");
     if (is_first_non_flag || !secondary_scan)
-        && is_deno_or_bun
+        && family == InterpFamily::DenoBun
         && (arg.eq_ignore_ascii_case("eval") || arg.eq_ignore_ascii_case("repl"))
     {
         return true;
     }
+    if !arg.starts_with('-') {
+        return false;
+    }
+    let is_python = family == InterpFamily::Python;
+    let is_node = family == InterpFamily::Node;
+    let is_php = family == InterpFamily::Php;
+    let is_perl = family == InterpFamily::Perl;
+    let is_lua = family == InterpFamily::Lua;
     let al = arg.to_ascii_lowercase();
     if matches!(
         al.as_str(),
@@ -1377,7 +1459,7 @@ fn is_interpreter_inline_flag(
     {
         return true;
     }
-    if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+    if !arg.starts_with("--") && arg.len() > 1 {
         for ch in arg[1..].chars() {
             let bad = matches!(ch, 'c' | 'e' | 'E' | 'p' | 'r' | 'R' | 'x' | 'i')
                 || (is_node && ch == 'P')
@@ -1402,8 +1484,9 @@ pub fn inspect_argv(
 ) -> Result<(), (String, String)> {
     let exe = cmd.executable.as_str();
     let stem = normalize_bin_stem(exe);
+    let exe_class = classify_bin_stem(&stem);
 
-    if stem == "find" {
+    if exe_class == ArgBinClass::Find {
         for arg in &cmd.args {
             let al = arg.to_ascii_lowercase();
             if matches!(al.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
@@ -1415,56 +1498,63 @@ pub fn inspect_argv(
         }
     }
 
-    if is_awk_binary(exe) {
+    if exe_class == ArgBinClass::Awk {
         return Err((
             format!("'{stem}' blocked outright: inline AWK programs can invoke system() shell escapes"),
             "Replace inline awk text processing with an allowlisted fixed binary or host file broker read.".into(),
         ));
     }
 
-    if is_shell_binary(exe) && !allow_inline_shell {
-        let mut saw_double_dash = false;
-        let mut i = 0usize;
-        while i < cmd.args.len() {
-            let arg = &cmd.args[i];
-            if arg == "--" {
-                saw_double_dash = true;
-                i += 1;
-                continue;
-            }
-            if !saw_double_dash {
-                let al = arg.to_ascii_lowercase();
-                if is_shell_inline_flag(&stem, arg) {
-                    return Err((
-                        format!("shell '{stem}' inline/startup/interactive flag '{arg}' blocked by argv shield"),
-                        "Set [execution].allow_inline_shell = true only if inline shell evaluation is strictly intended.".into(),
-                    ));
-                }
-                if matches!(al.as_str(), "-o" | "+o") {
-                    i += 2;
-                    continue;
-                }
-                if al.starts_with('-') || (stem == "cmd" && al.starts_with('/')) {
+    if let ArgBinClass::Shell(shell_family) = exe_class {
+        if !allow_inline_shell {
+            let mut saw_double_dash = false;
+            let mut i = 0usize;
+            while i < cmd.args.len() {
+                let arg = &cmd.args[i];
+                if arg == "--" {
+                    saw_double_dash = true;
                     i += 1;
                     continue;
                 }
+                if !saw_double_dash {
+                    let al = arg.to_ascii_lowercase();
+                    if is_shell_inline_flag_for_family(Some(shell_family), arg) {
+                        return Err((
+                            format!("shell '{stem}' inline/startup/interactive flag '{arg}' blocked by argv shield"),
+                            "Set [execution].allow_inline_shell = true only if inline shell evaluation is strictly intended.".into(),
+                        ));
+                    }
+                    if matches!(al.as_str(), "-o" | "+o") {
+                        i += 2;
+                        continue;
+                    }
+                    if al.starts_with('-') || (stem == "cmd" && al.starts_with('/')) {
+                        i += 1;
+                        continue;
+                    }
+                }
+                // Positional script path passed to a shell executes arbitrary shell code (e.g. `sh ./payload.sh`).
+                return Err((
+                    format!(
+                        "shell '{stem}' positional script argument '{arg}' blocked when allow_inline_shell = false"
+                    ),
+                    "Invoke a compiled allowlisted binary directly, or set [execution].allow_inline_shell = true only if shell execution is intended.".into(),
+                ));
             }
-            // Positional script path passed to a shell executes arbitrary shell code (e.g. `sh ./payload.sh`).
-            return Err((
-                format!(
-                    "shell '{stem}' positional script argument '{arg}' blocked when allow_inline_shell = false"
-                ),
-                "Invoke a compiled allowlisted binary directly, or set [execution].allow_inline_shell = true only if shell execution is intended.".into(),
-            ));
         }
     }
 
-    if is_interpreter_binary(exe) {
+    if let ArgBinClass::Interp(interp_family) = exe_class {
         for arg in &cmd.args {
             if arg == "--" {
                 break;
             }
-            if is_interpreter_inline_flag(exe, arg, !arg.starts_with('-'), false) {
+            if is_interpreter_inline_flag_for_family(
+                interp_family,
+                arg,
+                !arg.starts_with('-'),
+                false,
+            ) {
                 return Err((
                     format!(
                         "interpreter '{stem}' inline-execution flag '{arg}' blocked by argv shield"
@@ -1477,174 +1567,237 @@ pub fn inspect_argv(
 
     // Secondary full-argv scan: catches embedded shells, interpreters, AWK programs,
     // `env`/`busybox` wrappers, and `find -exec` trampolines hidden behind unknown wrappers
-    // (e.g. `eatmydata`, `faketime`).
-    for k in 0..cmd.args.len() {
+    // (e.g. `eatmydata`, `faketime`). Pre-classify each token once and track per-category
+    // visited state so each category performs at most one tail scan -> O(N) total.
+    let arg_classes: Vec<ArgBinClass> = cmd
+        .args
+        .iter()
+        .map(|tok| classify_bin_stem(&normalize_bin_stem(tok)))
+        .collect();
+
+    let mut scanned_shell_families: u8 = 0;
+    let mut scanned_interp_families: u8 = 0;
+    let mut scanned_awk = false;
+    let mut scanned_env = false;
+    let mut scanned_busybox = false;
+    let mut scanned_find = false;
+    let mut deno_bun_seen_count = 0usize;
+    let mut deno_bun_visited: Option<Vec<u8>> = None;
+
+    for (k, &tok_class) in arg_classes.iter().enumerate() {
+        if k + 1 >= cmd.args.len() {
+            break;
+        }
         let tok = &cmd.args[k];
-        let tok_stem = normalize_bin_stem(tok);
 
-        if !allow_inline_shell && is_shell_binary(tok) {
-            let mut saw_double_dash = false;
-            for next_arg in &cmd.args[k + 1..] {
-                if saw_double_dash {
-                    return Err((
-                        format!(
-                            "embedded shell '{tok}' positional script argument '{next_arg}' after '--' blocked by full-argv shield"
-                        ),
-                        "Invoke an approved binary directly without wrapping a shell script.".into(),
-                    ));
-                }
-                if next_arg == "--" {
-                    saw_double_dash = true;
-                    continue;
-                }
-                if is_shell_inline_flag(&tok_stem, next_arg) {
-                    return Err((
-                        format!(
-                            "embedded shell '{tok}' with inline/startup/interactive flag '{next_arg}' blocked by full-argv shield"
-                        ),
-                        "Invoke an approved binary directly without wrapping an inline shell command.".into(),
-                    ));
-                }
-                let nl = next_arg.to_ascii_lowercase();
-                let is_script_path = next_arg.contains('/')
-                    || next_arg.contains('\\')
-                    || [
-                        ".sh", ".bash", ".zsh", ".ksh", ".ash", ".ps1", ".bat", ".cmd",
-                    ]
-                    .iter()
-                    .any(|ext| nl.ends_with(ext));
-                if is_script_path {
-                    return Err((
-                        format!(
-                            "embedded shell '{tok}' with script path '{next_arg}' blocked by full-argv shield"
-                        ),
-                        "Invoke an approved binary directly without wrapping a shell script.".into(),
-                    ));
-                }
-            }
-        }
-
-        if is_interpreter_binary(tok) {
-            let mut seen_non_flag = false;
-            let mut prev_was_long_flag = false;
-            for next_arg in &cmd.args[k + 1..] {
-                let is_first_non_flag = !seen_non_flag && !next_arg.starts_with('-');
-                if is_interpreter_inline_flag(tok, next_arg, is_first_non_flag, true) {
-                    return Err((
-                        format!(
-                            "embedded interpreter '{tok}' with inline-execution flag '{next_arg}' blocked by full-argv shield"
-                        ),
-                        "Invoke an audited script path directly without wrapping inline interpreter code.".into(),
-                    ));
-                }
-                if next_arg.starts_with("--") && next_arg.len() > 2 && !next_arg.contains('=') {
-                    prev_was_long_flag = true;
-                } else if prev_was_long_flag && !next_arg.starts_with('-') {
-                    prev_was_long_flag = false;
-                } else {
-                    prev_was_long_flag = false;
-                    if !next_arg.starts_with('-') {
-                        seen_non_flag = true;
+        match tok_class {
+            ArgBinClass::Other => {}
+            ArgBinClass::Shell(family) => {
+                let bit = family.bit();
+                if !allow_inline_shell && (scanned_shell_families & bit) == 0 {
+                    scanned_shell_families |= bit;
+                    let mut saw_double_dash = false;
+                    for next_arg in &cmd.args[k + 1..] {
+                        if saw_double_dash {
+                            return Err((
+                                format!(
+                                    "embedded shell '{tok}' positional script argument '{next_arg}' after '--' blocked by full-argv shield"
+                                ),
+                                "Invoke an approved binary directly without wrapping a shell script.".into(),
+                            ));
+                        }
+                        if next_arg == "--" {
+                            saw_double_dash = true;
+                            continue;
+                        }
+                        if is_shell_inline_flag_for_family(Some(family), next_arg) {
+                            return Err((
+                                format!(
+                                    "embedded shell '{tok}' with inline/startup/interactive flag '{next_arg}' blocked by full-argv shield"
+                                ),
+                                "Invoke an approved binary directly without wrapping an inline shell command.".into(),
+                            ));
+                        }
+                        let nl = next_arg.to_ascii_lowercase();
+                        let is_script_path = next_arg.contains('/')
+                            || next_arg.contains('\\')
+                            || [
+                                ".sh", ".bash", ".zsh", ".ksh", ".ash", ".ps1", ".bat", ".cmd",
+                            ]
+                            .iter()
+                            .any(|ext| nl.ends_with(ext));
+                        if is_script_path {
+                            return Err((
+                                format!(
+                                    "embedded shell '{tok}' with script path '{next_arg}' blocked by full-argv shield"
+                                ),
+                                "Invoke an approved binary directly without wrapping a shell script.".into(),
+                            ));
+                        }
                     }
                 }
             }
-        }
-
-        if is_awk_binary(tok) && k + 1 < cmd.args.len() {
-            for next_arg in &cmd.args[k + 1..] {
-                let nl = next_arg.to_ascii_lowercase();
-                let short_cluster_bad = next_arg.starts_with('-')
-                    && !next_arg.starts_with("--")
-                    && next_arg[1..]
-                        .chars()
-                        .any(|ch| matches!(ch.to_ascii_lowercase(), 'f' | 'e' | 'l' | 'i'));
-                if next_arg.contains('{')
-                    || has_awk_system_call(&nl)
-                    || nl.contains("getline")
-                    || nl.starts_with("-f")
-                    || nl.starts_with("-e")
-                    || nl.starts_with("-l")
-                    || nl.starts_with("-i")
-                    || nl.starts_with("--source")
-                    || nl.starts_with("--file")
-                    || nl.starts_with("--load")
-                    || nl.starts_with("--include")
-                    || nl == "--exec"
-                    || nl.starts_with("--exec=")
-                    || short_cluster_bad
-                {
-                    return Err((
-                        format!(
-                            "embedded AWK invocation '{tok}' with program/flag '{next_arg}' blocked by full-argv shield"
-                        ),
-                        "Replace embedded awk text processing with an allowlisted fixed binary or host file broker read.".into(),
-                    ));
+            ArgBinClass::Interp(family) => {
+                let bit = family.bit();
+                if (scanned_interp_families & bit) == 0 {
+                    scanned_interp_families |= bit;
+                    for next_arg in &cmd.args[k + 1..] {
+                        if is_interpreter_inline_flag_for_family(family, next_arg, false, true) {
+                            return Err((
+                                format!(
+                                    "embedded interpreter '{tok}' with inline-execution flag '{next_arg}' blocked by full-argv shield"
+                                ),
+                                "Invoke an audited script path directly without wrapping inline interpreter code.".into(),
+                            ));
+                        }
+                    }
                 }
-            }
-        }
-
-        if bin_matches(tok, "env") && k + 1 < cmd.args.len() {
-            for next_arg in &cmd.args[k + 1..] {
-                let nl = next_arg.to_ascii_lowercase();
-                let is_split_flag = nl == "--split-string"
-                    || nl.starts_with("--split-string=")
-                    || (next_arg.starts_with('-')
-                        && !next_arg.starts_with("--")
-                        && next_arg[1..].contains('S'));
-                if is_split_flag {
-                    return Err((
-                        format!(
-                            "embedded 'env' split-string flag '{next_arg}' blocked by full-argv shield"
-                        ),
-                        "Invoke an approved binary directly without wrapping 'env -S/--split-string'.".into(),
-                    ));
-                }
-                if is_env_assignment(next_arg) {
-                    let key = next_arg.split_once('=').map(|(k, _)| k).unwrap_or("");
-                    if is_dangerous_env_key(key) {
-                        return Err((
-                            format!(
-                                "embedded 'env' assignment to dangerous variable '{key}' blocked by full-argv shield"
-                            ),
-                            "Remove dangerous environment overrides such as LD_PRELOAD/PYTHONPATH/BASH_ENV.".into(),
-                        ));
+                if family == InterpFamily::DenoBun {
+                    deno_bun_seen_count += 1;
+                    if deno_bun_seen_count == 2 {
+                        deno_bun_visited = Some(vec![0u8; cmd.args.len()]);
+                    }
+                    let mut prev_was_long_flag = false;
+                    for (j, next_arg) in cmd.args.iter().enumerate().skip(k + 1) {
+                        if let Some(ref mut vis) = deno_bun_visited {
+                            let state_bit = 1u8 << u8::from(prev_was_long_flag);
+                            if (vis[j] & state_bit) != 0 {
+                                break;
+                            }
+                            vis[j] |= state_bit;
+                        }
+                        if !next_arg.starts_with('-')
+                            && (next_arg.eq_ignore_ascii_case("eval")
+                                || next_arg.eq_ignore_ascii_case("repl"))
+                        {
+                            return Err((
+                                format!(
+                                    "embedded interpreter '{tok}' with inline-execution flag '{next_arg}' blocked by full-argv shield"
+                                ),
+                                "Invoke an audited script path directly without wrapping inline interpreter code.".into(),
+                            ));
+                        }
+                        if next_arg.starts_with("--")
+                            && next_arg.len() > 2
+                            && !next_arg.contains('=')
+                        {
+                            prev_was_long_flag = true;
+                        } else if prev_was_long_flag && !next_arg.starts_with('-') {
+                            prev_was_long_flag = false;
+                        } else {
+                            prev_was_long_flag = false;
+                            if !next_arg.starts_with('-') {
+                                break;
+                            }
+                        }
                     }
                 }
             }
-        }
-
-        if (bin_matches(tok, "busybox") || bin_matches(tok, "toybox")) && k + 1 < cmd.args.len() {
-            for next_arg in &cmd.args[k + 1..] {
-                let nl = next_arg.to_ascii_lowercase();
-                if is_shell_binary(next_arg)
-                    || is_awk_binary(next_arg)
-                    || is_interpreter_binary(next_arg)
-                    || is_shell_inline_flag("", next_arg)
-                    || next_arg.starts_with("./")
-                    || next_arg.starts_with(".\\")
-                    || next_arg.starts_with('/')
-                    || nl.ends_with(".sh")
-                {
-                    return Err((
-                        format!(
-                            "embedded 'busybox'/'toybox' invocation '{tok}' with applet/argument '{next_arg}' blocked by full-argv shield"
-                        ),
-                        "Invoke an approved binary directly without wrapping busybox/toybox applets.".into(),
-                    ));
+            ArgBinClass::Awk => {
+                if !scanned_awk {
+                    scanned_awk = true;
+                    for next_arg in &cmd.args[k + 1..] {
+                        let nl = next_arg.to_ascii_lowercase();
+                        let short_cluster_bad = next_arg.starts_with('-')
+                            && !next_arg.starts_with("--")
+                            && next_arg[1..]
+                                .chars()
+                                .any(|ch| matches!(ch.to_ascii_lowercase(), 'f' | 'e' | 'l' | 'i'));
+                        if next_arg.contains('{')
+                            || has_awk_system_call(&nl)
+                            || nl.contains("getline")
+                            || nl.starts_with("-f")
+                            || nl.starts_with("-e")
+                            || nl.starts_with("-l")
+                            || nl.starts_with("-i")
+                            || nl.starts_with("--source")
+                            || nl.starts_with("--file")
+                            || nl.starts_with("--load")
+                            || nl.starts_with("--include")
+                            || nl == "--exec"
+                            || nl.starts_with("--exec=")
+                            || short_cluster_bad
+                        {
+                            return Err((
+                                format!(
+                                    "embedded AWK invocation '{tok}' with program/flag '{next_arg}' blocked by full-argv shield"
+                                ),
+                                "Replace embedded awk text processing with an allowlisted fixed binary or host file broker read.".into(),
+                            ));
+                        }
+                    }
                 }
             }
-        }
-
-        if tok_stem == "find" && k + 1 < cmd.args.len() {
-            for next_arg in &cmd.args[k + 1..] {
-                let nl = next_arg.to_ascii_lowercase();
-                if matches!(nl.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
-                    return Err((
-                        format!(
-                            "embedded 'find' command-execution predicate '{next_arg}' blocked by full-argv shield"
-                        ),
-                        "Use 'find' strictly for path listing without -exec/-execdir/-ok/-okdir predicates.".into(),
-                    ));
+            ArgBinClass::Env => {
+                if !scanned_env {
+                    scanned_env = true;
+                    for next_arg in &cmd.args[k + 1..] {
+                        let nl = next_arg.to_ascii_lowercase();
+                        let is_split_flag = nl == "--split-string"
+                            || nl.starts_with("--split-string=")
+                            || (next_arg.starts_with('-')
+                                && !next_arg.starts_with("--")
+                                && next_arg[1..].contains('S'));
+                        if is_split_flag {
+                            return Err((
+                                format!(
+                                    "embedded 'env' split-string flag '{next_arg}' blocked by full-argv shield"
+                                ),
+                                "Invoke an approved binary directly without wrapping 'env -S/--split-string'.".into(),
+                            ));
+                        }
+                        if is_env_assignment(next_arg) {
+                            let key = next_arg.split_once('=').map(|(k, _)| k).unwrap_or("");
+                            if is_dangerous_env_key(key) {
+                                return Err((
+                                    format!(
+                                        "embedded 'env' assignment to dangerous variable '{key}' blocked by full-argv shield"
+                                    ),
+                                    "Remove dangerous environment overrides such as LD_PRELOAD/PYTHONPATH/BASH_ENV.".into(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            ArgBinClass::Busybox => {
+                if !scanned_busybox {
+                    scanned_busybox = true;
+                    for (j, next_arg) in cmd.args.iter().enumerate().skip(k + 1) {
+                        let nl = next_arg.to_ascii_lowercase();
+                        if matches!(
+                            arg_classes[j],
+                            ArgBinClass::Shell(_) | ArgBinClass::Awk | ArgBinClass::Interp(_)
+                        ) || is_shell_inline_flag_for_family(None, next_arg)
+                            || next_arg.starts_with("./")
+                            || next_arg.starts_with(".\\")
+                            || next_arg.starts_with('/')
+                            || nl.ends_with(".sh")
+                        {
+                            return Err((
+                                format!(
+                                    "embedded 'busybox'/'toybox' invocation '{tok}' with applet/argument '{next_arg}' blocked by full-argv shield"
+                                ),
+                                "Invoke an approved binary directly without wrapping busybox/toybox applets.".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+            ArgBinClass::Find => {
+                if !scanned_find {
+                    scanned_find = true;
+                    for next_arg in &cmd.args[k + 1..] {
+                        let nl = next_arg.to_ascii_lowercase();
+                        if matches!(nl.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+                            return Err((
+                                format!(
+                                    "embedded 'find' command-execution predicate '{next_arg}' blocked by full-argv shield"
+                                ),
+                                "Use 'find' strictly for path listing without -exec/-execdir/-ok/-okdir predicates.".into(),
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -2076,5 +2229,122 @@ mod tests {
         let unwrapped = unwrap_command("/usr/bin/env/", &["sh".into(), "-".into()]).unwrap();
         assert_eq!(unwrapped.executable, "sh");
         assert!(inspect_argv(&unwrapped, false).is_err());
+    }
+
+    #[test]
+    fn secondary_scanner_is_linear_on_repeated_tokens_and_preserves_deny_behavior() {
+        for word in [
+            "python", "sh", "awk", "env", "find", "busybox", "deno", "bun",
+        ] {
+            let cmd = UnwrappedCommand {
+                executable: "grep".into(),
+                args: vec![word.into(); 5_000],
+                wrapper_chain: vec![],
+                wrapper_paths: vec![],
+            };
+            let start = std::time::Instant::now();
+            assert!(
+                inspect_argv(&cmd, false).is_ok(),
+                "expected benign repeated 'grep {word}...' to remain allowed"
+            );
+            let budget = if cfg!(debug_assertions) {
+                std::time::Duration::from_secs(1)
+            } else {
+                std::time::Duration::from_millis(200)
+            };
+            assert!(
+                start.elapsed() < budget,
+                "secondary scan for 5000x '{word}' took {:?}",
+                start.elapsed()
+            );
+        }
+
+        // Adversarial interleaved `deno --flag deno --flag ...` must also stay linear.
+        let mut interleaved = Vec::with_capacity(5_000);
+        for _ in 0..2_500 {
+            interleaved.push("deno".to_string());
+            interleaved.push("--quiet".to_string());
+        }
+        let deno_cmd = UnwrappedCommand {
+            executable: "grep".into(),
+            args: interleaved,
+            wrapper_chain: vec![],
+            wrapper_paths: vec![],
+        };
+        let start = std::time::Instant::now();
+        assert!(inspect_argv(&deno_cmd, false).is_ok());
+        let deno_budget = if cfg!(debug_assertions) {
+            std::time::Duration::from_secs(1)
+        } else {
+            std::time::Duration::from_millis(200)
+        };
+        assert!(
+            start.elapsed() < deno_budget,
+            "interleaved deno --quiet scan took {:?}",
+            start.elapsed()
+        );
+
+        // Preserve 100% of deny behavior even after many repeated benign tokens and across families.
+        let deny_cases: Vec<Vec<&str>> = vec![
+            {
+                let mut v = vec!["python"; 50];
+                v.extend(["-c", "import os"]);
+                v
+            },
+            {
+                let mut v = vec!["sh"; 50];
+                v.extend(["-c", "id"]);
+                v
+            },
+            {
+                let mut v = vec!["sh"; 50];
+                v.extend(["pwsh", "-enc", "AAAA"]);
+                v
+            },
+            {
+                let mut v = vec!["ruby"; 50];
+                v.extend(["php", "-a"]);
+                v
+            },
+            {
+                let mut v = vec!["deno", "README.md"];
+                v.extend(["deno"; 50]);
+                v.extend(["--config", "deno.json", "eval", "1+1"]);
+                v
+            },
+            {
+                let mut v = vec!["awk"; 50];
+                v.push("{print}");
+                v
+            },
+            {
+                let mut v = vec!["env"; 50];
+                v.extend(["-S", "sh -c id"]);
+                v
+            },
+            {
+                let mut v = vec!["find"; 50];
+                v.extend(["-exec", "id"]);
+                v
+            },
+            {
+                let mut v = vec!["busybox"; 50];
+                v.push("sh");
+                v
+            },
+        ];
+        for args in deny_cases {
+            let cmd = UnwrappedCommand {
+                executable: "grep".into(),
+                args: args.into_iter().map(String::from).collect(),
+                wrapper_chain: vec![],
+                wrapper_paths: vec![],
+            };
+            assert!(
+                inspect_argv(&cmd, false).is_err(),
+                "expected secondary scanner to block trailing payload in {:?}",
+                &cmd.args[cmd.args.len().saturating_sub(4)..]
+            );
+        }
     }
 }

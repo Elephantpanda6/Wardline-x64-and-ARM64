@@ -1,10 +1,11 @@
 use std::io;
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use thiserror::Error;
 
-use crate::daemon::GuardEngine;
+use crate::daemon::{handle_request_mutex, GuardEngine, GuardEngineSlot};
 use crate::protocol::{encode_frame, GuardRequest, GuardResponse, MAX_IPC_FRAME_BYTES};
 
 #[derive(Debug, Error)]
@@ -44,9 +45,12 @@ fn encode_response_frame(resp: &GuardResponse) -> Result<Vec<u8>, String> {
     }
 }
 
-fn dispatch_payload(engine: &mut GuardEngine, payload: &[u8]) -> Result<Vec<u8>, String> {
+fn dispatch_payload_mutex<S: GuardEngineSlot>(
+    engine: &Mutex<S>,
+    payload: &[u8],
+) -> Result<Vec<u8>, String> {
     let resp = match serde_json::from_slice::<GuardRequest>(payload) {
-        Ok(req) => engine.handle_request(req),
+        Ok(req) => handle_request_mutex(engine, req),
         Err(e) => GuardResponse::Error {
             code: "invalid_json".into(),
             message: e.to_string(),
@@ -63,9 +67,9 @@ fn invalid_len_frame(len: usize) -> Result<Vec<u8>, String> {
     encode_frame(&resp)
 }
 
-pub fn serve_hardened_pipe(
+fn serve_hardened_pipe_mutex<S: GuardEngineSlot + Send>(
     pipe_name: &str,
-    engine: &mut GuardEngine,
+    engine: &Mutex<S>,
     stop: Arc<AtomicBool>,
     max_sessions: Option<usize>,
     ready_signal: Option<std::sync::mpsc::Sender<()>>,
@@ -74,30 +78,52 @@ pub fn serve_hardened_pipe(
     {
         wardline_sandbox::harden_current_process_dacl()?;
         let raw_pipe = wardline_sandbox::create_hardened_pipe(pipe_name)?;
-        wardline_platform::ipc::serve_win32_handle(
-            raw_pipe,
+        wardline_platform::ipc::serve_win32_pipe_concurrent(
+            pipe_name,
+            raw_pipe as isize,
             MAX_IPC_FRAME_BYTES,
             &stop,
             max_sessions,
             ready_signal,
-            |payload| dispatch_payload(engine, payload),
+            |payload| dispatch_payload_mutex(engine, payload),
             invalid_len_frame,
         )?;
         Ok(())
     }
     #[cfg(unix)]
     {
-        wardline_platform::ipc::serve_unix_uds(
+        wardline_platform::ipc::serve_unix_uds_concurrent(
             pipe_name,
             MAX_IPC_FRAME_BYTES,
             &stop,
             max_sessions,
             ready_signal,
-            |payload| dispatch_payload(engine, payload),
+            |payload| dispatch_payload_mutex(engine, payload),
             invalid_len_frame,
         )?;
         Ok(())
     }
+}
+
+pub fn serve_hardened_pipe_concurrent(
+    pipe_name: &str,
+    engine: &Mutex<GuardEngine>,
+    stop: Arc<AtomicBool>,
+    max_sessions: Option<usize>,
+    ready_signal: Option<std::sync::mpsc::Sender<()>>,
+) -> Result<(), PipeError> {
+    serve_hardened_pipe_mutex(pipe_name, engine, stop, max_sessions, ready_signal)
+}
+
+pub fn serve_hardened_pipe(
+    pipe_name: &str,
+    engine: &mut GuardEngine,
+    stop: Arc<AtomicBool>,
+    max_sessions: Option<usize>,
+    ready_signal: Option<std::sync::mpsc::Sender<()>>,
+) -> Result<(), PipeError> {
+    let shared = Mutex::new(engine);
+    serve_hardened_pipe_mutex(pipe_name, &shared, stop, max_sessions, ready_signal)
 }
 
 pub struct PipeClient {
@@ -110,6 +136,19 @@ impl PipeClient {
         Ok(Self { inner })
     }
 
+    pub fn connect_with_timeout(
+        pipe_name: &str,
+        connect_timeout: Duration,
+        io_timeout: Duration,
+    ) -> Result<Self, PipeError> {
+        let inner = wardline_platform::ipc::LocalIpcClient::connect_with_timeout(
+            pipe_name,
+            connect_timeout,
+            io_timeout,
+        )?;
+        Ok(Self { inner })
+    }
+
     pub fn request(&mut self, req: &GuardRequest) -> Result<GuardResponse, PipeError> {
         let wire = encode_frame(req).map_err(PipeError::Frame)?;
         let body = self.inner.exchange_framed(&wire, MAX_IPC_FRAME_BYTES)?;
@@ -119,6 +158,16 @@ impl PipeClient {
 
 pub fn send_pipe_request(pipe_name: &str, req: &GuardRequest) -> Result<GuardResponse, PipeError> {
     let mut client = PipeClient::connect(pipe_name)?;
+    client.request(req)
+}
+
+pub fn send_pipe_request_with_timeout(
+    pipe_name: &str,
+    req: &GuardRequest,
+    connect_timeout: Duration,
+    io_timeout: Duration,
+) -> Result<GuardResponse, PipeError> {
+    let mut client = PipeClient::connect_with_timeout(pipe_name, connect_timeout, io_timeout)?;
     client.request(req)
 }
 
