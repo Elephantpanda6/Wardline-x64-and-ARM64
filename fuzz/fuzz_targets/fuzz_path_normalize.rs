@@ -43,10 +43,18 @@ fuzz_target!(|data: &[u8]| {
 
         if let Ok(host_norm) = normalize_host_lexical_path(raw) {
             assert!(!host_norm.contains('\0'));
-            assert!(
-                !host_norm.split(['/', '\\']).any(|seg| seg == ".."),
-                "uncollapsed '..' in normalized host path: {host_norm:?}"
-            );
+            let uses_win = cfg!(windows) || looks_like_windows_path(raw);
+            if uses_win {
+                assert!(
+                    !host_norm.split(['/', '\\']).any(|seg| seg == ".."),
+                    "uncollapsed '..' in normalized host path: {host_norm:?}"
+                );
+            } else {
+                assert!(
+                    !host_norm.split('/').any(|seg| seg == ".."),
+                    "uncollapsed '..' in normalized host path: {host_norm:?}"
+                );
+            }
             if cfg!(windows) || looks_like_windows_path(raw) == looks_like_windows_path(&host_norm)
             {
                 assert_eq!(

@@ -744,7 +744,12 @@ fn stress_fuzz_core_binary_path_and_destination() {
 
         if let Ok(host_norm) = normalize_host_lexical_path(&raw_path) {
             assert!(!host_norm.contains('\0'));
-            assert!(!host_norm.split(['/', '\\']).any(|seg| seg == ".."));
+            let uses_win = cfg!(windows) || looks_like_windows_path(&raw_path);
+            if uses_win {
+                assert!(!host_norm.split(['/', '\\']).any(|seg| seg == ".."));
+            } else {
+                assert!(!host_norm.split('/').any(|seg| seg == ".."));
+            }
             if cfg!(windows)
                 || looks_like_windows_path(&raw_path) == looks_like_windows_path(&host_norm)
             {
