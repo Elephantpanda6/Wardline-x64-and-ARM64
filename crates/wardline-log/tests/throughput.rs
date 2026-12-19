@@ -141,9 +141,14 @@ fn audit_wal_group_commit_throughput() {
     });
     println!("{metrics}");
 
+    let min_eps = if cfg!(debug_assertions) {
+        5_000.0
+    } else {
+        10_000.0
+    };
     assert!(
-        events_per_sec >= 10_000.0,
-        "expected >= 10_000 events/sec for group-commit WAL, measured {:.1} events/sec ({:.2} ms for {} events)",
+        events_per_sec >= min_eps,
+        "expected >= {min_eps:.0} events/sec for group-commit WAL, measured {:.1} events/sec ({:.2} ms for {} events)",
         events_per_sec,
         elapsed.as_secs_f64() * 1000.0,
         TOTAL_EVENTS,

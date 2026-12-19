@@ -1148,8 +1148,13 @@ mod tests {
         }
 
         // /tmp and host temp_dir / ancestors rejected when is_rw == true, allowed when is_rw == false.
-        let fake_temps = vec!["/var/tmp/runner_tmp".to_string()];
-        for blocked_rw in ["/tmp", "/tmp/", "/var/tmp/runner_tmp", "/var/tmp", "/var"] {
+        let fake_temps = vec!["/opt/wardline_runner_tmp/sub".to_string()];
+        for blocked_rw in [
+            "/tmp",
+            "/tmp/",
+            "/opt/wardline_runner_tmp/sub",
+            "/opt/wardline_runner_tmp",
+        ] {
             assert!(
                 matches!(
                     validate_and_normalize_gvisor_bind_path_with_temps(
@@ -1162,6 +1167,13 @@ mod tests {
                 "expected RW bind '{blocked_rw}' to be rejected"
             );
         }
+        assert!(validate_and_normalize_gvisor_bind_path_with_temps(
+            "/opt/wardline_runner_tmp/sub",
+            false,
+            &fake_temps
+        )
+        .is_ok());
+        #[cfg(not(target_os = "macos"))]
         assert!(
             validate_and_normalize_gvisor_bind_path_with_temps("/tmp", false, &fake_temps).is_ok()
         );

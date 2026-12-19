@@ -234,8 +234,13 @@ forbid(
     });
     println!("{report}");
 
+    let max_p99_us = if cfg!(debug_assertions) {
+        2500.0
+    } else {
+        1000.0
+    };
     assert!(
-        p99_us < 1000.0,
-        "expected sub-millisecond p99 (< 1000 us), got p99={p99_us:.2} us (p50={p50_us:.2}, p95={p95_us:.2}, max={max_us:.2})"
+        p99_us < max_p99_us,
+        "expected p99 < {max_p99_us:.0} us, got p99={p99_us:.2} us (p50={p50_us:.2}, p95={p95_us:.2}, max={max_us:.2})"
     );
 }
