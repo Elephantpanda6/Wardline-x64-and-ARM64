@@ -11,27 +11,137 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use wardline_core::TargetArch;
 use wardline_platform::acl::protect_path_owner_only;
+use wardline_platform::flock::file_identity;
 
-use crate::lock::FileWriteLock;
+use crate::lock::{FileReadLock, FileWriteLock};
 use crate::LogError;
 
 pub const WAL_MAGIC: [u8; 4] = *b"WLG1";
-const WAL_MAGIC_BYTES: &[u8; 4] = b"WLG1";
 pub(crate) const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 const HASH_DOMAIN: &[u8] = b"wardline.wlog.v1\0";
 const SEAL_DOMAIN: &[u8] = b"wardline.seal.v1\0";
-const ARGV_DIGEST_DOMAIN: &[u8] = b"wardline.argv.v2\0";
+const ARGV_DIGEST_DOMAIN: &[u8] = b"wardline.argv.v3\0";
 
 pub fn compute_argv_digest_hex(executable: &str, args: &[String]) -> String {
     let mut h = blake3::Hasher::new();
     h.update(ARGV_DIGEST_DOMAIN);
+    h.update(&(executable.len() as u64).to_le_bytes());
     h.update(executable.as_bytes());
-    h.update(&[0u8]);
     for a in args {
         h.update(&(a.len() as u64).to_le_bytes());
         h.update(a.as_bytes());
     }
     hex::encode(h.finalize().as_bytes())
+}
+
+pub(crate) fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+#[cfg(unix)]
+pub(crate) const fn unix_open_nofollow_cloexec_flags() -> i32 {
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        // O_NOFOLLOW (0o100000) | O_CLOEXEC (0o2000000)
+        0o100000 | 0o2000000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "aarch64", target_arch = "arm"))
+    ))]
+    {
+        // O_NOFOLLOW (0o400000) | O_CLOEXEC (0o2000000)
+        0o400000 | 0o2000000
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // O_NOFOLLOW (0x0100) | O_CLOEXEC (0x1000000)
+        0x0100 | 0x1000000
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        // O_NOFOLLOW (0x0100) | O_CLOEXEC (0x100000)
+        0x0100 | 0x100000
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+    {
+        0
+    }
+}
+
+fn open_wal_file_for_write(path: &Path) -> Result<(File, bool), LogError> {
+    let created_new = match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) {
+                return Err(LogError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing to open WAL symlink or reparse point '{}'",
+                        path.display()
+                    ),
+                )));
+            }
+            if !meta.is_file() {
+                return Err(LogError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing to open non-regular WAL target '{}'",
+                        path.display()
+                    ),
+                )));
+            }
+            false
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => return Err(LogError::Io(e)),
+    };
+
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600)
+            .custom_flags(unix_open_nofollow_cloexec_flags());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+
+    let file = opts.open(path)?;
+    let opened_meta = file.metadata()?;
+    if is_symlink_or_reparse(&opened_meta) {
+        return Err(LogError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to use opened WAL symlink or reparse point '{}'",
+                path.display()
+            ),
+        )));
+    }
+    if !opened_meta.is_file() {
+        return Err(LogError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to use opened non-regular WAL target '{}'",
+                path.display()
+            ),
+        )));
+    }
+    Ok((file, created_new))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -281,7 +391,17 @@ pub(crate) fn compute_seal_message(seq: u64, record_hash: &[u8; 32]) -> Vec<u8> 
     msg
 }
 
-type TailCacheState = (u64, Option<SystemTime>, u64, [u8; 32]);
+type ResolvedTailState = (u64, [u8; 32], u64, (u64, u64));
+
+#[derive(Debug, Clone, Copy)]
+struct TailCacheState {
+    file_identity: (u64, u64),
+    file_len: u64,
+    mtime: SystemTime,
+    next_seq: u64,
+    prev_hash: [u8; 32],
+    last_frame_offset: u64,
+}
 
 pub struct WalWriter {
     path: PathBuf,
@@ -304,9 +424,31 @@ impl WalWriter {
                 path.display()
             )));
         }
-        if path.exists() {
-            let (_, frames) = verify_and_read_log_frames(&path, None)?;
-            crate::freeze::check_not_frozen(&path, &frames)?;
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) {
+                    return Err(LogError::Io(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "refusing to open WAL symlink or reparse point '{}'",
+                            path.display()
+                        ),
+                    )));
+                }
+                if !meta.is_file() {
+                    return Err(LogError::Io(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "refusing to open non-regular WAL target '{}'",
+                            path.display()
+                        ),
+                    )));
+                }
+                let (_, frames) = verify_and_read_log_frames(&path, None)?;
+                crate::freeze::check_not_frozen(&path, &frames)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(LogError::Io(e)),
         }
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -324,6 +466,84 @@ impl WalWriter {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    fn acquire_locked_wal_for_write(&self) -> Result<FileWriteLock, LogError> {
+        let open_and_lock = || -> Result<FileWriteLock, LogError> {
+            let (file, created_new) = open_wal_file_for_write(&self.path)?;
+            if created_new {
+                let _ = protect_path_owner_only(&self.path);
+            }
+            FileWriteLock::acquire_exclusive(file).map_err(LogError::Io)
+        };
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            for attempt in 0..2u8 {
+                let locked = open_and_lock()?;
+                let locked_id = file_identity(&locked)?;
+                let path_matches = match std::fs::symlink_metadata(&self.path) {
+                    Ok(meta) => {
+                        if is_symlink_or_reparse(&meta) || !meta.is_file() {
+                            return Err(LogError::Io(std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                format!(
+                                    "refusing to write WAL symlink/reparse/non-regular target '{}'",
+                                    self.path.display()
+                                ),
+                            )));
+                        }
+                        (meta.dev(), meta.ino()) == locked_id
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(e) => return Err(LogError::Io(e)),
+                };
+                if path_matches {
+                    return Ok(locked);
+                }
+                if attempt == 1 {
+                    return Err(LogError::Io(std::io::Error::other(format!(
+                        "WAL path '{}' rotated concurrently while acquiring lock",
+                        self.path.display()
+                    ))));
+                }
+                drop(locked);
+            }
+            unreachable!("loop returns on attempt 0 or 1")
+        }
+        #[cfg(not(unix))]
+        {
+            open_and_lock()
+        }
+    }
+
+    fn resolve_tail_state(&self, file: &mut File) -> Result<ResolvedTailState, LogError> {
+        let meta = file.metadata()?;
+        let file_len = meta.len();
+        let file_mtime = meta.modified().ok();
+        let file_id = file_identity(file)?;
+        let cached = self.tail_cache.lock().ok().and_then(|g| *g);
+
+        if let Some(state) = cached.filter(|s| s.file_identity == file_id) {
+            if file_len == state.file_len
+                && file_mtime == Some(state.mtime)
+                && verify_cached_tail_frame(file, &state, file_len)?
+            {
+                return Ok((state.next_seq, state.prev_hash, file_len, file_id));
+            }
+            if file_len > state.file_len
+                && state.next_seq > 0
+                && verify_cached_tail_frame(file, &state, state.file_len)?
+            {
+                let (next_seq, prev_hash, tail_offset) =
+                    scan_tail_state(file, state.file_len, state.next_seq, state.prev_hash)?;
+                return Ok((next_seq, prev_hash, tail_offset, file_id));
+            }
+        }
+
+        let (next_seq, prev_hash, tail_offset) = scan_tail_state(file, 0, 0, [0u8; 32])?;
+        Ok((next_seq, prev_hash, tail_offset, file_id))
     }
 
     pub fn append(
@@ -347,39 +567,16 @@ impl WalWriter {
                 self.path.display()
             )));
         }
-        let created_new = !self.path.exists();
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&self.path)?;
-        if created_new {
-            let _ = protect_path_owner_only(&self.path);
-        }
 
-        let mut locked = FileWriteLock::acquire_exclusive(file)?;
+        let mut locked = self.acquire_locked_wal_for_write()?;
         if crate::freeze::is_tainted_marker_present(&self.path) {
             return Err(LogError::PanicFrozen(format!(
                 "refusing WAL batch append: tainted marker active for '{}'",
                 self.path.display()
             )));
         }
-        let meta = locked.metadata()?;
-        let file_len = meta.len();
-        let file_mtime = meta.modified().ok();
-        let cached = self.tail_cache.lock().ok().and_then(|g| *g);
-        let (mut next_seq, mut prev_hash, _) = match cached {
-            Some((cached_len, cached_mtime, cached_seq, cached_hash))
-                if file_len == cached_len && file_mtime == cached_mtime =>
-            {
-                (cached_seq, cached_hash, cached_len)
-            }
-            Some((cached_len, _, cached_seq, cached_hash)) if file_len > cached_len => {
-                scan_tail_state(&mut locked, cached_len, cached_seq, cached_hash)?
-            }
-            _ => scan_tail_state(&mut locked, 0, 0, [0u8; 32])?,
-        };
+        let (mut next_seq, mut prev_hash, tail_offset, file_id) =
+            self.resolve_tail_state(&mut locked)?;
 
         let mut frames = Vec::with_capacity(items.len());
         let mut wire_buf = Vec::with_capacity(items.len() * 256);
@@ -387,6 +584,7 @@ impl WalWriter {
         let mut cbor_bytes = Vec::with_capacity(512);
         let host_arch = TargetArch::host();
         let mut froze_in_batch = false;
+        let mut last_frame_rel_offset = 0usize;
 
         for (ts_ms, ev) in items {
             if froze_in_batch {
@@ -431,8 +629,15 @@ impl WalWriter {
             cbor_bytes.clear();
             ciborium::into_writer(&frame, &mut cbor_bytes)
                 .map_err(|e| LogError::Encoding(e.to_string()))?;
+            if cbor_bytes.is_empty() || cbor_bytes.len() > MAX_FRAME_LEN {
+                return Err(LogError::Encoding(format!(
+                    "frame CBOR length {} out of bounds (1..={MAX_FRAME_LEN})",
+                    cbor_bytes.len()
+                )));
+            }
             let len_u32 = u32::try_from(cbor_bytes.len())
                 .map_err(|_| LogError::Encoding("frame exceeds u32 max".into()))?;
+            last_frame_rel_offset = wire_buf.len();
             wire_buf.extend_from_slice(&WAL_MAGIC);
             wire_buf.extend_from_slice(&len_u32.to_le_bytes());
             wire_buf.extend_from_slice(&cbor_bytes);
@@ -442,9 +647,18 @@ impl WalWriter {
             frames.push(frame);
         }
 
-        locked.seek(SeekFrom::End(0))?;
-        locked.write_all(&wire_buf)?;
-        locked.sync_data()?;
+        locked.seek(SeekFrom::Start(tail_offset))?;
+        if let Err(err) = locked
+            .write_all(&wire_buf)
+            .and_then(|()| locked.sync_data())
+        {
+            let _ = locked.set_len(tail_offset);
+            let _ = locked.sync_all();
+            if let Ok(mut cache) = self.tail_cache.lock() {
+                *cache = None;
+            }
+            return Err(LogError::Io(err));
+        }
 
         if froze_in_batch {
             self.frozen.store(true, Ordering::Release);
@@ -453,8 +667,16 @@ impl WalWriter {
         let new_meta = locked.metadata()?;
         let new_len = new_meta.len();
         let new_mtime = new_meta.modified().ok();
+        let new_last_frame_offset = tail_offset + last_frame_rel_offset as u64;
         if let Ok(mut cache) = self.tail_cache.lock() {
-            *cache = Some((new_len, new_mtime, next_seq, prev_hash));
+            *cache = new_mtime.map(|mtime| TailCacheState {
+                file_identity: file_id,
+                file_len: new_len,
+                mtime,
+                next_seq,
+                prev_hash,
+                last_frame_offset: new_last_frame_offset,
+            });
         }
 
         Ok(frames)
@@ -482,40 +704,15 @@ impl WalWriter {
                 self.path.display()
             )));
         }
-        let _ = WAL_MAGIC_BYTES;
-        let created_new = !self.path.exists();
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&self.path)?;
-        if created_new {
-            let _ = protect_path_owner_only(&self.path);
-        }
 
-        let mut locked = FileWriteLock::acquire_exclusive(file)?;
+        let mut locked = self.acquire_locked_wal_for_write()?;
         if !allow_with_tainted_marker && crate::freeze::is_tainted_marker_present(&self.path) {
             return Err(LogError::PanicFrozen(format!(
                 "refusing WAL append: tainted marker active for '{}'",
                 self.path.display()
             )));
         }
-        let meta = locked.metadata()?;
-        let file_len = meta.len();
-        let file_mtime = meta.modified().ok();
-        let cached = self.tail_cache.lock().ok().and_then(|g| *g);
-        let (next_seq, prev_hash, _) = match cached {
-            Some((cached_len, cached_mtime, cached_seq, cached_hash))
-                if file_len == cached_len && file_mtime == cached_mtime =>
-            {
-                (cached_seq, cached_hash, cached_len)
-            }
-            Some((cached_len, _, cached_seq, cached_hash)) if file_len > cached_len => {
-                scan_tail_state(&mut locked, cached_len, cached_seq, cached_hash)?
-            }
-            _ => scan_tail_state(&mut locked, 0, 0, [0u8; 32])?,
-        };
+        let (next_seq, prev_hash, tail_offset, file_id) = self.resolve_tail_state(&mut locked)?;
 
         let record_hash = compute_record_hash(
             next_seq,
@@ -553,14 +750,28 @@ impl WalWriter {
         let mut cbor_bytes = Vec::with_capacity(256);
         ciborium::into_writer(&frame, &mut cbor_bytes)
             .map_err(|e| LogError::Encoding(e.to_string()))?;
+        if cbor_bytes.is_empty() || cbor_bytes.len() > MAX_FRAME_LEN {
+            return Err(LogError::Encoding(format!(
+                "frame CBOR length {} out of bounds (1..={MAX_FRAME_LEN})",
+                cbor_bytes.len()
+            )));
+        }
         let len_u32 = u32::try_from(cbor_bytes.len())
             .map_err(|_| LogError::Encoding("frame exceeds u32 max".into()))?;
+        let mut wire_buf = Vec::with_capacity(8 + cbor_bytes.len());
+        wire_buf.extend_from_slice(&WAL_MAGIC);
+        wire_buf.extend_from_slice(&len_u32.to_le_bytes());
+        wire_buf.extend_from_slice(&cbor_bytes);
 
-        locked.seek(SeekFrom::End(0))?;
-        locked.write_all(&WAL_MAGIC)?;
-        locked.write_all(&len_u32.to_le_bytes())?;
-        locked.write_all(&cbor_bytes)?;
-        locked.sync_all()?;
+        locked.seek(SeekFrom::Start(tail_offset))?;
+        if let Err(err) = locked.write_all(&wire_buf).and_then(|()| locked.sync_all()) {
+            let _ = locked.set_len(tail_offset);
+            let _ = locked.sync_all();
+            if let Ok(mut cache) = self.tail_cache.lock() {
+                *cache = None;
+            }
+            return Err(LogError::Io(err));
+        }
 
         if matches!(frame.event, AuditEvent::PanicFreeze { .. }) {
             self.frozen.store(true, Ordering::Release);
@@ -570,10 +781,55 @@ impl WalWriter {
         let new_len = new_meta.len();
         let new_mtime = new_meta.modified().ok();
         if let Ok(mut cache) = self.tail_cache.lock() {
-            *cache = Some((new_len, new_mtime, next_seq + 1, record_hash));
+            *cache = new_mtime.map(|mtime| TailCacheState {
+                file_identity: file_id,
+                file_len: new_len,
+                mtime,
+                next_seq: next_seq + 1,
+                prev_hash: record_hash,
+                last_frame_offset: tail_offset,
+            });
         }
 
         Ok(frame)
+    }
+}
+
+fn verify_cached_tail_frame(
+    file: &mut File,
+    state: &TailCacheState,
+    expected_end_offset: u64,
+) -> Result<bool, LogError> {
+    if state.next_seq == 0 || state.last_frame_offset >= expected_end_offset {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::Start(state.last_frame_offset))?;
+    let mut reader = BufReader::with_capacity(512, file);
+    match read_next_frame(&mut reader, state.last_frame_offset) {
+        Ok(Some((frame, next_off))) => {
+            if matches!(frame.event, AuditEvent::PanicFreeze { .. }) {
+                return Err(LogError::PanicFrozen(format!(
+                    "audit log frozen in hash chain at seq={}",
+                    frame.seq
+                )));
+            }
+            if frame.seq != state.next_seq - 1
+                || frame.record_hash != state.prev_hash
+                || next_off != expected_end_offset
+            {
+                return Ok(false);
+            }
+            let expected_hash = compute_record_hash(
+                frame.seq,
+                &frame.prev_hash,
+                frame.timestamp_unix_ms,
+                frame.arch,
+                &frame.event,
+            )?;
+            Ok(expected_hash == frame.record_hash)
+        }
+        Ok(None) | Err(LogError::CorruptFrame(_, _)) => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
@@ -629,9 +885,13 @@ fn read_next_frame<R: Read>(
         ));
     }
     let mut len_buf = [0u8; 4];
-    reader
-        .read_exact(&mut len_buf)
-        .map_err(|e| LogError::CorruptFrame(offset, format!("truncated frame length: {e}")))?;
+    reader.read_exact(&mut len_buf).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            LogError::CorruptFrame(offset, format!("truncated frame length: {e}"))
+        } else {
+            LogError::Io(e)
+        }
+    })?;
     let frame_len = u32::from_le_bytes(len_buf) as usize;
     if frame_len == 0 || frame_len > MAX_FRAME_LEN {
         return Err(LogError::CorruptFrame(
@@ -640,9 +900,13 @@ fn read_next_frame<R: Read>(
         ));
     }
     let mut payload = vec![0u8; frame_len];
-    reader
-        .read_exact(&mut payload)
-        .map_err(|e| LogError::CorruptFrame(offset, format!("truncated frame body: {e}")))?;
+    reader.read_exact(&mut payload).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            LogError::CorruptFrame(offset, format!("truncated frame body: {e}"))
+        } else {
+            LogError::Io(e)
+        }
+    })?;
 
     let frame = decode_canonical_frame(&payload, offset)?;
     let next_offset = offset + 8 + frame_len as u64;
@@ -703,7 +967,8 @@ fn scan_tail_state(
 
 pub fn read_log_frames(path: &Path) -> Result<Vec<AuditFrame>, LogError> {
     let file = File::open(path)?;
-    let mut reader = BufReader::new(file);
+    let locked = FileReadLock::acquire_shared(file)?;
+    let mut reader = BufReader::new(&*locked);
     let mut offset = 0u64;
     let mut frames = Vec::new();
     while let Some((frame, next_off)) = read_next_frame(&mut reader, offset)? {
@@ -719,7 +984,8 @@ fn verify_log_file_inner(
     collect_frames: bool,
 ) -> Result<(LogVerifyReport, Vec<AuditFrame>), LogError> {
     let file = File::open(path)?;
-    let mut reader = BufReader::new(file);
+    let locked = FileReadLock::acquire_shared(file)?;
+    let mut reader = BufReader::new(&*locked);
     let mut offset = 0u64;
     let mut expected_seq = 0u64;
     let mut expected_prev = [0u8; 32];
@@ -811,8 +1077,8 @@ fn verify_log_file_inner(
         }
     }
 
-    if vk.is_some() && expected_seq > 0 {
-        if verified_seals == 0 {
+    if vk.is_some() {
+        if expected_seq == 0 || verified_seals == 0 {
             return Err(LogError::InvalidSeal(0));
         }
         if !last_frame_sealed {
@@ -1114,5 +1380,208 @@ mod tests {
             let _ = std::fs::remove_file(&mut_path);
             let _ = std::fs::remove_file(&log_path);
         }
+    }
+
+    #[test]
+    fn wal_tail_cache_detects_in_place_overwrite_and_handles_rotation_and_truncation() {
+        let dir =
+            std::env::temp_dir().join(format!("wardline_wal_cache_rot_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Same-length, same-inode in-place overwrite detected by O(1) tail frame check.
+        let log_tamper = dir.join("tamper.wlog");
+        let w_tamper = WalWriter::new(&log_tamper, None, 1).unwrap();
+        w_tamper
+            .append(
+                1000,
+                AuditEvent::PolicyDecision {
+                    action: "exec:test".into(),
+                    decision: "allow".into(),
+                    reason: "original_reason".into(),
+                    rule_id: None,
+                    cert_id: None,
+                },
+            )
+            .unwrap();
+        let mut raw = std::fs::read(&log_tamper).unwrap();
+        let needle = b"original_reason";
+        let pos = raw
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("find reason");
+        raw[pos..pos + needle.len()].copy_from_slice(b"tampered_reason");
+        {
+            let mut f = OpenOptions::new().write(true).open(&log_tamper).unwrap();
+            f.seek(SeekFrom::Start(0)).unwrap();
+            f.write_all(&raw).unwrap();
+            f.sync_all().unwrap();
+        }
+        let cached_state = w_tamper.tail_cache.lock().unwrap().expect("cached tail");
+        {
+            let mut f_chk = File::open(&log_tamper).unwrap();
+            assert!(
+                !verify_cached_tail_frame(&mut f_chk, &cached_state, raw.len() as u64).unwrap(),
+                "verify_cached_tail_frame must detect same-length in-place overwrite even within same mtime tick"
+            );
+        }
+        let err = w_tamper.append(1001, AuditEvent::Checkpoint);
+        assert!(
+            matches!(err, Err(LogError::ChainTamper(0, _))),
+            "in-place same-length overwrite must fail closed, got {err:?}"
+        );
+
+        // 2. Rotation to a LARGER file on a new file identity scans from offset 0 cleanly.
+        let log_rot = dir.join("rot.wlog");
+        let log_rot_old = dir.join("rot.old.wlog");
+        let w_rot = WalWriter::new(&log_rot, None, 1).unwrap();
+        w_rot.append(1000, AuditEvent::Checkpoint).unwrap();
+        std::fs::rename(&log_rot, &log_rot_old).unwrap();
+
+        let w_new = WalWriter::new(&log_rot, None, 1).unwrap();
+        for i in 0..3u64 {
+            w_new
+                .append(
+                    2000 + i,
+                    AuditEvent::PolicyDecision {
+                        action: format!("rotated_op_{i}"),
+                        decision: "allow".into(),
+                        reason: "after_rotation_longer_payload".into(),
+                        rule_id: None,
+                        cert_id: None,
+                    },
+                )
+                .unwrap();
+        }
+        drop(w_new);
+
+        let f3 = w_rot.append(3000, AuditEvent::Checkpoint).unwrap();
+        assert_eq!(f3.seq, 3);
+        let rep = verify_log_file(&log_rot, None).unwrap();
+        assert_eq!(rep.total_frames, 4);
+
+        // 3. Truncation invalidates tail cache cleanly.
+        std::fs::write(&log_rot, b"").unwrap();
+        let f0 = w_rot.append(4000, AuditEvent::Checkpoint).unwrap();
+        assert_eq!(f0.seq, 0);
+        assert_eq!(verify_log_file(&log_rot, None).unwrap().total_frames, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_rejects_oversized_frame_exceeding_max_frame_len_without_corrupting_wal() {
+        let log_path = std::env::temp_dir().join(format!(
+            "wardline_wal_oversized_{}.wlog",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&log_path);
+
+        let writer = WalWriter::new(&log_path, None, 1).unwrap();
+        writer.append(1000, AuditEvent::Checkpoint).unwrap();
+        let orig_len = std::fs::metadata(&log_path).unwrap().len();
+
+        let huge_reason = "x".repeat(MAX_FRAME_LEN + 1024);
+        assert!(matches!(
+            writer.append(
+                2000,
+                AuditEvent::PolicyReloadFailed {
+                    reason: huge_reason.clone(),
+                },
+            ),
+            Err(LogError::Encoding(_))
+        ));
+        assert!(matches!(
+            writer.append_batch(&[(
+                2001,
+                AuditEvent::PolicyReloadFailed {
+                    reason: huge_reason,
+                },
+            )]),
+            Err(LogError::Encoding(_))
+        ));
+
+        assert_eq!(std::fs::metadata(&log_path).unwrap().len(), orig_len);
+        assert_eq!(verify_log_file(&log_path, None).unwrap().total_frames, 1);
+        let _ = std::fs::remove_file(&log_path);
+    }
+
+    #[test]
+    fn read_next_frame_maps_only_unexpected_eof_to_corrupt_frame_and_propagates_io_errors() {
+        struct FailingReader {
+            prefix: Vec<u8>,
+            pos: usize,
+            err_kind: std::io::ErrorKind,
+        }
+
+        impl Read for FailingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos < self.prefix.len() {
+                    let n = (self.prefix.len() - self.pos).min(buf.len());
+                    buf[..n].copy_from_slice(&self.prefix[self.pos..self.pos + n]);
+                    self.pos += n;
+                    return Ok(n);
+                }
+                Err(std::io::Error::new(self.err_kind, "injected io error"))
+            }
+        }
+
+        // OS I/O error during length read propagates as LogError::Io.
+        let mut r_len = FailingReader {
+            prefix: WAL_MAGIC.to_vec(),
+            pos: 0,
+            err_kind: std::io::ErrorKind::PermissionDenied,
+        };
+        let err_len = read_next_frame(&mut r_len, 0).unwrap_err();
+        assert!(
+            matches!(err_len, LogError::Io(ref e) if e.kind() == std::io::ErrorKind::PermissionDenied),
+            "expected LogError::Io(PermissionDenied), got {err_len:?}"
+        );
+
+        // OS I/O error during body read propagates as LogError::Io.
+        let mut body_prefix = WAL_MAGIC.to_vec();
+        body_prefix.extend_from_slice(&32u32.to_le_bytes());
+        let mut r_body = FailingReader {
+            prefix: body_prefix,
+            pos: 0,
+            err_kind: std::io::ErrorKind::BrokenPipe,
+        };
+        let err_body = read_next_frame(&mut r_body, 0).unwrap_err();
+        assert!(
+            matches!(err_body, LogError::Io(ref e) if e.kind() == std::io::ErrorKind::BrokenPipe),
+            "expected LogError::Io(BrokenPipe), got {err_body:?}"
+        );
+
+        // UnexpectedEof during body read maps to LogError::CorruptFrame.
+        let mut trunc = WAL_MAGIC.to_vec();
+        trunc.extend_from_slice(&32u32.to_le_bytes());
+        trunc.extend_from_slice(&[1, 2, 3]);
+        let mut cursor = std::io::Cursor::new(trunc);
+        assert!(matches!(
+            read_next_frame(&mut cursor, 0),
+            Err(LogError::CorruptFrame(0, _))
+        ));
+    }
+
+    #[test]
+    fn file_read_lock_allows_concurrent_shared_readers() {
+        let log_path = std::env::temp_dir().join(format!(
+            "wardline_wal_shared_lock_{}.wlog",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&log_path);
+
+        let writer = WalWriter::new(&log_path, None, 1).unwrap();
+        writer.append(1000, AuditEvent::Checkpoint).unwrap();
+        writer.append(1001, AuditEvent::Checkpoint).unwrap();
+
+        let lock1 = FileReadLock::acquire_shared(File::open(&log_path).unwrap()).unwrap();
+        let lock2 = FileReadLock::acquire_shared(File::open(&log_path).unwrap()).unwrap();
+        assert_eq!(read_log_frames(&log_path).unwrap().len(), 2);
+        assert_eq!(verify_log_file(&log_path, None).unwrap().total_frames, 2);
+        drop(lock2);
+        drop(lock1);
+
+        let _ = std::fs::remove_file(&log_path);
     }
 }

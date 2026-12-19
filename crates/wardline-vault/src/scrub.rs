@@ -1,15 +1,100 @@
 #![forbid(unsafe_code)]
 
 use std::cmp::Reverse;
+use std::collections::HashSet;
 
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+use base64::Engine;
 use zeroize::Zeroize;
 
 use crate::dpapi::SecretBytes;
 
+/// Minimum raw secret byte length before deriving encoded scrub variants (Base64 / URL-encoded).
+pub const MIN_VARIANT_EXPANSION_LEN: usize = 8;
+
+fn rfc3986_percent_encode(bytes: &[u8], uppercase: bool) -> Vec<u8> {
+    const UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    const LOWER: &[u8; 16] = b"0123456789abcdef";
+    let hex = if uppercase { UPPER } else { LOWER };
+    let mut out = Vec::with_capacity(bytes.len());
+    for &b in bytes {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b);
+        } else {
+            out.push(b'%');
+            out.push(hex[usize::from(b >> 4)]);
+            out.push(hex[usize::from(b & 0x0f)]);
+        }
+    }
+    out
+}
+
+/// Expands `(grant_id, secret)` pairs with distinct standard Base64 (padded & unpadded),
+/// URL-safe Base64 (padded & unpadded), and uppercase + lowercase RFC 3986 percent-encoded
+/// variants for every secret of length >= [`MIN_VARIANT_EXPANSION_LEN`].
+///
+/// Caller-supplied entries take precedence and duplicates are eliminated using BLAKE3 digests
+/// so no raw secret copies are held in auxiliary heap structures.
+pub fn expand_secret_scrub_variants(
+    secrets: Vec<(String, SecretBytes)>,
+) -> Vec<(String, SecretBytes)> {
+    let mut out: Vec<(String, SecretBytes)> = Vec::with_capacity(secrets.len());
+    let mut seen: HashSet<[u8; 32]> = HashSet::with_capacity(secrets.len().saturating_mul(4));
+
+    for (gid, sb) in secrets {
+        let raw = sb.as_bytes();
+        if raw.is_empty() {
+            continue;
+        }
+        let digest = *blake3::hash(raw).as_bytes();
+        if seen.insert(digest) {
+            out.push((gid, sb));
+        }
+    }
+
+    let base_count = out.len();
+    for idx in 0..base_count {
+        if out[idx].1.as_bytes().len() < MIN_VARIANT_EXPANSION_LEN {
+            continue;
+        }
+        let gid = out[idx].0.clone();
+        let mut candidates: [Vec<u8>; 6] = {
+            let raw = out[idx].1.as_bytes();
+            [
+                STANDARD.encode(raw).into_bytes(),
+                STANDARD_NO_PAD.encode(raw).into_bytes(),
+                URL_SAFE.encode(raw).into_bytes(),
+                URL_SAFE_NO_PAD.encode(raw).into_bytes(),
+                rfc3986_percent_encode(raw, true),
+                rfc3986_percent_encode(raw, false),
+            ]
+        };
+        for cand in &mut candidates {
+            let raw = out[idx].1.as_bytes();
+            if cand.is_empty() || cand.as_slice() == raw {
+                cand.zeroize();
+                continue;
+            }
+            let digest = *blake3::hash(cand).as_bytes();
+            if seen.insert(digest) {
+                let taken = std::mem::take(cand);
+                out.push((gid.clone(), SecretBytes::new(taken)));
+            } else {
+                cand.zeroize();
+            }
+        }
+    }
+
+    out
+}
+
 pub struct StreamingScrubber {
     secrets: Vec<(String, SecretBytes)>,
+    first_byte_buckets: [Vec<usize>; 256],
     max_len: usize,
     pending: Vec<u8>,
+    redacted_prefix: usize,
+    in_redacted_span: bool,
     scrubbed_hits: usize,
 }
 
@@ -29,6 +114,12 @@ impl StreamingScrubber {
             .filter(|(_, bytes)| !bytes.as_bytes().is_empty())
             .collect();
         filtered.sort_by_key(|a| Reverse(a.1.as_bytes().len()));
+        let mut first_byte_buckets: [Vec<usize>; 256] = std::array::from_fn(|_| Vec::new());
+        for (idx, (_, secret)) in filtered.iter().enumerate() {
+            if let Some(&first) = secret.as_bytes().first() {
+                first_byte_buckets[usize::from(first)].push(idx);
+            }
+        }
         let max_len = filtered
             .iter()
             .map(|(_, b)| b.as_bytes().len())
@@ -36,8 +127,11 @@ impl StreamingScrubber {
             .unwrap_or(0);
         Self {
             secrets: filtered,
+            first_byte_buckets,
             max_len,
             pending: Vec::new(),
+            redacted_prefix: 0,
+            in_redacted_span: false,
             scrubbed_hits: 0,
         }
     }
@@ -58,11 +152,16 @@ impl StreamingScrubber {
         self.drain(true)
     }
 
-    /// Collects every match span across all secrets, merges overlapping spans so no tail of an
-    /// overlapping second secret can leak, and emits all bytes strictly before the safe streaming
-    /// hold-back frontier.
+    /// Collects every match span across all secrets using an O(1) first-byte bucket table,
+    /// merges overlapping spans (including spans continuing across chunk boundaries via
+    /// `redacted_prefix` / `in_redacted_span`), and emits all bytes before the hold-back frontier
+    /// while strictly bounding `self.pending.len() <= max_len - 1`.
     fn drain(&mut self, final_flush: bool) -> Vec<u8> {
         if self.pending.is_empty() {
+            if final_flush {
+                self.redacted_prefix = 0;
+                self.in_redacted_span = false;
+            }
             return Vec::new();
         }
         let buf_len = self.pending.len();
@@ -76,73 +175,87 @@ impl StreamingScrubber {
             return Vec::new();
         }
 
-        // Collect all match intervals across the entire pending buffer.
-        let mut spans: Vec<(usize, usize, String)> = Vec::new();
-        for (gid, secret) in &self.secrets {
-            let needle = secret.as_bytes();
-            if needle.is_empty() || needle.len() > buf_len {
+        // Single-pass scan with first-byte buckets (sorted longest-first) and on-the-fly merge.
+        let mut merged: Vec<(usize, usize, usize)> = Vec::new();
+        for pos in 0..buf_len {
+            let bucket = &self.first_byte_buckets[usize::from(self.pending[pos])];
+            if bucket.is_empty() {
                 continue;
             }
-            let mut pos = 0usize;
-            while pos + needle.len() <= buf_len {
-                if &self.pending[pos..pos + needle.len()] == needle {
-                    spans.push((pos, pos + needle.len(), gid.clone()));
-                    pos += 1; // step by 1 so self-overlapping matches are also captured
-                } else {
-                    pos += 1;
-                }
-            }
-        }
-
-        // Sort by start ascending, then longest end first; merge overlapping intervals.
-        spans.sort_by_key(|(s, e, _)| (*s, Reverse(*e)));
-        let mut merged: Vec<(usize, usize, String)> = Vec::with_capacity(spans.len());
-        for (s, e, gid) in spans {
-            if let Some(last) = merged.last_mut() {
-                if s < last.1 {
-                    if e > last.1 {
-                        last.1 = e;
+            let remaining = buf_len - pos;
+            for &secret_idx in bucket {
+                let needle = self.secrets[secret_idx].1.as_bytes();
+                if needle.len() <= remaining && &self.pending[pos..pos + needle.len()] == needle {
+                    let end = pos + needle.len();
+                    if let Some(last) = merged.last_mut() {
+                        if pos < last.1 {
+                            last.1 = last.1.max(end);
+                            break;
+                        }
                     }
-                    continue;
-                }
-            }
-            merged.push((s, e, gid));
-        }
-
-        // When not doing a final flush, do not commit any merged span whose end touches the
-        // hold-back tail because a longer overlapping secret starting near `last.1` might still
-        // arrive in the next chunk!
-        let mut emit_until = if final_flush { buf_len } else { safe_limit };
-        if !final_flush {
-            for &(s, e, _) in &merged {
-                if s < emit_until && e > safe_limit {
-                    emit_until = s;
+                    merged.push((pos, end, secret_idx));
                     break;
                 }
             }
         }
 
-        let mut out = Vec::with_capacity(emit_until);
-        let mut cursor = 0usize;
-        for (s, e, gid) in merged {
-            if s >= emit_until {
-                break;
+        let emit_limit = if final_flush { buf_len } else { safe_limit };
+        let mut active_end = if self.in_redacted_span {
+            self.redacted_prefix.min(buf_len)
+        } else {
+            0
+        };
+
+        let mut span_idx = 0usize;
+        if active_end > 0 {
+            while span_idx < merged.len() && merged[span_idx].0 < active_end {
+                active_end = active_end.max(merged[span_idx].1);
+                span_idx += 1;
             }
-            if s > cursor {
-                out.extend_from_slice(&self.pending[cursor..s]);
-            }
-            out.extend_from_slice(format!("[WARDLINE_REDACTED:{gid}]").as_bytes());
-            self.scrubbed_hits = self.scrubbed_hits.saturating_add(1);
-            cursor = e.max(cursor);
-        }
-        if cursor < emit_until {
-            out.extend_from_slice(&self.pending[cursor..emit_until]);
-            cursor = emit_until;
         }
 
+        let mut out = Vec::with_capacity(emit_limit.saturating_sub(active_end));
+        let cursor = if active_end > emit_limit {
+            self.redacted_prefix = active_end - emit_limit;
+            self.in_redacted_span = true;
+            emit_limit
+        } else {
+            let mut cur = active_end;
+            self.redacted_prefix = 0;
+            self.in_redacted_span = false;
+
+            let mut crossed_limit = false;
+            for &(s, e, secret_idx) in &merged[span_idx..] {
+                if s >= emit_limit {
+                    break;
+                }
+                if s > cur {
+                    out.extend_from_slice(&self.pending[cur..s]);
+                }
+                let gid = &self.secrets[secret_idx].0;
+                out.extend_from_slice(format!("[WARDLINE_REDACTED:{gid}]").as_bytes());
+                self.scrubbed_hits = self.scrubbed_hits.saturating_add(1);
+                if e > emit_limit {
+                    cur = emit_limit;
+                    self.redacted_prefix = e - emit_limit;
+                    self.in_redacted_span = true;
+                    crossed_limit = true;
+                    break;
+                }
+                cur = e.max(cur);
+            }
+            if !crossed_limit && cur < emit_limit {
+                out.extend_from_slice(&self.pending[cur..emit_limit]);
+                cur = emit_limit;
+            }
+            cur
+        };
+
         if cursor > 0 {
-            self.pending[..cursor].zeroize();
-            self.pending.drain(0..cursor);
+            let rem = buf_len - cursor;
+            self.pending.copy_within(cursor..buf_len, 0);
+            self.pending[rem..buf_len].zeroize();
+            self.pending.truncate(rem);
         }
         out
     }
@@ -150,6 +263,8 @@ impl StreamingScrubber {
 
 impl Drop for StreamingScrubber {
     fn drop(&mut self) {
+        let cap = self.pending.capacity();
+        self.pending.resize(cap, 0);
         self.pending.zeroize();
     }
 }
@@ -222,5 +337,87 @@ mod tests {
         }
         let _ = multi.finish();
         assert_eq!(multi.scrubbed_hits(), 3);
+    }
+
+    #[test]
+    fn bounded_pending_buffer_on_long_repeating_self_overlapping_streams() {
+        let mut rep = StreamingScrubber::new(vec![("rep".into(), b"aaaa".to_vec())]);
+        let payload = vec![b'a'; 256 * 1024];
+        let mut out = Vec::new();
+        for chunk in payload.chunks(37) {
+            out.extend_from_slice(&rep.push_chunk(chunk));
+            assert!(
+                rep.pending.len() <= rep.max_len.saturating_sub(1),
+                "pending buffer grew unbounded: {}",
+                rep.pending.len()
+            );
+        }
+        out.extend_from_slice(&rep.finish());
+        assert_eq!(out, b"[WARDLINE_REDACTED:rep]");
+        assert_eq!(rep.scrubbed_hits(), 1);
+        assert!(rep.pending.is_empty());
+
+        let mut alt = StreamingScrubber::new(vec![("alt".into(), b"abab".to_vec())]);
+        let mut alt_payload = b"pre:".to_vec();
+        for _ in 0..(128 * 1024) {
+            alt_payload.extend_from_slice(b"ab");
+        }
+        alt_payload.extend_from_slice(b":post");
+        let mut alt_out = Vec::new();
+        for chunk in alt_payload.chunks(19) {
+            alt_out.extend_from_slice(&alt.push_chunk(chunk));
+            assert!(
+                alt.pending.len() <= alt.max_len.saturating_sub(1),
+                "pending buffer grew unbounded on alternating overlap: {}",
+                alt.pending.len()
+            );
+        }
+        alt_out.extend_from_slice(&alt.finish());
+        assert_eq!(alt_out, b"pre:[WARDLINE_REDACTED:alt]:post");
+        assert_eq!(alt.scrubbed_hits(), 1);
+    }
+
+    #[test]
+    fn expand_secret_scrub_variants_derives_all_distinct_encodings_and_skips_short() {
+        let short = expand_secret_scrub_variants(vec![(
+            "short".into(),
+            SecretBytes::new(b"short7!".to_vec()),
+        )]);
+        assert_eq!(short.len(), 1);
+        assert_eq!(short[0].1.as_bytes(), b"short7!");
+
+        // 13 bytes: `>?~` -> base64 contains '+', `???` -> base64 contains '/', len%3==1 -> '==' pad.
+        let raw = b">?~???+a/b=c!".to_vec();
+        let std_pad = STANDARD.encode(&raw);
+        let std_nopad = STANDARD_NO_PAD.encode(&raw);
+        let url_pad = URL_SAFE.encode(&raw);
+        let url_nopad = URL_SAFE_NO_PAD.encode(&raw);
+        let pct_upper = String::from_utf8(rfc3986_percent_encode(&raw, true)).unwrap();
+        let pct_lower = String::from_utf8(rfc3986_percent_encode(&raw, false)).unwrap();
+
+        let expanded =
+            expand_secret_scrub_variants(vec![("tok".into(), SecretBytes::new(raw.clone()))]);
+        assert_eq!(
+            expanded.len(),
+            7,
+            "expected raw + 6 distinct encoded variants"
+        );
+
+        let stream = format!(
+            "0={}|1={std_pad}|2={std_nopad}|3={url_pad}|4={url_nopad}|5={pct_upper}|6={pct_lower}|end",
+            String::from_utf8(raw.clone()).unwrap()
+        );
+        let mut scrubber = StreamingScrubber::from_secret_bytes(expanded);
+        let mut out = Vec::new();
+        for ch in stream.as_bytes().chunks(5) {
+            out.extend_from_slice(&scrubber.push_chunk(ch));
+        }
+        out.extend_from_slice(&scrubber.finish());
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(
+            text,
+            "0=[WARDLINE_REDACTED:tok]|1=[WARDLINE_REDACTED:tok]|2=[WARDLINE_REDACTED:tok]|3=[WARDLINE_REDACTED:tok]|4=[WARDLINE_REDACTED:tok]|5=[WARDLINE_REDACTED:tok]|6=[WARDLINE_REDACTED:tok]|end"
+        );
+        assert_eq!(scrubber.scrubbed_hits(), 7);
     }
 }

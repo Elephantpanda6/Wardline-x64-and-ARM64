@@ -17,6 +17,8 @@ use crate::CertError;
 const CERT_SIG_DOMAIN: &[u8] = b"wardline.cert.v1\0";
 const POP_SIG_DOMAIN: &[u8] = b"wardline.pop.v1\0";
 pub const MAX_CHAIN_DEPTH: usize = 8;
+pub const MAX_SCOPES_PER_CERT: usize = 256;
+pub const MAX_SCOPE_STR_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilityClaim {
@@ -68,6 +70,7 @@ impl CertAuthority {
     }
 
     pub fn from_seed(seed: [u8; 32]) -> Self {
+        let seed = zeroize::Zeroizing::new(seed);
         Self {
             signing_key: SigningKey::from_bytes(&seed),
         }
@@ -108,6 +111,7 @@ impl CertAuthority {
     ) -> Result<WardCertChain, CertError> {
         let subject = subject.into();
         validate_subject(&subject)?;
+        validate_scopes(&scopes)?;
         if expires_at_unix <= issued_at_unix {
             return Err(CertError::AttenuationViolation(
                 "expires_at_unix must be strictly greater than issued_at_unix".into(),
@@ -151,6 +155,7 @@ impl CertAuthority {
     ) -> Result<WardCertChain, CertError> {
         let subject = subject.into();
         validate_subject(&subject)?;
+        validate_scopes(&scopes)?;
         if expires_at_unix <= issued_at_unix {
             return Err(CertError::AttenuationViolation(
                 "expires_at_unix must be strictly greater than issued_at_unix".into(),
@@ -221,7 +226,9 @@ impl CertAuthority {
     ) -> Result<WardCertChain, CertError> {
         let next_subject = next_subject.into();
         validate_subject(&next_subject)?;
+        validate_scopes(&scopes)?;
         let leaf = parent.nodes.last().ok_or(CertError::EmptyChain)?;
+        validate_scopes(&leaf.claim.scopes)?;
         if self.public_key_bytes() != leaf.claim.holder_pubkey {
             return Err(CertError::InvalidSignature);
         }
@@ -331,8 +338,8 @@ pub fn chain_budget_constraints(chain: &WardCertChain) -> Vec<(Uuid, u64)> {
 }
 
 /// Validates that a certificate `subject` is canonical: 1..=128 ASCII chars in `[A-Za-z0-9._/-]`,
-/// no leading or trailing `/`, no empty segments (`//`), no `..` segments, and no whitespace or
-/// control characters.
+/// no leading or trailing `/`, no empty segments (`//`), no `.` or `..` segments, and no
+/// whitespace or control characters.
 pub fn validate_subject(subject: &str) -> Result<(), CertError> {
     if subject.is_empty() || subject.len() > 128 {
         return Err(CertError::AttenuationViolation(format!(
@@ -354,22 +361,71 @@ pub fn validate_subject(subject: &str) -> Result<(), CertError> {
         ));
     }
     for seg in subject.split('/') {
-        if seg.is_empty() || seg == ".." {
+        if seg.is_empty() || seg == "." || seg == ".." {
             return Err(CertError::AttenuationViolation(
-                "subject must not contain empty ('//') or '..' segments".into(),
+                "subject must not contain empty ('//'), '.', or '..' segments".into(),
             ));
         }
     }
     Ok(())
 }
 
+fn validate_scope_str_len(field: &str, value: &str) -> Result<(), CertError> {
+    if value.len() > MAX_SCOPE_STR_BYTES {
+        return Err(CertError::AttenuationViolation(format!(
+            "scope {field} length {} exceeds MAX_SCOPE_STR_BYTES={MAX_SCOPE_STR_BYTES}",
+            value.len()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_scopes(scopes: &[CapabilityScope]) -> Result<(), CertError> {
+    if scopes.len() > MAX_SCOPES_PER_CERT {
+        return Err(CertError::AttenuationViolation(format!(
+            "scope count {} exceeds MAX_SCOPES_PER_CERT={MAX_SCOPES_PER_CERT}",
+            scopes.len()
+        )));
+    }
+    for scope in scopes {
+        match scope {
+            CapabilityScope::FsRead { root }
+            | CapabilityScope::FsWrite { root }
+            | CapabilityScope::FsDelete { root } => validate_scope_str_len("root", root)?,
+            CapabilityScope::Exec { binary } => validate_scope_str_len("binary", binary)?,
+            CapabilityScope::Net {
+                host_pattern,
+                path_prefix,
+                methods,
+            } => {
+                validate_scope_str_len("host_pattern", host_pattern)?;
+                validate_scope_str_len("path_prefix", path_prefix)?;
+                if methods.len() > MAX_SCOPES_PER_CERT {
+                    return Err(CertError::AttenuationViolation(format!(
+                        "net scope methods count {} exceeds MAX_SCOPES_PER_CERT={MAX_SCOPES_PER_CERT}",
+                        methods.len()
+                    )));
+                }
+            }
+            CapabilityScope::VaultGrant { grant_id } => {
+                validate_scope_str_len("grant_id", grant_id)?;
+            }
+            CapabilityScope::OperatorAdmin => {}
+        }
+    }
+    Ok(())
+}
+
 pub fn subject_matches_prefix(subject: &str, prefix: &str) -> bool {
-    let s = subject.trim().trim_matches('/').trim();
-    let p = prefix.trim().trim_matches('/').trim();
+    let s = subject.trim_matches(|c: char| c.is_whitespace() || c == '/');
+    let p = prefix.trim_matches(|c: char| c.is_whitespace() || c == '/');
     if p.is_empty() || s.is_empty() {
         return false;
     }
-    s == p || (s.len() > p.len() && s.starts_with(p) && s.as_bytes()[p.len()] == b'/')
+    s.eq_ignore_ascii_case(p)
+        || (s.len() > p.len()
+            && s.as_bytes()[..p.len()].eq_ignore_ascii_case(p.as_bytes())
+            && s.as_bytes()[p.len()] == b'/')
 }
 
 fn sign_claim(signing_key: &SigningKey, claim: &CapabilityClaim) -> Result<Vec<u8>, CertError> {
@@ -419,18 +475,24 @@ fn scope_subsumed_by(child: &CapabilityScope, parent: &CapabilityScope) -> bool 
             is_host_prefix_match(c, p)
         }
         (CapabilityScope::Exec { binary: c }, CapabilityScope::Exec { binary: p }) => {
-            if p == "*" || c.eq_ignore_ascii_case(p) {
-                true
-            } else if !c.contains(['\\', '/', ':']) && !p.contains(['\\', '/', ':']) {
-                strip_exe_suffix_ascii(c) == strip_exe_suffix_ascii(p)
+            if p == "*" {
+                !c.is_empty()
             } else {
-                matches!(
-                    (
-                        normalize_host_lexical_path(c),
-                        normalize_host_lexical_path(p)
-                    ),
-                    (Ok(cn), Ok(pn)) if cn.eq_ignore_ascii_case(&pn)
-                )
+                let c_is_path = c.contains(['\\', '/', ':']);
+                let p_is_path = p.contains(['\\', '/', ':']);
+                if c_is_path != p_is_path {
+                    false
+                } else if !c_is_path {
+                    !c.is_empty() && strip_exe_suffix_ascii(c) == strip_exe_suffix_ascii(p)
+                } else {
+                    matches!(
+                        (
+                            normalize_host_lexical_path(c),
+                            normalize_host_lexical_path(p)
+                        ),
+                        (Ok(cn), Ok(pn)) if cn.eq_ignore_ascii_case(&pn)
+                    )
+                }
             }
         }
         (
@@ -587,36 +649,10 @@ pub fn verify_cert_chain_with_revocations<'a>(
     let mut prev_claim: Option<&CapabilityClaim> = None;
     let mut expected_lineage: Vec<Uuid> = Vec::with_capacity(chain.nodes.len());
     let mut visited: HashSet<Uuid> = HashSet::with_capacity(chain.nodes.len());
-
-    let is_id_revoked = |id: Uuid| -> Result<bool, CertError> {
-        if let Some(store) = crl {
-            if store.is_revoked(id)? {
-                return Ok(true);
-            }
-        }
-        if let Some(list) = revocations {
-            if list.is_revoked(id) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    };
-
-    let is_subject_revoked = |subject: &str| -> Result<bool, CertError> {
-        if let Some(store) = crl {
-            if store.is_subject_revoked(subject)? {
-                return Ok(true);
-            }
-        }
-        if let Some(list) = revocations {
-            if list.is_subject_revoked(subject) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    };
+    let mut node_checks: Vec<(Uuid, &str)> = Vec::with_capacity(chain.nodes.len());
 
     for node in &chain.nodes {
+        validate_scopes(&node.claim.scopes)?;
         verify_sig(&signer_pubkey, &node.claim, &node.signature)?;
         validate_subject(&node.claim.subject)?;
 
@@ -628,6 +664,11 @@ pub fn verify_cert_chain_with_revocations<'a>(
         if node.claim.lineage != expected_lineage {
             return Err(CertError::AttenuationViolation(
                 "signed lineage ancestry does not match chain hierarchy".into(),
+            ));
+        }
+        if node.claim.expires_at_unix <= node.claim.issued_at_unix {
+            return Err(CertError::AttenuationViolation(
+                "certificate expires_at_unix must be strictly greater than issued_at_unix".into(),
             ));
         }
 
@@ -644,25 +685,27 @@ pub fn verify_cert_chain_with_revocations<'a>(
             });
         }
 
-        for &ancestor in &node.claim.lineage {
-            if is_id_revoked(ancestor)? {
-                return Err(CertError::Revoked(ancestor));
-            }
-        }
-        if is_id_revoked(node.claim.cert_id)? {
-            return Err(CertError::Revoked(node.claim.cert_id));
-        }
-        if is_subject_revoked(&node.claim.subject)? {
-            return Err(CertError::Revoked(node.claim.cert_id));
-        }
-
         if let Some(parent) = prev_claim {
             validate_monotonic_attenuation(parent, &node.claim)?;
         }
 
+        node_checks.push((node.claim.cert_id, node.claim.subject.as_str()));
         expected_lineage.push(node.claim.cert_id);
         signer_pubkey = node.claim.holder_pubkey;
         prev_claim = Some(&node.claim);
+    }
+
+    if let Some(store) = crl {
+        if let Some(revoked_id) = store.find_revoked_in_chain(&node_checks)? {
+            return Err(CertError::Revoked(revoked_id));
+        }
+    }
+    if let Some(list) = revocations {
+        for &(cert_id, subject) in &node_checks {
+            if list.is_revoked(cert_id) || list.is_subject_revoked(subject) {
+                return Err(CertError::Revoked(cert_id));
+            }
+        }
     }
 
     Ok(&chain.nodes.last().expect("non-empty chain").claim)

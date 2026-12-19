@@ -194,6 +194,7 @@ fn create_persist_and_verify_signed_incident_bundle_round_trip() {
     let report = verify_signed_incident_bundle(&loaded, Some(RFC8032_PUB_1_HEX))
         .expect("verify bundle with expected signer");
     assert!(report.valid);
+    assert!(report.signer_pinned);
     assert_eq!(report.format_version, INCIDENT_BUNDLE_FORMAT_VERSION);
     assert_eq!(report.total_frames, 7);
     assert_eq!(report.incident_proofs_verified, 5);
@@ -204,10 +205,14 @@ fn create_persist_and_verify_signed_incident_bundle_round_trip() {
         Some(expected_policy_digest.as_str())
     );
 
-    // Self-contained verification (without pinned expected pubkey) also succeeds.
+    // Self-contained verification (without pinned expected pubkey) also succeeds and marks
+    // signer_pinned = false.
     let self_report =
         verify_signed_incident_bundle(&loaded, None).expect("verify bundle self-contained");
-    assert_eq!(self_report, report);
+    assert!(!self_report.signer_pinned);
+    let mut expected_self = report.clone();
+    expected_self.signer_pinned = false;
+    assert_eq!(self_report, expected_self);
 }
 
 #[test]
@@ -561,4 +566,54 @@ fn bundle_io_rejects_oversized_directory_and_symlink_paths_and_overwrites_atomic
         assert!(read_signed_incident_bundle(&symlink_path).is_err());
         assert!(write_signed_incident_bundle(&symlink_path, &bundle).is_err());
     }
+}
+
+#[test]
+fn s3c_m5_bundle_rejects_empty_inflated_seals_malformed_seal_len_and_tracks_signer_pinned() {
+    let tmp = TempDirGuard::new("s3c_m5");
+    let bundle_seed = seed_bytes(RFC8032_SEED_1_HEX);
+
+    // 1. Empty 0-byte WAL MUST be rejected by create_signed_incident_bundle.
+    let empty_log = tmp.path().join("empty.wlog");
+    fs::write(&empty_log, b"").expect("write empty wal");
+    assert!(
+        create_signed_incident_bundle(&empty_log, bundle_seed, None, None, 1_760_000_020_000)
+            .is_err()
+    );
+
+    // Build a valid unsigned bundle to craft tampered re-signed variants.
+    let log = tmp.path().join("unsigned.wlog");
+    write_incident_wal(&log, None);
+    let base = create_signed_incident_bundle(&log, bundle_seed, None, None, 1_760_000_021_000)
+        .expect("create baseline bundle");
+
+    // 2. Empty 0-frame bundle MUST be rejected by verify_signed_incident_bundle even if signed.
+    let mut empty_bundle = base.clone();
+    empty_bundle.payload.frames.clear();
+    empty_bundle.payload.incident_proofs.clear();
+    empty_bundle.payload.total_frames = 0;
+    empty_bundle.payload.verified_seals = 0;
+    empty_bundle.payload.frozen = false;
+    empty_bundle.payload.head_hash_hex = "00".repeat(32);
+    empty_bundle.payload.merkle_root_hex = "00".repeat(32);
+    resign_bundle_with_seed(&mut empty_bundle, bundle_seed);
+    assert!(verify_signed_incident_bundle(&empty_bundle, Some(RFC8032_PUB_1_HEX)).is_err());
+
+    // 3. Inflated verified_seals (> actual sealed frame count) MUST fail closed even if re-signed.
+    let mut inflated_seals = base.clone();
+    inflated_seals.payload.verified_seals = 1;
+    resign_bundle_with_seed(&mut inflated_seals, bundle_seed);
+    assert!(verify_signed_incident_bundle(&inflated_seals, Some(RFC8032_PUB_1_HEX)).is_err());
+
+    // 4. Malformed seal_signature length (!= 64 bytes) MUST fail closed even if re-signed.
+    let mut bad_seal_len = base.clone();
+    bad_seal_len.payload.frames[0].seal_signature = Some(vec![0xAAu8; 32]);
+    resign_bundle_with_seed(&mut bad_seal_len, bundle_seed);
+    assert!(verify_signed_incident_bundle(&bad_seal_len, Some(RFC8032_PUB_1_HEX)).is_err());
+
+    // 5. signer_pinned accurately reflects pinned vs self-signed verification.
+    let pinned = verify_signed_incident_bundle(&base, Some(RFC8032_PUB_1_HEX)).expect("pinned");
+    assert!(pinned.signer_pinned);
+    let unpinned = verify_signed_incident_bundle(&base, None).expect("unpinned");
+    assert!(!unpinned.signer_pinned);
 }

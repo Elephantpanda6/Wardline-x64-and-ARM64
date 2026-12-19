@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::fs::File;
 use std::io;
 use std::ops::{Deref, DerefMut};
@@ -23,5 +25,21 @@ impl Deref for FileWriteLock {
 impl DerefMut for FileWriteLock {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0
+    }
+}
+
+pub struct FileReadLock(ExclusiveFileLock);
+
+impl FileReadLock {
+    pub fn acquire_shared(file: File) -> io::Result<Self> {
+        ExclusiveFileLock::acquire_shared(file).map(Self)
+    }
+}
+
+impl Deref for FileReadLock {
+    type Target = File;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
 }

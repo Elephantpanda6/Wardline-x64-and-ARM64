@@ -695,3 +695,110 @@ fn disk_save_load_and_default_path_round_trip() {
         Err(CertError::Storage(_))
     ));
 }
+
+#[test]
+fn policy_envelope_io_enforces_owner_only_acl_and_blocks_symlinks_reparse_and_special_files() {
+    let tmp = TempDirGuard::new("s3a_envelope_io");
+    let (seed, _pubkey) = test_keypair(0xBB);
+    let envelope = sign_policy_bytes(
+        SAMPLE_POLICY_TOML,
+        None,
+        seed,
+        "acl-hardened-signer",
+        10_000,
+        Some(20_000),
+    )
+    .expect("sign");
+
+    let sig_path = tmp.path.join("nested").join("policy.toml.sig.json");
+    write_policy_envelope(&sig_path, &envelope).expect("write owner-only envelope");
+    wardline_platform::acl::verify_owner_only_file(&sig_path)
+        .expect("policy envelope file must have owner-only ACL/mode");
+
+    // Reading a directory fails closed with Storage error.
+    let dir_target = tmp.path.join("dir_envelope");
+    fs::create_dir_all(&dir_target).expect("create dir");
+    assert!(matches!(
+        read_policy_envelope(&dir_target),
+        Err(CertError::Storage(_))
+    ));
+
+    #[cfg(unix)]
+    {
+        let real_target = tmp.path.join("real.sig.json");
+        write_policy_envelope(&real_target, &envelope).expect("write real target");
+        let original = fs::read(&real_target).expect("read original");
+
+        let link_path = tmp.path.join("link.sig.json");
+        std::os::unix::fs::symlink(&real_target, &link_path).expect("create symlink");
+        assert!(matches!(
+            read_policy_envelope(&link_path),
+            Err(CertError::Storage(_))
+        ));
+        assert!(matches!(
+            write_policy_envelope(&link_path, &envelope),
+            Err(CertError::Storage(_))
+        ));
+        assert_eq!(fs::read(&real_target).expect("read after"), original);
+
+        let fifo_path = tmp.path.join("envelope.fifo");
+        if std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            assert!(matches!(
+                read_policy_envelope(&fifo_path),
+                Err(CertError::Storage(_))
+            ));
+            assert!(matches!(
+                write_policy_envelope(&fifo_path, &envelope),
+                Err(CertError::Storage(_))
+            ));
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let junction_target = tmp.path.join("env_jtarget");
+        let junction = tmp.path.join("env_junction.sig.json");
+        fs::create_dir_all(&junction_target).expect("create junction target");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &junction_target.to_string_lossy(),
+            ])
+            .status()
+            .expect("mklink /J");
+        assert!(status.success(), "mklink /J failed");
+        assert!(matches!(
+            read_policy_envelope(&junction),
+            Err(CertError::Storage(_))
+        ));
+        assert!(matches!(
+            write_policy_envelope(&junction, &envelope),
+            Err(CertError::Storage(_))
+        ));
+        let _ = fs::remove_dir(&junction);
+
+        let real_target = tmp.path.join("real.sig.json");
+        write_policy_envelope(&real_target, &envelope).expect("write real target");
+        let original = fs::read(&real_target).expect("read original");
+
+        let link_path = tmp.path.join("link.sig.json");
+        if std::os::windows::fs::symlink_file(&real_target, &link_path).is_ok() {
+            assert!(matches!(
+                read_policy_envelope(&link_path),
+                Err(CertError::Storage(_))
+            ));
+            assert!(matches!(
+                write_policy_envelope(&link_path, &envelope),
+                Err(CertError::Storage(_))
+            ));
+            assert_eq!(fs::read(&real_target).expect("read after"), original);
+        }
+    }
+}

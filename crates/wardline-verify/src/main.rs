@@ -33,7 +33,7 @@ struct Args {
 
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
-    let (report, checkpoints_verified) = if let Some(ref cp_path) = args.checkpoint {
+    let (report, frames, checkpoints_verified) = if let Some(ref cp_path) = args.checkpoint {
         let pk = args
             .checkpoint_pubkey
             .as_deref()
@@ -41,30 +41,31 @@ fn main() -> anyhow::Result<()> {
             .ok_or_else(|| {
                 anyhow::anyhow!("--checkpoint requires --checkpoint-pubkey or --seal-pubkey")
             })?;
-        (
-            wardline_verify::verify_checkpoint_file(
-                &args.log,
-                cp_path,
-                pk,
-                args.seal_pubkey.as_deref(),
-            )?,
-            1usize,
-        )
+        let (report, frames) = wardline_verify::verify_checkpoint_file_and_frames(
+            &args.log,
+            cp_path,
+            pk,
+            args.seal_pubkey.as_deref(),
+        )?;
+        (report, frames, 1usize)
     } else if let Some(ref cp_pk) = args.checkpoint_pubkey {
-        wardline_verify::verify_discovered_checkpoints(
+        wardline_verify::verify_discovered_checkpoints_and_frames(
             &args.log,
             cp_pk,
             args.seal_pubkey.as_deref(),
         )?
     } else {
-        (
-            wardline_verify::verify_path_with_hex_key(&args.log, args.seal_pubkey.as_deref())?,
-            0usize,
-        )
+        let (report, frames) = wardline_verify::verify_path_with_hex_key_and_frames(
+            &args.log,
+            args.seal_pubkey.as_deref(),
+        )?;
+        (report, frames, 0usize)
     };
 
     let proof = match args.proof_index {
-        Some(idx) => Some(wardline_verify::prove_and_verify_leaf(&args.log, idx)?),
+        Some(idx) => Some(wardline_verify::prove_and_verify_leaf_from_frames(
+            &frames, idx,
+        )?),
         None => None,
     };
 

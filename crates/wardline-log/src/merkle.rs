@@ -1,11 +1,14 @@
+#![forbid(unsafe_code)]
+
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use wardline_platform::acl::protect_path_owner_only;
+use wardline_platform::acl::write_secret_file_owner_only;
 
-use crate::wal::{read_log_frames, verify_log_file, AuditFrame, LogVerifyReport};
+use crate::wal::{is_symlink_or_reparse, verify_and_read_log_frames, AuditFrame, LogVerifyReport};
 use crate::LogError;
 
 const MERKLE_LEAF_DOMAIN: &[u8] = b"wardline.merkle.leaf.v2\0";
@@ -42,19 +45,30 @@ pub struct InclusionProof {
 }
 
 impl InclusionProof {
-    pub fn verify_inclusion(&self, record_hash: &[u8; 32], expected_root: &[u8; 32]) -> bool {
-        if self.tree_size == 0 || self.leaf_index >= self.tree_size {
+    /// Verifies this inclusion proof against `expected_root` while pinning the authoritative
+    /// `expected_tree_size`, preventing forged `(leaf_index, tree_size)` proofs via odd-leaf
+    /// promotion.
+    pub fn verify_inclusion_for_size(
+        &self,
+        record_hash: &[u8; 32],
+        expected_root: &[u8; 32],
+        expected_tree_size: usize,
+    ) -> bool {
+        if expected_tree_size == 0
+            || self.tree_size != expected_tree_size
+            || self.leaf_index >= expected_tree_size
+        {
             return false;
         }
         let mut cur = hash_leaf(record_hash);
-        if self.tree_size == 1 {
+        if expected_tree_size == 1 {
             return self.steps.is_empty() && cur == *expected_root;
         }
 
         // Validate structural proof depth and derive left/right orientation strictly from
         // `self.leaf_index` and `level_len` so forged `is_right`/`has_sibling` flags cannot
         // verify a proof under a different leaf index.
-        let mut level_len = self.tree_size;
+        let mut level_len = expected_tree_size;
         let mut idx = self.leaf_index;
         let mut step_iter = self.steps.iter();
         while level_len > 1 {
@@ -87,6 +101,15 @@ impl InclusionProof {
             return false;
         }
         cur == *expected_root
+    }
+
+    /// Verifies this inclusion proof against `expected_root` using `self.tree_size`.
+    ///
+    /// Prefer [`Self::verify_inclusion_for_size`] whenever the authoritative tree size is known
+    /// so an attacker cannot forge an alternate `(leaf_index, tree_size)` pair via odd-leaf
+    /// promotion.
+    pub fn verify_inclusion(&self, record_hash: &[u8; 32], expected_root: &[u8; 32]) -> bool {
+        self.verify_inclusion_for_size(record_hash, expected_root, self.tree_size)
     }
 }
 
@@ -226,8 +249,7 @@ pub fn create_signed_checkpoint(
     signing_seed: [u8; 32],
     timestamp_unix_ms: u64,
 ) -> Result<SignedCheckpoint, LogError> {
-    let report = verify_log_file(log_path, None)?;
-    let frames = read_log_frames(log_path)?;
+    let (report, frames) = verify_and_read_log_frames(log_path, None)?;
     if frames.is_empty() {
         return Err(LogError::CheckpointMismatch(
             "cannot checkpoint empty audit log".into(),
@@ -237,6 +259,11 @@ pub fn create_signed_checkpoint(
     let tree = MerkleTree::from_frames(&frames);
     let merkle_root_hex = hex::encode(tree.root());
     let chain_head_hex = report.head_hash_hex;
+    if chain_head_hex != hex::encode(last.record_hash) {
+        return Err(LogError::CheckpointMismatch(
+            "internal chain head hash mismatch during checkpoint creation".into(),
+        ));
+    }
     let version = 2u32;
     let frame_count = frames.len() as u64;
     let msg = checkpoint_signing_message(
@@ -261,7 +288,9 @@ pub fn create_signed_checkpoint(
 }
 
 pub fn default_checkpoint_path(log_path: &Path, seq: u64) -> PathBuf {
-    PathBuf::from(format!("{}.checkpoint.{seq}.json", log_path.display()))
+    let mut os = OsString::from(log_path.as_os_str());
+    os.push(format!(".checkpoint.{seq}.json"));
+    PathBuf::from(os)
 }
 
 pub fn write_checkpoint_file(
@@ -272,26 +301,54 @@ pub fn write_checkpoint_file(
     let out_path = match sink_dir {
         Some(dir) => {
             fs::create_dir_all(dir)?;
-            let name = log_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("audit.wlog");
-            dir.join(format!("{name}.checkpoint.{}.json", cp.seq))
+            let mut file_name = match log_path.file_name() {
+                Some(name) => OsString::from(name),
+                None => OsString::from("audit.wlog"),
+            };
+            file_name.push(format!(".checkpoint.{}.json", cp.seq));
+            dir.join(file_name)
         }
         None => default_checkpoint_path(log_path, cp.seq),
     };
+    match fs::symlink_metadata(&out_path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) {
+                return Err(LogError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing to write checkpoint to symlink or reparse point '{}'",
+                        out_path.display()
+                    ),
+                )));
+            }
+            if !meta.is_file() {
+                return Err(LogError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing to write checkpoint to non-regular path '{}'",
+                        out_path.display()
+                    ),
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(LogError::Io(e)),
+    }
     let json = serde_json::to_vec_pretty(cp).map_err(|e| LogError::Encoding(e.to_string()))?;
-    fs::write(&out_path, json)?;
-    let _ = protect_path_owner_only(&out_path);
+    write_secret_file_owner_only(&out_path, &json).map_err(|e| match e {
+        wardline_platform::PlatformError::Io(io_err) => LogError::Io(io_err),
+        other => LogError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            other.to_string(),
+        )),
+    })?;
     Ok(out_path)
 }
 
-pub fn verify_checkpoint_against_log(
-    log_path: &Path,
+pub fn verify_checkpoint_signature(
     cp: &SignedCheckpoint,
     pubkey_bytes: &[u8; 32],
-    expected_seal_pubkey: Option<&[u8; 32]>,
-) -> Result<LogVerifyReport, LogError> {
+) -> Result<(), LogError> {
     if cp.version != 2 {
         return Err(LogError::CheckpointMismatch(format!(
             "unsupported checkpoint version {}",
@@ -315,9 +372,13 @@ pub fn verify_checkpoint_against_log(
     );
     vk.verify_strict(&msg, &sig)
         .map_err(|_| LogError::CheckpointMismatch("checkpoint Ed25519 signature invalid".into()))?;
+    Ok(())
+}
 
-    let report = verify_log_file(log_path, expected_seal_pubkey)?;
-    let frames = read_log_frames(log_path)?;
+fn verify_checkpoint_prefix_frames(
+    frames: &[AuditFrame],
+    cp: &SignedCheckpoint,
+) -> Result<(), LogError> {
     let count = usize::try_from(cp.frame_count).unwrap_or(usize::MAX);
     if count == 0 || frames.len() < count {
         return Err(LogError::CheckpointMismatch(format!(
@@ -345,6 +406,29 @@ pub fn verify_checkpoint_against_log(
             "checkpoint merkle_root_hex mismatch".into(),
         ));
     }
+    Ok(())
+}
+
+/// Verifies a signed checkpoint's Ed25519 signature and prefix integrity against an already
+/// single-pass verified slice of [`AuditFrame`]s.
+pub fn verify_checkpoint_against_frames(
+    frames: &[AuditFrame],
+    cp: &SignedCheckpoint,
+    pubkey_bytes: &[u8; 32],
+) -> Result<(), LogError> {
+    verify_checkpoint_signature(cp, pubkey_bytes)?;
+    verify_checkpoint_prefix_frames(frames, cp)
+}
+
+pub fn verify_checkpoint_against_log(
+    log_path: &Path,
+    cp: &SignedCheckpoint,
+    pubkey_bytes: &[u8; 32],
+    expected_seal_pubkey: Option<&[u8; 32]>,
+) -> Result<LogVerifyReport, LogError> {
+    verify_checkpoint_signature(cp, pubkey_bytes)?;
+    let (report, frames) = verify_and_read_log_frames(log_path, expected_seal_pubkey)?;
+    verify_checkpoint_prefix_frames(&frames, cp)?;
     Ok(report)
 }
 

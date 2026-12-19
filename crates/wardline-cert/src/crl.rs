@@ -1,21 +1,27 @@
 #![forbid(unsafe_code)]
 
-use std::fs::OpenOptions;
-use std::io::Write;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use redb::{Database, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use wardline_platform::acl::protect_path_owner_only;
+use wardline_platform::acl::{protect_path_owner_only, write_secret_file_owner_only};
 
 use crate::CertError;
+
+const MAX_REVOCATION_FILE_BYTES: usize = 4 * 1024 * 1024;
 
 const REVOKED_CERTS_TABLE: TableDefinition<&[u8; 16], &[u8]> =
     TableDefinition::new("revoked_certs");
 const REVOKED_PREFIXES_TABLE: TableDefinition<&str, &[u8]> =
     TableDefinition::new("revoked_prefixes");
+
+fn normalize_revocation_prefix(raw: &str) -> String {
+    raw.trim_matches(|c: char| c.is_whitespace() || c == '/')
+        .to_ascii_lowercase()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CrlEntry {
@@ -41,49 +47,39 @@ pub struct RevocationList {
 
 impl RevocationList {
     pub fn from_json_file(path: &Path) -> Result<Self, CertError> {
-        let raw = std::fs::read(path).map_err(|e| CertError::Storage(e.to_string()))?;
-        serde_json::from_slice(&raw).map_err(|e| CertError::Encoding(e.to_string()))
+        let raw = crate::read_regular_file_bounded(path, MAX_REVOCATION_FILE_BYTES)?;
+        let parsed: Self =
+            serde_json::from_slice(&raw).map_err(|e| CertError::Encoding(e.to_string()))?;
+
+        let mut seen_ids = HashSet::with_capacity(parsed.revoked_ids.len());
+        let mut revoked_ids = Vec::with_capacity(parsed.revoked_ids.len());
+        for id in parsed.revoked_ids {
+            if seen_ids.insert(id) {
+                revoked_ids.push(id);
+            }
+        }
+
+        let mut seen_prefixes = HashSet::with_capacity(parsed.revoked_prefixes.len());
+        let mut revoked_prefixes = Vec::with_capacity(parsed.revoked_prefixes.len());
+        for prefix in parsed.revoked_prefixes {
+            let normalized = normalize_revocation_prefix(&prefix);
+            crate::cert::validate_subject(&normalized)?;
+            if seen_prefixes.insert(normalized.clone()) {
+                revoked_prefixes.push(normalized);
+            }
+        }
+
+        Ok(Self {
+            revoked_ids,
+            revoked_prefixes,
+        })
     }
 
     pub fn save_json_file(&self, path: &Path) -> Result<(), CertError> {
         let raw =
             serde_json::to_vec_pretty(self).map_err(|e| CertError::Encoding(e.to_string()))?;
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|e| CertError::Storage(e.to_string()))?;
-            }
-        }
-        let tmp_name = format!(
-            ".{}.tmp.{}",
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("revocations"),
-            Uuid::new_v4()
-        );
-        let tmp_path = path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join(tmp_name);
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts
-            .open(&tmp_path)
-            .map_err(|e| CertError::Storage(e.to_string()))?;
-        let write_res = f.write_all(&raw).and_then(|_| f.sync_all());
-        drop(f);
-        if let Err(e) = write_res {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(CertError::Storage(e.to_string()));
-        }
-        let _ = protect_path_owner_only(&tmp_path);
-        std::fs::rename(&tmp_path, path).map_err(|e| CertError::Storage(e.to_string()))?;
-        let _ = protect_path_owner_only(path);
-        Ok(())
+        crate::reject_non_regular_existing_path(path, "revocation list")?;
+        write_secret_file_owner_only(path, &raw).map_err(|e| CertError::Storage(e.to_string()))
     }
 
     pub fn add(&mut self, id: Uuid) {
@@ -97,8 +93,10 @@ impl RevocationList {
     }
 
     pub fn add_prefix(&mut self, prefix: impl Into<String>) {
-        let normalized = prefix.into().trim().trim_matches('/').trim().to_string();
-        if !normalized.is_empty() && !self.revoked_prefixes.contains(&normalized) {
+        let normalized = normalize_revocation_prefix(&prefix.into());
+        if crate::cert::validate_subject(&normalized).is_ok()
+            && !self.revoked_prefixes.contains(&normalized)
+        {
             self.revoked_prefixes.push(normalized);
         }
     }
@@ -116,30 +114,25 @@ pub struct CrlStore {
 
 impl CrlStore {
     fn open_db(&self) -> Result<Database, CertError> {
-        let mut last_err = None;
+        crate::reject_non_regular_existing_path(&self.path, "CRL database")?;
         for attempt in 0..25 {
             match Database::create(&self.path) {
                 Ok(db) => return Ok(db),
-                Err(e) => {
-                    last_err = Some(e);
-                    if attempt < 24 {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
+                Err(redb::DatabaseError::DatabaseAlreadyOpen) if attempt < 24 => {
+                    std::thread::sleep(Duration::from_millis(10));
                 }
+                Err(e) => return Err(CertError::Storage(e.to_string())),
             }
         }
         Err(CertError::Storage(
-            last_err
-                .map(|e| e.to_string())
-                .unwrap_or_else(|| "failed to open CRL database".into()),
+            "failed to open CRL database: database already open".into(),
         ))
     }
 
     pub fn open(path: &Path) -> Result<Self, CertError> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|e| CertError::Storage(e.to_string()))?;
-            }
+        crate::reject_non_regular_existing_path(path, "CRL database")?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| CertError::Storage(e.to_string()))?;
         }
         let store = Self {
             path: path.to_path_buf(),
@@ -157,6 +150,8 @@ impl CrlStore {
                 .map_err(|e| CertError::Storage(e.to_string()))?;
         }
         tx.commit().map_err(|e| CertError::Storage(e.to_string()))?;
+        drop(db);
+        protect_path_owner_only(path).map_err(|e| CertError::Storage(e.to_string()))?;
         Ok(store)
     }
 
@@ -229,14 +224,10 @@ impl CrlStore {
         revoked_at_unix: u64,
         reason: impl Into<String>,
     ) -> Result<(), CertError> {
-        let normalized = prefix.trim().trim_matches('/').trim();
-        if normalized.is_empty() {
-            return Err(CertError::AttenuationViolation(
-                "revocation subject prefix cannot be empty".into(),
-            ));
-        }
+        let normalized = normalize_revocation_prefix(prefix);
+        crate::cert::validate_subject(&normalized)?;
         let entry = PrefixRevocationEntry {
-            prefix: normalized.to_string(),
+            prefix: normalized.clone(),
             revoked_at_unix,
             reason: reason.into(),
         };
@@ -252,7 +243,7 @@ impl CrlStore {
             let mut tbl = tx
                 .open_table(REVOKED_PREFIXES_TABLE)
                 .map_err(|e| CertError::Storage(e.to_string()))?;
-            tbl.insert(normalized, encoded.as_slice())
+            tbl.insert(normalized.as_str(), encoded.as_slice())
                 .map_err(|e| CertError::Storage(e.to_string()))?;
         }
         tx.commit().map_err(|e| CertError::Storage(e.to_string()))?;
@@ -260,7 +251,7 @@ impl CrlStore {
     }
 
     pub fn is_subject_revoked(&self, subject: &str) -> Result<bool, CertError> {
-        let normalized_subject = subject.trim().trim_matches('/').trim();
+        let normalized_subject = normalize_revocation_prefix(subject);
         if normalized_subject.is_empty() {
             return Ok(false);
         }
@@ -273,11 +264,57 @@ impl CrlStore {
             .map_err(|e| CertError::Storage(e.to_string()))?;
         for item in tbl.iter().map_err(|e| CertError::Storage(e.to_string()))? {
             let (key, _) = item.map_err(|e| CertError::Storage(e.to_string()))?;
-            if crate::cert::subject_matches_prefix(normalized_subject, key.value()) {
+            if crate::cert::subject_matches_prefix(&normalized_subject, key.value()) {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// Checks every `(cert_id, subject)` node in a chain against a single consistent
+    /// read snapshot of the CRL database (1 open + 1 read transaction).
+    pub fn find_revoked_in_chain(&self, nodes: &[(Uuid, &str)]) -> Result<Option<Uuid>, CertError> {
+        if nodes.is_empty() {
+            return Ok(None);
+        }
+        let db = self.open_db()?;
+        let tx = db
+            .begin_read()
+            .map_err(|e| CertError::Storage(e.to_string()))?;
+        let certs_tbl = tx
+            .open_table(REVOKED_CERTS_TABLE)
+            .map_err(|e| CertError::Storage(e.to_string()))?;
+        let prefixes_tbl = tx
+            .open_table(REVOKED_PREFIXES_TABLE)
+            .map_err(|e| CertError::Storage(e.to_string()))?;
+
+        let mut revoked_prefixes = Vec::new();
+        for item in prefixes_tbl
+            .iter()
+            .map_err(|e| CertError::Storage(e.to_string()))?
+        {
+            let (key, _) = item.map_err(|e| CertError::Storage(e.to_string()))?;
+            revoked_prefixes.push(key.value().to_string());
+        }
+
+        for &(cert_id, subject) in nodes {
+            if certs_tbl
+                .get(cert_id.as_bytes())
+                .map_err(|e| CertError::Storage(e.to_string()))?
+                .is_some()
+            {
+                return Ok(Some(cert_id));
+            }
+            let normalized_subject = normalize_revocation_prefix(subject);
+            if !normalized_subject.is_empty()
+                && revoked_prefixes
+                    .iter()
+                    .any(|p| crate::cert::subject_matches_prefix(&normalized_subject, p))
+            {
+                return Ok(Some(cert_id));
+            }
+        }
+        Ok(None)
     }
 
     pub fn list_revoked_prefixes(&self) -> Result<Vec<PrefixRevocationEntry>, CertError> {

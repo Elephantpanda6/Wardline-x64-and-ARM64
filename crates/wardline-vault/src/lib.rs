@@ -12,7 +12,7 @@ pub use detector::{
     FileSecretFinding, SecretFinding, SecretKind, WorkspaceScanReport,
 };
 pub use dpapi::{dpapi_protect, dpapi_unprotect, SecretBytes};
-pub use scrub::StreamingScrubber;
+pub use scrub::{expand_secret_scrub_variants, StreamingScrubber};
 pub use store::{SecretGrant, VaultStore};
 
 use thiserror::Error;

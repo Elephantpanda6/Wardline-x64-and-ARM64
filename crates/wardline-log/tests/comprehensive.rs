@@ -1407,3 +1407,427 @@ fn audit_attribution_rule_id_cert_id_filtering_export_and_backcompat() {
     assert_eq!(parsed_dec.rule_id(), None);
     assert_eq!(parsed_dec.cert_id(), None);
 }
+
+// =========================================================================
+// 7. Session 3 security & hardening regression tests (S3C-*)
+// =========================================================================
+
+#[cfg(unix)]
+fn try_create_file_symlink(target: &std::path::Path, link: &std::path::Path) -> bool {
+    std::os::unix::fs::symlink(target, link).is_ok()
+}
+
+#[cfg(windows)]
+fn try_create_file_symlink(target: &std::path::Path, link: &std::path::Path) -> bool {
+    std::os::windows::fs::symlink_file(target, link).is_ok()
+}
+
+#[test]
+fn s3c_h1_empty_zero_byte_wal_fails_closed_when_seal_pubkey_provided() {
+    let dir = TempDirGuard::new("s3c-h1-empty-sealed");
+    let log = dir.path.join("empty.wlog");
+    let (_, vk) = keypair(0xD1);
+    fs::write(&log, b"").expect("create empty wal");
+
+    // Without seal pubkey, empty WAL remains valid with 0 frames.
+    let unsigned_rep = verify_log_file(&log, None).expect("empty unsigned wal");
+    assert_eq!(unsigned_rep.total_frames, 0);
+
+    // With seal pubkey, 0-byte WAL MUST fail closed with InvalidSeal(0).
+    assert!(matches!(
+        verify_log_file(&log, Some(&vk)),
+        Err(LogError::InvalidSeal(0))
+    ));
+    assert!(matches!(
+        wardline_log::verify_and_read_log_frames(&log, Some(&vk)),
+        Err(LogError::InvalidSeal(0))
+    ));
+}
+
+#[test]
+fn s3c_h2_verify_inclusion_for_size_rejects_forged_leaf_index_and_tree_size() {
+    let hashes: Vec<[u8; 32]> = (0..3usize)
+        .map(|i| *blake3::hash(format!("s3c-h2-{i}").as_bytes()).as_bytes())
+        .collect();
+    let tree = MerkleTree::from_record_hashes(&hashes);
+    let root = tree.root();
+
+    // Real proof for leaf 2 in 3-leaf tree has 2 steps: [promoted, left=H(L0, L1)].
+    let real_proof = tree.prove(2).expect("proof for leaf 2");
+    assert!(real_proof.verify_inclusion_for_size(&hashes[2], &root, 3));
+    assert!(!real_proof.verify_inclusion_for_size(&hashes[2], &root, 0));
+    assert!(!real_proof.verify_inclusion_for_size(&hashes[2], &root, 4));
+
+    // Forged proof claiming leaf_index=1 in tree_size=2 using only step[1] (H(L0, L1))
+    // recomputes the exact same root hash when tree_size is NOT pinned!
+    let forged = wardline_log::InclusionProof {
+        leaf_index: 1,
+        tree_size: 2,
+        steps: vec![real_proof.steps[1].clone()],
+    };
+    assert!(
+        forged.verify_inclusion(&hashes[2], &root),
+        "unpinned verify_inclusion demonstrates why expected_tree_size pinning is required"
+    );
+    assert!(
+        !forged.verify_inclusion_for_size(&hashes[2], &root, 3),
+        "verify_inclusion_for_size MUST reject forged (leaf_index=1, tree_size=2) against 3-leaf tree"
+    );
+}
+
+#[test]
+fn s3c_h3_checkpoint_create_and_verify_fail_closed_single_pass_on_tamper() {
+    let dir = TempDirGuard::new("s3c-h3-single-pass");
+    let log = dir.path.join("audit.wlog");
+    let (seed, vk) = keypair(0xD3);
+    let writer = WalWriter::new(&log, Some(seed), 1).expect("open");
+    let f0 = writer
+        .append(1000, decision_event("orig_action_0", "allow"))
+        .expect("f0");
+    let f1 = writer
+        .append(1001, decision_event("orig_action_1", "allow"))
+        .expect("f1");
+
+    let cp = create_signed_checkpoint(&log, seed, 2000).expect("cp");
+    assert_eq!(cp.chain_head_hex, hex::encode(f1.record_hash));
+    assert_ne!(f0.record_hash, f1.record_hash);
+    verify_checkpoint_against_log(&log, &cp, &vk, Some(&vk)).expect("valid checkpoint");
+
+    // Equal-length payload mutation preserves canonical CBOR while breaking BLAKE3 hash chain.
+    let mut raw = fs::read(&log).expect("read wal");
+    let needle = b"orig_action_0";
+    let pos = raw
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("find needle");
+    raw[pos..pos + needle.len()].copy_from_slice(b"evil_action_0");
+    fs::write(&log, &raw).expect("write tampered wal");
+
+    assert!(matches!(
+        create_signed_checkpoint(&log, seed, 3000),
+        Err(LogError::ChainTamper(0, _))
+    ));
+    assert!(matches!(
+        verify_checkpoint_against_log(&log, &cp, &vk, Some(&vk)),
+        Err(LogError::ChainTamper(0, _))
+    ));
+}
+
+#[test]
+fn s3c_h4_l2_l4_freeze_non_clobber_symlink_rejection_and_osstring_sidecars() {
+    let dir = TempDirGuard::new("s3c-h4-l2-l4");
+    let log = dir.path.join("audit.wlog");
+    let (seed, _) = keypair(0xD4);
+    let writer = WalWriter::new(&log, Some(seed), 1).expect("open");
+    writer
+        .append(1000, decision_event("op", "allow"))
+        .expect("f0");
+
+    // First freeze writes finalized seq=1 marker with original reason.
+    trigger_panic_freeze(&writer, 2000, "first-incident").expect("first freeze");
+    let marker = tainted_marker_path(&log);
+    let orig_marker = fs::read_to_string(&marker).expect("read marker");
+    assert!(orig_marker.contains("seq=1"));
+    assert!(orig_marker.contains("first-incident"));
+
+    // Second freeze MUST fail with PanicFrozen WITHOUT clobbering the original marker!
+    assert!(matches!(
+        trigger_panic_freeze(&writer, 3000, "second-clobber-attempt"),
+        Err(LogError::PanicFrozen(_))
+    ));
+    let after_marker = fs::read_to_string(&marker).expect("re-read marker");
+    assert_eq!(after_marker, orig_marker);
+
+    // Non-regular directory targets fail closed for WAL, freeze marker, and checkpoint writes.
+    let dir_wal = dir.path.join("dir_as_wal.wlog");
+    fs::create_dir_all(&dir_wal).expect("create dir wal");
+    assert!(WalWriter::new(&dir_wal, None, 1).is_err());
+
+    let log_dir_marker = dir.path.join("dir_marker.wlog");
+    let w_dm = WalWriter::new(&log_dir_marker, None, 1).expect("open dm");
+    fs::create_dir_all(tainted_marker_path(&log_dir_marker)).expect("dir at marker");
+    assert!(matches!(
+        trigger_panic_freeze(&w_dm, 1000, "blocked"),
+        Err(LogError::Io(_))
+    ));
+
+    let cp_log = dir.path.join("cp_dir.wlog");
+    let w_cp = WalWriter::new(&cp_log, Some(seed), 1).expect("open cp_log");
+    w_cp.append(1000, AuditEvent::Checkpoint).expect("cp frame");
+    let cp = create_signed_checkpoint(&cp_log, seed, 1001).expect("create cp");
+    fs::create_dir_all(default_checkpoint_path(&cp_log, cp.seq)).expect("dir at cp path");
+    assert!(matches!(
+        write_checkpoint_file(&cp_log, &cp, None),
+        Err(LogError::Io(_))
+    ));
+
+    // Symlink targets MUST fail closed without modifying target contents.
+    let victim = dir.path.join("victim.txt");
+    fs::write(&victim, b"untouched").expect("write victim");
+
+    let sym_wal = dir.path.join("sym.wlog");
+    let sym_created = try_create_file_symlink(&victim, &sym_wal);
+    #[cfg(unix)]
+    assert!(sym_created, "unix symlink creation must succeed");
+    if sym_created {
+        assert!(WalWriter::new(&sym_wal, None, 1).is_err());
+
+        let delayed_sym_wal = dir.path.join("delayed_sym.wlog");
+        let w_delayed = WalWriter::new(&delayed_sym_wal, None, 1).expect("new before symlink");
+        assert!(try_create_file_symlink(&victim, &delayed_sym_wal));
+        assert!(matches!(
+            w_delayed.append(1000, AuditEvent::Checkpoint),
+            Err(LogError::Io(_))
+        ));
+        assert!(matches!(
+            w_delayed.append_batch(&[(1001, AuditEvent::Checkpoint)]),
+            Err(LogError::Io(_))
+        ));
+
+        let log_sym_marker = dir.path.join("sym_marker.wlog");
+        let w_sm = WalWriter::new(&log_sym_marker, None, 1).expect("open sm");
+        assert!(try_create_file_symlink(
+            &victim,
+            &tainted_marker_path(&log_sym_marker)
+        ));
+        assert!(matches!(
+            trigger_panic_freeze(&w_sm, 1000, "sym"),
+            Err(LogError::Io(_))
+        ));
+
+        let sym_cp_log = dir.path.join("sym_cp.wlog");
+        let w_scp = WalWriter::new(&sym_cp_log, Some(seed), 1).expect("open scp");
+        w_scp.append(1000, AuditEvent::Checkpoint).expect("f0");
+        let scp = create_signed_checkpoint(&sym_cp_log, seed, 1001).expect("scp");
+        assert!(try_create_file_symlink(
+            &victim,
+            &default_checkpoint_path(&sym_cp_log, scp.seq)
+        ));
+        assert!(matches!(
+            write_checkpoint_file(&sym_cp_log, &scp, None),
+            Err(LogError::Io(_))
+        ));
+
+        assert_eq!(fs::read(&victim).expect("victim intact"), b"untouched");
+    }
+
+    // S3C-L4: OsString sidecar construction preserves raw bytes on Unix without U+FFFD loss.
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let raw_path = std::path::Path::new(OsStr::from_bytes(b"/tmp/raw\xfflog.wlog"));
+        assert_eq!(
+            tainted_marker_path(raw_path).as_os_str().as_bytes(),
+            b"/tmp/raw\xfflog.wlog.tainted"
+        );
+        assert_eq!(
+            default_checkpoint_path(raw_path, 7).as_os_str().as_bytes(),
+            b"/tmp/raw\xfflog.wlog.checkpoint.7.json"
+        );
+    }
+}
+
+#[test]
+fn s3c_l3_compute_argv_digest_hex_length_prefixes_executable() {
+    // Under v2 (NUL-terminated executable), these two inputs produced an identical byte stream.
+    let d1 = compute_argv_digest_hex("a", &[String::new(), String::new()]);
+    let d2 = compute_argv_digest_hex("a\0\0\0\0\0\0\0\0", &[String::new()]);
+    assert_ne!(
+        d1, d2,
+        "length-prefixed executable must prevent embedded-NUL collision"
+    );
+
+    let d3 = compute_argv_digest_hex("a\0b", &[]);
+    let d4 = compute_argv_digest_hex("a", &["b".into()]);
+    assert_ne!(d3, d4);
+}
+
+#[test]
+fn s3c_h7_m6_l4_tail_seals_sanitization_and_lines_cap() {
+    let dir = TempDirGuard::new("s3c-tail-hardening");
+    let (seed, vk) = keypair(0xD7);
+
+    // 1. S3C-H7: 0-byte WAL with seal_pubkey fails closed.
+    let empty_log = dir.path.join("empty.wlog");
+    fs::write(&empty_log, b"").expect("empty");
+    let mut out = Vec::new();
+    assert!(matches!(
+        tail_audit_log(
+            &empty_log,
+            &TailOptions {
+                seal_pubkey: Some(vk),
+                ..TailOptions::default()
+            },
+            &mut out,
+        ),
+        Err(LogError::InvalidSeal(0))
+    ));
+
+    // 2. S3C-H7: Unsigned WAL with PolicyDecision frames fails closed in both non-follow & follow.
+    let unsigned_log = dir.path.join("unsigned.wlog");
+    let w_unsigned = WalWriter::new(&unsigned_log, None, 1).expect("open unsigned");
+    w_unsigned
+        .append(1000, decision_event("op", "allow"))
+        .expect("f0");
+    let mut out_u = Vec::new();
+    assert!(matches!(
+        tail_audit_log(
+            &unsigned_log,
+            &TailOptions {
+                seal_pubkey: Some(vk),
+                follow: false,
+                ..TailOptions::default()
+            },
+            &mut out_u,
+        ),
+        Err(LogError::InvalidSeal(0))
+    ));
+    assert!(out_u.is_empty(), "unsealed WAL must not emit lines");
+
+    let mut out_uf = Vec::new();
+    assert!(matches!(
+        tail_audit_log(
+            &unsigned_log,
+            &TailOptions {
+                seal_pubkey: Some(vk),
+                follow: true,
+                interval_ms: 10,
+                max_polls: Some(1),
+                ..TailOptions::default()
+            },
+            &mut out_uf,
+        ),
+        Err(LogError::InvalidSeal(0))
+    ));
+
+    // 3. S3C-H7: Sealed WAL with unsealed trailing frame fails closed in non-follow mode.
+    let partial_seal = dir.path.join("partial_seal.wlog");
+    let w_part = WalWriter::new(&partial_seal, Some(seed), 4).expect("open partial");
+    w_part
+        .append(
+            1000,
+            AuditEvent::SessionStarted {
+                session_id: "s1".into(),
+                policy_name: "p".into(),
+                distro: "d".into(),
+            },
+        )
+        .expect("sealed f0");
+    w_part
+        .append(1001, decision_event("trailing_unsealed", "allow"))
+        .expect("unsealed f1");
+    let mut out_p = Vec::new();
+    assert!(matches!(
+        tail_audit_log(
+            &partial_seal,
+            &TailOptions {
+                seal_pubkey: Some(vk),
+                follow: false,
+                ..TailOptions::default()
+            },
+            &mut out_p,
+        ),
+        Err(LogError::InvalidSeal(1))
+    ));
+
+    // 4. S3C-M6 & S3C-L4: Control/ANSI/line-sep injection sanitized & huge `--lines` does not OOM.
+    let ansi_log = dir.path.join("ansi.wlog");
+    let w_ansi = WalWriter::new(&ansi_log, None, 1).expect("open ansi");
+    w_ansi
+        .append(
+            1000,
+            outcome_event(
+                "sess\x1b[31mFAKE\r\n[seq=999]",
+                "act\x07bell\u{2028}sep\u{2029}end",
+                "deny\x1b]0;pwn\x07",
+            ),
+        )
+        .expect("f0");
+    let mut out_ansi = Vec::new();
+    let summary = tail_audit_log(
+        &ansi_log,
+        &TailOptions {
+            lines: usize::MAX,
+            color: false,
+            ..TailOptions::default()
+        },
+        &mut out_ansi,
+    )
+    .expect("tail huge lines must not OOM");
+    assert_eq!(summary.frames_emitted, 1);
+    let txt = String::from_utf8(out_ansi).expect("utf8");
+    let rendered_lines: Vec<&str> = txt.lines().collect();
+    assert_eq!(
+        rendered_lines.len(),
+        1,
+        "newline injection must not forge extra lines: {txt:?}"
+    );
+    assert!(!rendered_lines[0]
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')));
+    assert!(rendered_lines[0].contains("\\u{001b}"));
+    assert!(rendered_lines[0].contains("\\r\\n"));
+}
+
+#[test]
+fn s3c_m3_l1_csv_formula_injection_neutralized_and_query_limit_zero() {
+    let dir = TempDirGuard::new("s3c-m3-l1");
+    let log = dir.path.join("formula.wlog");
+    let writer = WalWriter::new(&log, None, 1).expect("open");
+    writer
+        .append(1000, outcome_event("=cmd|' /C calc'!A0", "+1+1", "-2+3"))
+        .expect("f0");
+    writer
+        .append(
+            2000,
+            outcome_event("@SUM(A1:A2)", "|id", "  =HYPERLINK(\"http://x\",\"y\")"),
+        )
+        .expect("f1");
+    writer
+        .append(3000, outcome_event("\t=1+1", "\r=1+1", "\tbenign"))
+        .expect("f2");
+
+    // S3C-M3: CSV export prepends `'` and applies RFC-4180 quoting to all formula-risk cells.
+    let csv = export_events(&log, ExportFormat::Csv).expect("export csv");
+    assert!(csv.contains("\"'=cmd|' /C calc'!A0\""));
+    assert!(csv.contains("\"'+1+1\""));
+    assert!(csv.contains("\"'-2+3\""));
+    assert!(csv.contains("\"'@SUM(A1:A2)\""));
+    assert!(csv.contains("\"'|id\""));
+    assert!(csv.contains("\"'  =HYPERLINK(\"\"http://x\"\",\"\"y\"\")\""));
+    assert!(csv.contains("\"'\t=1+1\""));
+    assert!(csv.contains("\"'\r=1+1\""));
+    assert!(csv.contains("\"'\tbenign\""));
+
+    // S3C-L1: limit == Some(0) returns empty Vec on valid WAL.
+    let empty_res = query_events(
+        &log,
+        &EventFilter {
+            limit: Some(0),
+            ..EventFilter::default()
+        },
+    )
+    .expect("query limit 0");
+    assert!(empty_res.is_empty());
+
+    // S3C-L1: limit == Some(0) STILL verifies WAL integrity and fails closed on tamper.
+    let mut raw = fs::read(&log).expect("read");
+    let needle = b"@SUM(A1:A2)";
+    let pos = raw
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("find needle");
+    raw[pos] = b'!';
+    fs::write(&log, &raw).expect("tamper");
+    assert!(matches!(
+        query_events(
+            &log,
+            &EventFilter {
+                limit: Some(0),
+                ..EventFilter::default()
+            },
+        ),
+        Err(LogError::ChainTamper(1, _))
+    ));
+}

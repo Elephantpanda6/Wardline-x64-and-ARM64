@@ -267,6 +267,9 @@ fn frame_matches_filter(frame: &AuditFrame, filter: &EventFilter) -> bool {
 /// Fails closed if the WAL hash chain or canonical CBOR encoding is tampered.
 pub fn query_events(log_path: &Path, filter: &EventFilter) -> Result<Vec<AuditFrame>, LogError> {
     let (_, mut frames) = verify_and_read_log_frames(log_path, None)?;
+    if filter.limit == Some(0) {
+        return Ok(Vec::new());
+    }
     frames.reverse();
     let mut out = Vec::new();
     for frame in frames {
@@ -326,7 +329,13 @@ pub fn compute_stats(log_path: &Path) -> Result<AuditStats, LogError> {
 }
 
 fn csv_escape(s: &str) -> String {
-    if s.contains([',', '"', '\n', '\r']) {
+    let trimmed = s.trim_start_matches([' ', '\t', '\r', '\n']);
+    let formula_risk =
+        s.starts_with(['\t', '\r']) || trimmed.starts_with(['=', '+', '-', '@', '|']);
+    if formula_risk {
+        let neutralized = format!("'{s}");
+        format!("\"{}\"", neutralized.replace('"', "\"\""))
+    } else if s.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
         s.to_string()

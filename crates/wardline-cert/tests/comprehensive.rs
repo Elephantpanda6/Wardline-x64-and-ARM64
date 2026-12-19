@@ -4,11 +4,13 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use ed25519_dalek::{Signer, SigningKey};
 use uuid::Uuid;
 use wardline_cert::{
     chain_budget_constraints, subject_matches_prefix, verify_cert_chain,
-    verify_cert_chain_with_revocations, verify_request_proof, CertAuthority, CertError, CertProof,
-    CrlStore, PrefixRevocationEntry, RevocationList, WardCertChain, MAX_CHAIN_DEPTH,
+    verify_cert_chain_with_revocations, verify_request_proof, CapabilityClaim, CertAuthority,
+    CertError, CertProof, CrlStore, PrefixRevocationEntry, RevocationList, WardCertChain,
+    WardCertNode, MAX_CHAIN_DEPTH, MAX_SCOPES_PER_CERT, MAX_SCOPE_STR_BYTES,
 };
 use wardline_core::capability::{CapabilityScope, NetMethod};
 use wardline_core::{IsolationLevel, TargetArch};
@@ -1584,5 +1586,929 @@ fn end_to_end_pop_chain_budgets_and_ancestor_prefix_revocation() {
     assert!(matches!(
         verify_cert_chain(&root.public_key_bytes(), &c1, Some(&crl), 1700),
         Err(CertError::Revoked(_))
+    ));
+}
+
+// =========================================================================
+// 5. Session 3 security regression tests (S3A-H1..H5, M1..M4, L1..L2)
+// =========================================================================
+
+fn sign_raw_claim_for_test(seed: [u8; 32], claim: &CapabilityClaim) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(256);
+    payload.extend_from_slice(b"wardline.cert.v1\0");
+    ciborium::into_writer(claim, &mut payload).expect("encode claim CBOR");
+    let signing_key = SigningKey::from_bytes(&seed);
+    signing_key.sign(&payload).to_bytes().to_vec()
+}
+
+#[test]
+fn exec_scope_blocks_bare_stem_vs_relative_path_and_unnormalized_bypass() {
+    let root = CertAuthority::generate();
+    let w = CertAuthority::generate();
+    let leaf = CertAuthority::generate();
+
+    // Bare-stem parent ("git") MUST NOT delegate to relative or ADS path forms.
+    let bare_parent = root
+        .issue_root(
+            "exec-bare",
+            w.public_key_bytes(),
+            1000,
+            2000,
+            IsolationLevel::L1,
+            None,
+            2,
+            vec![CapabilityScope::Exec {
+                binary: "git".into(),
+            }],
+        )
+        .expect("bare parent");
+
+    for bypass in ["./git", r".\git", r".\git.exe", "./git.exe", "git:ads", ""] {
+        assert!(
+            matches!(
+                w.delegate(
+                    &bare_parent,
+                    "bypass-child",
+                    leaf.public_key_bytes(),
+                    1100,
+                    1500,
+                    IsolationLevel::L1,
+                    None,
+                    vec![CapabilityScope::Exec {
+                        binary: bypass.into(),
+                    }],
+                ),
+                Err(CertError::AttenuationViolation(_))
+            ),
+            "bare-stem parent 'git' must reject child exec '{bypass}'"
+        );
+    }
+
+    // Bare-stem parent still allows case/.exe-equivalent bare stem.
+    assert!(w
+        .delegate(
+            &bare_parent,
+            "same-stem",
+            leaf.public_key_bytes(),
+            1100,
+            1500,
+            IsolationLevel::L1,
+            None,
+            vec![CapabilityScope::Exec {
+                binary: "GIT.EXE".into(),
+            }],
+        )
+        .is_ok());
+
+    // Relative-path parent ("./helper", ".\helper.exe") MUST NOT delegate to bare stem ("helper").
+    for rel_parent_bin in ["./helper", r".\helper.exe"] {
+        let rel_parent = root
+            .issue_root(
+                "exec-rel",
+                w.public_key_bytes(),
+                1000,
+                2000,
+                IsolationLevel::L1,
+                None,
+                2,
+                vec![CapabilityScope::Exec {
+                    binary: rel_parent_bin.into(),
+                }],
+            )
+            .expect("rel parent");
+        assert!(
+            matches!(
+                w.delegate(
+                    &rel_parent,
+                    "bare-child",
+                    leaf.public_key_bytes(),
+                    1100,
+                    1500,
+                    IsolationLevel::L1,
+                    None,
+                    vec![CapabilityScope::Exec {
+                        binary: "helper".into(),
+                    }],
+                ),
+                Err(CertError::AttenuationViolation(_))
+            ),
+            "relative parent '{rel_parent_bin}' must reject bare child 'helper'"
+        );
+    }
+
+    // Wildcard parent ("*") MUST reject empty child binary.
+    let wild_parent = root
+        .issue_root(
+            "exec-wild",
+            w.public_key_bytes(),
+            1000,
+            2000,
+            IsolationLevel::L1,
+            None,
+            2,
+            vec![CapabilityScope::Exec { binary: "*".into() }],
+        )
+        .expect("wild parent");
+    assert!(matches!(
+        w.delegate(
+            &wild_parent,
+            "empty-child",
+            leaf.public_key_bytes(),
+            1100,
+            1500,
+            IsolationLevel::L1,
+            None,
+            vec![CapabilityScope::Exec {
+                binary: String::new(),
+            }],
+        ),
+        Err(CertError::AttenuationViolation(_))
+    ));
+
+    // Unvalidated unsafe paths MUST NOT pass via a pre-normalization eq_ignore_ascii_case shortcut.
+    for unsafe_bin in [r"\\?\C:\Windows\System32\cmd.exe", "../evil"] {
+        let unsafe_parent = root
+            .issue_root(
+                "exec-unsafe",
+                w.public_key_bytes(),
+                1000,
+                2000,
+                IsolationLevel::L1,
+                None,
+                2,
+                vec![CapabilityScope::Exec {
+                    binary: unsafe_bin.into(),
+                }],
+            )
+            .expect("unsafe parent");
+        assert!(
+            matches!(
+                w.delegate(
+                    &unsafe_parent,
+                    "unsafe-child",
+                    leaf.public_key_bytes(),
+                    1100,
+                    1500,
+                    IsolationLevel::L1,
+                    None,
+                    vec![CapabilityScope::Exec {
+                        binary: unsafe_bin.into(),
+                    }],
+                ),
+                Err(CertError::AttenuationViolation(_))
+            ),
+            "unsafe path '{unsafe_bin}' must not pass via pre-normalization equality"
+        );
+    }
+
+    // Normalized matching paths succeed (drive path works on both Windows & Unix).
+    let win_path_parent = root
+        .issue_root(
+            "exec-win-path",
+            w.public_key_bytes(),
+            1000,
+            2000,
+            IsolationLevel::L1,
+            None,
+            2,
+            vec![CapabilityScope::Exec {
+                binary: r"C:\tools\bin\git.exe".into(),
+            }],
+        )
+        .expect("win path parent");
+    assert!(w
+        .delegate(
+            &win_path_parent,
+            "win-path-child",
+            leaf.public_key_bytes(),
+            1100,
+            1500,
+            IsolationLevel::L1,
+            None,
+            vec![CapabilityScope::Exec {
+                binary: r"c:/tools/bin/./git.exe".into(),
+            }],
+        )
+        .is_ok());
+
+    #[cfg(unix)]
+    {
+        let posix_parent = root
+            .issue_root(
+                "exec-posix-path",
+                w.public_key_bytes(),
+                1000,
+                2000,
+                IsolationLevel::L1,
+                None,
+                2,
+                vec![CapabilityScope::Exec {
+                    binary: "/usr/bin/git".into(),
+                }],
+            )
+            .expect("posix path parent");
+        assert!(w
+            .delegate(
+                &posix_parent,
+                "posix-path-child",
+                leaf.public_key_bytes(),
+                1100,
+                1500,
+                IsolationLevel::L1,
+                None,
+                vec![CapabilityScope::Exec {
+                    binary: "/usr/bin/./git".into(),
+                }],
+            )
+            .is_ok());
+    }
+}
+
+#[test]
+fn subject_validation_and_prefix_revocation_close_dot_case_and_slash_bypasses() {
+    // S3A-H2: validate_subject rejects single-dot segments as well as double-dot and empty.
+    for bad in [
+        ".",
+        "./org/team-a",
+        "org/./team-a",
+        "org/team-a/.",
+        "org/../team-a",
+        "org//team-a",
+    ] {
+        assert!(
+            wardline_cert::cert::validate_subject(bad).is_err(),
+            "validate_subject must reject '{bad}'"
+        );
+    }
+
+    // subject_matches_prefix: ASCII case-insensitive + alternating whitespace/slash trimming.
+    assert!(subject_matches_prefix("Org/Team-A", "org/team-a"));
+    assert!(subject_matches_prefix("ORG/TEAM-A/Worker-1", "org/team-a"));
+    assert!(subject_matches_prefix("org/team-a/worker", "ORG/Team-A"));
+    assert!(subject_matches_prefix(
+        " / / Org/Team-A/worker / / ",
+        " / / ORG/TEAM-A / / "
+    ));
+    assert!(!subject_matches_prefix("Org/Team-AB", "org/team-a"));
+    assert!(!subject_matches_prefix(" / / ", "org/team-a"));
+    assert!(!subject_matches_prefix("org/team-a", " / / "));
+
+    let dir = TempDirGuard::new("s3a-h2-prefix");
+    let crl = CrlStore::open(&dir.path.join("crl.redb")).expect("open crl");
+
+    // CrlStore::revoke_prefix rejects malformed dot/empty/space prefixes.
+    for bad in [
+        "",
+        " / / ",
+        ".",
+        "./org/team-a",
+        "org/./team-a",
+        "org/../team-a",
+        "org//team-a",
+        "org/team a",
+    ] {
+        assert!(
+            crl.revoke_prefix(bad, 1500, "malformed").is_err(),
+            "revoke_prefix must reject '{bad}'"
+        );
+    }
+
+    // Case + alternating slash/whitespace normalization deduplicates in CrlStore.
+    crl.revoke_prefix(" / / ORG/Team-A / / ", 1500, "first")
+        .expect("revoke mixed-case prefix");
+    crl.revoke_prefix("org/team-a", 1600, "second")
+        .expect("dedup canonical prefix");
+    let listed = crl.list_revoked_prefixes().expect("list prefixes");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].prefix, "org/team-a");
+    assert!(crl.is_subject_revoked("Org/Team-A").expect("exact case"));
+    assert!(crl
+        .is_subject_revoked(" / ORG/TEAM-A/Worker-9 / ")
+        .expect("child case"));
+    assert!(!crl
+        .is_subject_revoked("ORG/TEAM-AB")
+        .expect("sibling prefix"));
+
+    let root = CertAuthority::generate();
+    let holder = CertAuthority::generate();
+    assert!(root
+        .issue_root(
+            "./org/team-a",
+            holder.public_key_bytes(),
+            1000,
+            3000,
+            IsolationLevel::L1,
+            None,
+            1,
+            vec![],
+        )
+        .is_err());
+
+    let mixed_case_chain = root
+        .issue_root(
+            "Org/Team-A/Worker-1",
+            holder.public_key_bytes(),
+            1000,
+            3000,
+            IsolationLevel::L1,
+            None,
+            1,
+            vec![],
+        )
+        .expect("mixed-case canonical subject");
+    assert!(matches!(
+        verify_cert_chain(&root.public_key_bytes(), &mixed_case_chain, Some(&crl), 1700),
+        Err(CertError::Revoked(id)) if id == mixed_case_chain.nodes[0].claim.cert_id
+    ));
+
+    // RevocationList normalizes/deduplicates prefixes & rejects malformed entries on JSON load.
+    let mut rev = RevocationList::default();
+    rev.add_prefix(" / / ORG/Team-A / / ");
+    rev.add_prefix("org/team-a");
+    rev.add_prefix("org/./team-a");
+    rev.add_prefix("org/../team-a");
+    assert_eq!(rev.revoked_prefixes, vec!["org/team-a".to_string()]);
+    assert!(rev.is_subject_revoked("Org/Team-A/Worker-1"));
+    assert!(matches!(
+        verify_cert_chain_with_revocations(
+            &root.public_key_bytes(),
+            &mixed_case_chain,
+            None,
+            Some(&rev),
+            1700,
+        ),
+        Err(CertError::Revoked(_))
+    ));
+
+    // JSON deserialization deduplicates UUIDs and normalizes/deduplicates prefixes.
+    let dup_id = Uuid::new_v4();
+    let raw_json_path = dir.path.join("raw_revocations.json");
+    let raw_json = serde_json::json!({
+        "revoked_ids": [dup_id, dup_id],
+        "revoked_prefixes": [" / / ORG/Team-A / / ", "org/team-a", "Org/Team-B"]
+    });
+    fs::write(
+        &raw_json_path,
+        serde_json::to_vec(&raw_json).expect("serialize raw json"),
+    )
+    .expect("write raw json");
+    let loaded = RevocationList::from_json_file(&raw_json_path).expect("load normalized json");
+    assert_eq!(loaded.revoked_ids, vec![dup_id]);
+    assert_eq!(
+        loaded.revoked_prefixes,
+        vec!["org/team-a".to_string(), "org/team-b".to_string()]
+    );
+
+    // JSON load rejects malformed prefixes (dot segments, traversal, empty, slash-only).
+    for bad_prefix in ["org/./team-a", "org/../team-a", "org//team-a", "", "///"] {
+        let bad_path = dir.path.join("bad_revocations.json");
+        let payload = serde_json::json!({
+            "revoked_ids": [],
+            "revoked_prefixes": [bad_prefix]
+        });
+        fs::write(&bad_path, serde_json::to_vec(&payload).expect("json")).expect("write bad json");
+        assert!(
+            RevocationList::from_json_file(&bad_path).is_err(),
+            "from_json_file must reject malformed prefix '{bad_prefix}'"
+        );
+    }
+}
+
+#[test]
+fn revocation_list_file_io_bounds_size_enforces_owner_only_and_blocks_special_files() {
+    let dir = TempDirGuard::new("s3a-rev-io");
+    let rev_path = dir.path.join("nested").join("revocations.json");
+
+    let mut list = RevocationList::default();
+    list.add(Uuid::new_v4());
+    list.add_prefix("org/team-a");
+    list.save_json_file(&rev_path)
+        .expect("save revocation list");
+
+    wardline_platform::acl::verify_owner_only_file(&rev_path)
+        .expect("revocation list file must have owner-only ACL/mode");
+
+    // No temp files leaked in parent directory.
+    let entries: Vec<_> = fs::read_dir(rev_path.parent().expect("parent"))
+        .expect("read parent")
+        .map(|e| e.expect("entry").file_name())
+        .collect();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0], "revocations.json");
+
+    // Oversized JSON (> 4 MiB) fails closed with CertError::Encoding.
+    let oversized_path = dir.path.join("oversized.json");
+    fs::write(&oversized_path, vec![b' '; 4 * 1024 * 1024 + 64]).expect("write oversized");
+    assert!(matches!(
+        RevocationList::from_json_file(&oversized_path),
+        Err(CertError::Encoding(_))
+    ));
+
+    // Directory target rejected on both read and write.
+    let dir_target = dir.path.join("a-dir");
+    fs::create_dir_all(&dir_target).expect("create dir");
+    assert!(matches!(
+        RevocationList::from_json_file(&dir_target),
+        Err(CertError::Storage(_))
+    ));
+    assert!(matches!(
+        list.save_json_file(&dir_target),
+        Err(CertError::Storage(_))
+    ));
+
+    #[cfg(unix)]
+    {
+        let real_target = dir.path.join("real.json");
+        fs::write(
+            &real_target,
+            b"{\"revoked_ids\":[],\"revoked_prefixes\":[]}",
+        )
+        .expect("write target");
+        let link_path = dir.path.join("link.json");
+        std::os::unix::fs::symlink(&real_target, &link_path).expect("create symlink");
+        assert!(matches!(
+            RevocationList::from_json_file(&link_path),
+            Err(CertError::Storage(_))
+        ));
+        assert!(matches!(
+            list.save_json_file(&link_path),
+            Err(CertError::Storage(_))
+        ));
+        assert_eq!(
+            fs::read(&real_target).expect("read target"),
+            b"{\"revoked_ids\":[],\"revoked_prefixes\":[]}"
+        );
+
+        let fifo_path = dir.path.join("rev.fifo");
+        if std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            assert!(matches!(
+                RevocationList::from_json_file(&fifo_path),
+                Err(CertError::Storage(_))
+            ));
+            assert!(matches!(
+                list.save_json_file(&fifo_path),
+                Err(CertError::Storage(_))
+            ));
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let junction_target = dir.path.join("junction_target");
+        let junction = dir.path.join("rev_junction");
+        fs::create_dir_all(&junction_target).expect("create junction target");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &junction_target.to_string_lossy(),
+            ])
+            .status()
+            .expect("mklink /J");
+        assert!(status.success(), "mklink /J failed");
+        assert!(matches!(
+            RevocationList::from_json_file(&junction),
+            Err(CertError::Storage(_))
+        ));
+        assert!(matches!(
+            list.save_json_file(&junction),
+            Err(CertError::Storage(_))
+        ));
+        let _ = fs::remove_dir(&junction);
+
+        let real_target = dir.path.join("real.json");
+        fs::write(
+            &real_target,
+            b"{\"revoked_ids\":[],\"revoked_prefixes\":[]}",
+        )
+        .expect("write target");
+        let link_path = dir.path.join("link.json");
+        if std::os::windows::fs::symlink_file(&real_target, &link_path).is_ok() {
+            assert!(matches!(
+                RevocationList::from_json_file(&link_path),
+                Err(CertError::Storage(_))
+            ));
+            assert!(matches!(
+                list.save_json_file(&link_path),
+                Err(CertError::Storage(_))
+            ));
+            assert_eq!(
+                fs::read(&real_target).expect("read target"),
+                b"{\"revoked_ids\":[],\"revoked_prefixes\":[]}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cert_scope_count_and_string_length_bounds_enforced_at_issue_delegate_and_verify() {
+    let root = CertAuthority::generate();
+    let w = CertAuthority::generate();
+    let leaf = CertAuthority::generate();
+
+    // Exact MAX_SCOPES_PER_CERT scopes and MAX_SCOPE_STR_BYTES string are permitted.
+    let exact_scopes: Vec<CapabilityScope> = (0..MAX_SCOPES_PER_CERT)
+        .map(|i| CapabilityScope::VaultGrant {
+            grant_id: format!("g-{i}"),
+        })
+        .collect();
+    let ok_chain = root
+        .issue_root(
+            "exact-max-scopes",
+            w.public_key_bytes(),
+            1000,
+            3000,
+            IsolationLevel::L1,
+            None,
+            2,
+            exact_scopes,
+        )
+        .expect("MAX_SCOPES_PER_CERT allowed");
+    assert!(verify_cert_chain(&root.public_key_bytes(), &ok_chain, None, 1500).is_ok());
+
+    let exact_str = "a".repeat(MAX_SCOPE_STR_BYTES);
+    let ok_str_chain = root
+        .issue_root(
+            "exact-max-str",
+            w.public_key_bytes(),
+            1000,
+            3000,
+            IsolationLevel::L1,
+            None,
+            2,
+            vec![CapabilityScope::VaultGrant {
+                grant_id: exact_str,
+            }],
+        )
+        .expect("MAX_SCOPE_STR_BYTES allowed");
+    assert!(verify_cert_chain(&root.public_key_bytes(), &ok_str_chain, None, 1500).is_ok());
+
+    // MAX_SCOPES_PER_CERT + 1 rejected at issue_root, issue_root_with_budget, delegate,
+    // delegate_with_budget, and verify (BEFORE signature verification!).
+    let too_many_scopes: Vec<CapabilityScope> = (0..=MAX_SCOPES_PER_CERT)
+        .map(|i| CapabilityScope::VaultGrant {
+            grant_id: format!("g-{i}"),
+        })
+        .collect();
+    assert!(matches!(
+        root.issue_root(
+            "too-many",
+            w.public_key_bytes(),
+            1000,
+            3000,
+            IsolationLevel::L1,
+            None,
+            2,
+            too_many_scopes.clone(),
+        ),
+        Err(CertError::AttenuationViolation(_))
+    ));
+    assert!(matches!(
+        root.issue_root_with_budget(
+            "too-many-budget",
+            w.public_key_bytes(),
+            1000,
+            3000,
+            IsolationLevel::L1,
+            None,
+            2,
+            Some(1024),
+            too_many_scopes.clone(),
+        ),
+        Err(CertError::AttenuationViolation(_))
+    ));
+    assert!(matches!(
+        w.delegate(
+            &ok_chain,
+            "too-many-delegate",
+            leaf.public_key_bytes(),
+            1100,
+            2500,
+            IsolationLevel::L1,
+            None,
+            too_many_scopes.clone(),
+        ),
+        Err(CertError::AttenuationViolation(_))
+    ));
+    assert!(matches!(
+        w.delegate_with_budget(
+            &ok_chain,
+            "too-many-delegate-budget",
+            leaf.public_key_bytes(),
+            1100,
+            2500,
+            IsolationLevel::L1,
+            None,
+            Some(512),
+            too_many_scopes.clone(),
+        ),
+        Err(CertError::AttenuationViolation(_))
+    ));
+
+    // Crafted unsigned chain with too many scopes must fail with AttenuationViolation BEFORE verify_sig.
+    let crafted_too_many = WardCertChain {
+        nodes: vec![WardCertNode {
+            claim: CapabilityClaim {
+                cert_id: Uuid::new_v4(),
+                parent_id: None,
+                lineage: Vec::new(),
+                subject: "dos-scopes".into(),
+                issued_at_unix: 1000,
+                expires_at_unix: 3000,
+                min_isolation: IsolationLevel::L1,
+                arch_constraint: None,
+                delegation_depth_remaining: 1,
+                holder_pubkey: w.public_key_bytes(),
+                budget_bytes: None,
+                scopes: too_many_scopes,
+            },
+            signature: vec![0u8; 64],
+        }],
+    };
+    assert!(matches!(
+        verify_cert_chain(&root.public_key_bytes(), &crafted_too_many, None, 1500),
+        Err(CertError::AttenuationViolation(_))
+    ));
+
+    // Oversized scope string (> MAX_SCOPE_STR_BYTES) rejected across every scope variant.
+    let too_long = "x".repeat(MAX_SCOPE_STR_BYTES + 1);
+    let oversized_variants = [
+        CapabilityScope::FsRead {
+            root: too_long.clone(),
+        },
+        CapabilityScope::FsWrite {
+            root: too_long.clone(),
+        },
+        CapabilityScope::FsDelete {
+            root: too_long.clone(),
+        },
+        CapabilityScope::Exec {
+            binary: too_long.clone(),
+        },
+        CapabilityScope::Net {
+            host_pattern: too_long.clone(),
+            path_prefix: "/".into(),
+            methods: vec![],
+        },
+        CapabilityScope::Net {
+            host_pattern: "api.example.com".into(),
+            path_prefix: format!("/{too_long}"),
+            methods: vec![],
+        },
+        CapabilityScope::VaultGrant { grant_id: too_long },
+    ];
+    for scope in oversized_variants {
+        assert!(matches!(
+            root.issue_root(
+                "oversized-str",
+                w.public_key_bytes(),
+                1000,
+                3000,
+                IsolationLevel::L1,
+                None,
+                1,
+                vec![scope.clone()],
+            ),
+            Err(CertError::AttenuationViolation(_))
+        ));
+        let crafted = WardCertChain {
+            nodes: vec![WardCertNode {
+                claim: CapabilityClaim {
+                    cert_id: Uuid::new_v4(),
+                    parent_id: None,
+                    lineage: Vec::new(),
+                    subject: "dos-str".into(),
+                    issued_at_unix: 1000,
+                    expires_at_unix: 3000,
+                    min_isolation: IsolationLevel::L1,
+                    arch_constraint: None,
+                    delegation_depth_remaining: 1,
+                    holder_pubkey: w.public_key_bytes(),
+                    budget_bytes: None,
+                    scopes: vec![scope],
+                },
+                signature: vec![0u8; 64],
+            }],
+        };
+        assert!(matches!(
+            verify_cert_chain(&root.public_key_bytes(), &crafted, None, 1500),
+            Err(CertError::AttenuationViolation(_))
+        ));
+    }
+}
+
+#[test]
+fn crl_store_hardens_acl_blocks_special_files_and_checks_chain_in_single_snapshot() {
+    let dir = TempDirGuard::new("s3a-crl-harden");
+    let db_path = dir.path.join("crl.redb");
+    let crl = CrlStore::open(&db_path).expect("open crl");
+
+    wardline_platform::acl::verify_owner_only_file(&db_path)
+        .expect("CRL database file must have owner-only ACL/mode");
+
+    // Existing directory rejected by CrlStore::open.
+    let dir_target = dir.path.join("not-a-db-dir");
+    fs::create_dir_all(&dir_target).expect("create dir");
+    assert!(matches!(
+        CrlStore::open(&dir_target),
+        Err(CertError::Storage(_))
+    ));
+
+    // Corrupted non-redb file fails fast with CertError::Storage.
+    let corrupt_path = dir.path.join("corrupt.redb");
+    fs::write(&corrupt_path, b"not a valid redb database file").expect("write corrupt");
+    assert!(matches!(
+        CrlStore::open(&corrupt_path),
+        Err(CertError::Storage(_))
+    ));
+
+    #[cfg(unix)]
+    {
+        let link_path = dir.path.join("crl_link.redb");
+        std::os::unix::fs::symlink(&db_path, &link_path).expect("create symlink");
+        assert!(matches!(
+            CrlStore::open(&link_path),
+            Err(CertError::Storage(_))
+        ));
+
+        let fifo_path = dir.path.join("crl.fifo");
+        if std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            assert!(matches!(
+                CrlStore::open(&fifo_path),
+                Err(CertError::Storage(_))
+            ));
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let junction_target = dir.path.join("crl_jtarget");
+        let junction = dir.path.join("crl_junction.redb");
+        fs::create_dir_all(&junction_target).expect("create target");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &junction_target.to_string_lossy(),
+            ])
+            .status()
+            .expect("mklink /J");
+        assert!(status.success(), "mklink /J failed");
+        assert!(matches!(
+            CrlStore::open(&junction),
+            Err(CertError::Storage(_))
+        ));
+        let _ = fs::remove_dir(&junction);
+
+        let link_path = dir.path.join("crl_link.redb");
+        if std::os::windows::fs::symlink_file(&db_path, &link_path).is_ok() {
+            assert!(matches!(
+                CrlStore::open(&link_path),
+                Err(CertError::Storage(_))
+            ));
+        }
+    }
+
+    // Build a full MAX_CHAIN_DEPTH chain and test single-snapshot find_revoked_in_chain.
+    let keys: Vec<CertAuthority> = (0..=MAX_CHAIN_DEPTH)
+        .map(|_| CertAuthority::generate())
+        .collect();
+    let mut chain = keys[0]
+        .issue_root(
+            "org/root",
+            keys[1].public_key_bytes(),
+            1000,
+            9000,
+            IsolationLevel::L1,
+            None,
+            16,
+            vec![],
+        )
+        .expect("root");
+    for depth in 1..MAX_CHAIN_DEPTH {
+        chain = keys[depth]
+            .delegate(
+                &chain,
+                format!("org/dept-{depth}/node-{depth}"),
+                keys[depth + 1].public_key_bytes(),
+                1000 + depth as u64,
+                8000,
+                IsolationLevel::L1,
+                None,
+                vec![],
+            )
+            .expect("delegate depth");
+    }
+    assert_eq!(chain.nodes.len(), MAX_CHAIN_DEPTH);
+
+    let checks: Vec<(Uuid, &str)> = chain
+        .nodes
+        .iter()
+        .map(|n| (n.claim.cert_id, n.claim.subject.as_str()))
+        .collect();
+    assert_eq!(
+        crl.find_revoked_in_chain(&checks).expect("snapshot ok"),
+        None
+    );
+    assert!(verify_cert_chain(&keys[0].public_key_bytes(), &chain, Some(&crl), 2000).is_ok());
+
+    // Revoke middle node by cert_id -> both find_revoked_in_chain and verify_cert_chain return it.
+    let mid_id = chain.nodes[4].claim.cert_id;
+    crl.revoke(mid_id, 1900, "compromised mid")
+        .expect("revoke mid");
+    assert_eq!(
+        crl.find_revoked_in_chain(&checks).expect("snapshot mid"),
+        Some(mid_id)
+    );
+    assert!(matches!(
+        verify_cert_chain(&keys[0].public_key_bytes(), &chain, Some(&crl), 2000),
+        Err(CertError::Revoked(id)) if id == mid_id
+    ));
+
+    // Revoke an earlier ancestor's subject prefix (case-insensitive) -> earlier ancestor takes precedence!
+    let ancestor2_id = chain.nodes[2].claim.cert_id;
+    crl.revoke_prefix("ORG/DEPT-2", 1950, "dept-2 offboarded")
+        .expect("revoke prefix");
+    assert_eq!(
+        crl.find_revoked_in_chain(&checks)
+            .expect("snapshot ancestor prefix"),
+        Some(ancestor2_id)
+    );
+    assert!(matches!(
+        verify_cert_chain(&keys[0].public_key_bytes(), &chain, Some(&crl), 2000),
+        Err(CertError::Revoked(id)) if id == ancestor2_id
+    ));
+}
+
+#[test]
+fn verify_rejects_forged_root_with_zero_or_inverted_validity_window() {
+    let root_seed = [0x42u8; 32];
+    let root = CertAuthority::from_seed(root_seed);
+    let holder = CertAuthority::generate();
+
+    // S3A-L2: zero-width root window (issued == expires == now) must fail closed.
+    let zero_claim = CapabilityClaim {
+        cert_id: Uuid::new_v4(),
+        parent_id: None,
+        lineage: Vec::new(),
+        subject: "org/zero-window".into(),
+        issued_at_unix: 1500,
+        expires_at_unix: 1500,
+        min_isolation: IsolationLevel::L1,
+        arch_constraint: None,
+        delegation_depth_remaining: 1,
+        holder_pubkey: holder.public_key_bytes(),
+        budget_bytes: None,
+        scopes: vec![],
+    };
+    let zero_sig = sign_raw_claim_for_test(root_seed, &zero_claim);
+    let zero_chain = WardCertChain {
+        nodes: vec![WardCertNode {
+            claim: zero_claim,
+            signature: zero_sig,
+        }],
+    };
+    assert!(matches!(
+        verify_cert_chain(&root.public_key_bytes(), &zero_chain, None, 1500),
+        Err(CertError::AttenuationViolation(_))
+    ));
+
+    // Inverted root window (expires < issued) must also fail with AttenuationViolation.
+    let inverted_claim = CapabilityClaim {
+        cert_id: Uuid::new_v4(),
+        parent_id: None,
+        lineage: Vec::new(),
+        subject: "org/inverted-window".into(),
+        issued_at_unix: 2000,
+        expires_at_unix: 1000,
+        min_isolation: IsolationLevel::L1,
+        arch_constraint: None,
+        delegation_depth_remaining: 1,
+        holder_pubkey: holder.public_key_bytes(),
+        budget_bytes: None,
+        scopes: vec![],
+    };
+    let inverted_sig = sign_raw_claim_for_test(root_seed, &inverted_claim);
+    let inverted_chain = WardCertChain {
+        nodes: vec![WardCertNode {
+            claim: inverted_claim,
+            signature: inverted_sig,
+        }],
+    };
+    assert!(matches!(
+        verify_cert_chain(&root.public_key_bytes(), &inverted_chain, None, 1500),
+        Err(CertError::AttenuationViolation(_))
     ));
 }

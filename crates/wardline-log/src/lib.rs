@@ -12,8 +12,9 @@ pub use freeze::{
     check_not_frozen, is_tainted_marker_present, tainted_marker_path, trigger_panic_freeze,
 };
 pub use merkle::{
-    create_signed_checkpoint, default_checkpoint_path, verify_checkpoint_against_log,
-    write_checkpoint_file, InclusionProof, MerkleTree, ProofStep, SignedCheckpoint,
+    create_signed_checkpoint, default_checkpoint_path, verify_checkpoint_against_frames,
+    verify_checkpoint_against_log, verify_checkpoint_signature, write_checkpoint_file,
+    InclusionProof, MerkleTree, ProofStep, SignedCheckpoint,
 };
 pub use query::{
     compute_stats, export_events, export_events_filtered, query_events, AuditStats, EventFilter,

@@ -799,3 +799,138 @@ fn lib_prove_and_verify_leaf_even_trees_2_4_8_and_oob_errors() {
         assert!(prove_and_verify_leaf(&log, n + 100).is_err());
     }
 }
+
+#[cfg(unix)]
+fn try_create_cp_symlink(target: &Path, link: &Path) -> bool {
+    std::os::unix::fs::symlink(target, link).is_ok()
+}
+
+#[cfg(windows)]
+fn try_create_cp_symlink(target: &Path, link: &Path) -> bool {
+    std::os::windows::fs::symlink_file(target, link).is_ok()
+}
+
+#[test]
+fn s3c_h1_bin_rejects_empty_wal_when_seal_pubkey_required() {
+    let tmp = TempDirGuard::new("s3c_h1_empty_bin");
+    let log = tmp.path().join("empty.wlog");
+    fs::write(&log, b"").unwrap();
+
+    let out = run_verify(&[
+        "--log",
+        &log.to_string_lossy(),
+        "--seal-pubkey",
+        RFC8032_PUB_1_HEX,
+    ]);
+    assert!(
+        !out.status.success(),
+        "0-byte WAL must fail closed when --seal-pubkey is provided"
+    );
+}
+
+#[test]
+fn s3c_h6_checkpoint_discovery_and_read_reject_symlinks_dirs_and_oversized_files() {
+    let tmp = TempDirGuard::new("s3c_h6_cp_hardening");
+    let log = tmp.path().join("audit.wlog");
+    let seed = seed_bytes(RFC8032_SEED_1_HEX);
+    write_sample_wal(&log, 3, Some(seed), 1);
+
+    let cp = create_signed_checkpoint(&log, seed, 1_750_000_010_000).unwrap();
+    let real_cp = write_checkpoint_file(&log, &cp, None).unwrap();
+
+    // Directory matching sibling pattern must be skipped by discovery and rejected directly.
+    let dir_cp = tmp.path().join("audit.wlog.checkpoint.99.json");
+    fs::create_dir_all(&dir_cp).unwrap();
+    assert!(verify_checkpoint_file(&log, &dir_cp, RFC8032_PUB_1_HEX, None).is_err());
+
+    // Symlink matching sibling pattern must be skipped by discovery and rejected directly.
+    let sym_cp = tmp.path().join("audit.wlog.checkpoint.98.json");
+    let sym_created = try_create_cp_symlink(&real_cp, &sym_cp);
+    #[cfg(unix)]
+    assert!(sym_created, "unix symlink creation must succeed");
+    if sym_created {
+        assert!(verify_checkpoint_file(&log, &sym_cp, RFC8032_PUB_1_HEX, None).is_err());
+    }
+
+    let discovered = discover_sibling_checkpoints(&log).unwrap();
+    assert_eq!(discovered, vec![real_cp]);
+
+    // Oversized checkpoint (> MAX_CHECKPOINT_FILE_BYTES) fails closed without full load.
+    let oversized_cp = tmp.path().join("oversized.checkpoint.json");
+    {
+        let f = fs::File::create(&oversized_cp).unwrap();
+        f.set_len((wardline_verify::MAX_CHECKPOINT_FILE_BYTES + 1) as u64)
+            .unwrap();
+    }
+    assert!(verify_checkpoint_file(&log, &oversized_cp, RFC8032_PUB_1_HEX, None).is_err());
+}
+
+#[test]
+fn s3c_m4_prove_and_verify_leaf_rejects_tampered_wal_and_cli_single_pass_proof_with_checkpoint() {
+    let tmp = TempDirGuard::new("s3c_m4_proof");
+    let log = tmp.path().join("audit.wlog");
+    let seed = seed_bytes(RFC8032_SEED_1_HEX);
+    write_sample_wal(&log, 4, Some(seed), 1);
+
+    let cp = create_signed_checkpoint(&log, seed, 1_750_000_020_000).unwrap();
+    let cp_path = write_checkpoint_file(&log, &cp, None).unwrap();
+
+    // Combined --checkpoint + --proof-index succeeds in a single WAL pass.
+    let out_cp = run_verify(&[
+        "--log",
+        &log.to_string_lossy(),
+        "--checkpoint",
+        &cp_path.to_string_lossy(),
+        "--checkpoint-pubkey",
+        RFC8032_PUB_1_HEX,
+        "--seal-pubkey",
+        RFC8032_PUB_1_HEX,
+        "--proof-index",
+        "1",
+        "--json",
+    ]);
+    assert!(
+        out_cp.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out_cp.stderr)
+    );
+    let v_cp = parse_stdout_json(&out_cp);
+    assert_eq!(v_cp["report"]["valid"], true);
+    assert_eq!(v_cp["checkpoints_verified"], 1);
+    assert_eq!(v_cp["proof"]["leaf_index"], 1);
+    assert_eq!(v_cp["proof"]["tree_size"], 4);
+
+    // Combined auto-discovered --checkpoint-pubkey + --proof-index succeeds in a single pass.
+    let out_disc = run_verify(&[
+        "--log",
+        &log.to_string_lossy(),
+        "--checkpoint-pubkey",
+        RFC8032_PUB_1_HEX,
+        "--proof-index",
+        "2",
+        "--json",
+    ]);
+    assert!(
+        out_disc.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out_disc.stderr)
+    );
+    let v_disc = parse_stdout_json(&out_disc);
+    assert_eq!(v_disc["checkpoints_verified"], 1);
+    assert_eq!(v_disc["proof"]["leaf_index"], 2);
+
+    // Equal-length payload mutation preserves canonical CBOR while breaking BLAKE3 record_hash;
+    // prove_and_verify_leaf MUST verify the WAL and fail closed!
+    let mut raw = fs::read(&log).unwrap();
+    let pos = find_subslice(&raw, b"reason_payload_0").expect("payload marker");
+    raw[pos] ^= 0x01;
+    fs::write(&log, &raw).unwrap();
+    assert!(
+        read_log_frames(&log).is_ok(),
+        "mutated WAL still has canonical CBOR"
+    );
+    assert!(
+        prove_and_verify_leaf(&log, 0).is_err(),
+        "prove_and_verify_leaf MUST fail closed on tampered WAL"
+    );
+}

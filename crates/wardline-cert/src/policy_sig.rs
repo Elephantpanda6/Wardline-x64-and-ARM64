@@ -1,13 +1,10 @@
 #![forbid(unsafe_code)]
 
-use std::fs::{File, OpenOptions};
 use std::hint::black_box;
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::CertError;
@@ -308,7 +305,8 @@ pub fn default_policy_sig_path(policy_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// Atomically writes a [`SignedPolicyEnvelope`] as pretty-printed JSON to `path`.
+/// Atomically writes a [`SignedPolicyEnvelope`] as pretty-printed JSON to `path`
+/// with owner-only file permissions.
 pub fn write_policy_envelope(
     path: &Path,
     envelope: &SignedPolicyEnvelope,
@@ -317,65 +315,13 @@ pub fn write_policy_envelope(
         serde_json::to_vec_pretty(envelope).map_err(|e| CertError::Encoding(e.to_string()))?;
     raw.push(b'\n');
 
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(CertError::Storage(format!(
-                "refusing to overwrite symlink policy envelope '{}'",
-                path.display()
-            )));
-        }
-        if meta.is_dir() {
-            return Err(CertError::Storage(format!(
-                "policy envelope target '{}' is a directory",
-                path.display()
-            )));
-        }
-    }
-
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|e| CertError::Storage(e.to_string()))?;
-    }
-
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("policy.sig.json");
-    let parent_dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let tmp_path = parent_dir.join(format!(".{file_name}.tmp.{}", Uuid::new_v4()));
-
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    let mut f = opts
-        .open(&tmp_path)
-        .map_err(|e| CertError::Storage(e.to_string()))?;
-    let write_res = f.write_all(&raw).and_then(|_| f.sync_all());
-    drop(f);
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(CertError::Storage(e.to_string()));
-    }
-
-    if let Err(e) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(tmp_path);
-        return Err(CertError::Storage(e.to_string()));
-    }
-    Ok(())
+    crate::reject_non_regular_existing_path(path, "policy envelope")?;
+    wardline_platform::acl::write_secret_file_owner_only(path, &raw)
+        .map_err(|e| CertError::Storage(e.to_string()))
 }
 
-/// Reads and deserializes a [`SignedPolicyEnvelope`] from a JSON file on disk.
+/// Reads and deserializes a [`SignedPolicyEnvelope`] from a regular JSON file on disk.
 pub fn read_policy_envelope(path: &Path) -> Result<SignedPolicyEnvelope, CertError> {
-    let file = File::open(path).map_err(|e| CertError::Storage(e.to_string()))?;
-    let mut raw = Vec::new();
-    file.take((MAX_ENVELOPE_FILE_BYTES + 1) as u64)
-        .read_to_end(&mut raw)
-        .map_err(|e| CertError::Storage(e.to_string()))?;
-    if raw.len() > MAX_ENVELOPE_FILE_BYTES {
-        return Err(CertError::Encoding(format!(
-            "policy envelope file exceeds maximum size of {MAX_ENVELOPE_FILE_BYTES} bytes"
-        )));
-    }
+    let raw = crate::read_regular_file_bounded(path, MAX_ENVELOPE_FILE_BYTES)?;
     serde_json::from_slice(&raw).map_err(|e| CertError::Encoding(e.to_string()))
 }

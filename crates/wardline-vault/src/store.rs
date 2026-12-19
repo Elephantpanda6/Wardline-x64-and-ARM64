@@ -1,9 +1,10 @@
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, RwLock};
-use std::time::SystemTime;
+use std::fs::{File, Metadata, OpenOptions};
+use std::io::{self, Read};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, RwLock};
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -13,13 +14,21 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zeroize::Zeroize;
+use wardline_platform::acl::write_secret_file_owner_only;
+use wardline_platform::flock::ExclusiveFileLock;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::acl::{protect_path_owner_only, verify_owner_only_file};
 use crate::dpapi::{dpapi_protect, dpapi_unprotect, SecretBytes};
+use crate::scrub::expand_secret_scrub_variants;
 use crate::VaultError;
 
 const MASTER_ENTROPY: &[u8] = b"wardline.vault.master.v1";
+const VAULT_LOCK_FILE: &str = ".vault.lock";
+const MAX_SECRET_FILE_BYTES: usize = 1024 * 1024;
+const MAX_VAULT_KEY_BYTES: usize = 1024 * 1024;
+const MAX_VAULT_DB_BYTES: usize = 16 * 1024 * 1024;
+const MAX_JOURNAL_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretGrant {
@@ -59,11 +68,16 @@ struct RotationJournal {
     staged_db_file: String,
 }
 
-type CachedSecrets = (u64, Option<SystemTime>, Vec<(String, SecretBytes)>);
+struct MasterKeyState {
+    key: SecretBytes,
+    disk_hash: [u8; 32],
+}
+
+type CachedSecrets = ([u8; 32], [u8; 32], Vec<(String, SecretBytes)>);
 
 pub struct VaultStore {
     dir: PathBuf,
-    master_key: RwLock<SecretBytes>,
+    master_key: RwLock<MasterKeyState>,
     io_lock: Mutex<()>,
     scrub_cache: Mutex<Option<CachedSecrets>>,
 }
@@ -85,88 +99,323 @@ impl Drop for VaultStore {
     }
 }
 
-fn write_owner_only_atomic(dir: &Path, target: &Path, data: &[u8]) -> Result<(), VaultError> {
-    let tmp_name = format!(
-        ".{}.tmp.{}",
-        target
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("vault"),
-        Uuid::new_v4()
-    );
-    let tmp_path = dir.join(tmp_name);
+fn is_symlink_or_reparse(meta: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+#[cfg(unix)]
+const fn unix_safe_open_flags() -> i32 {
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        0o100000 | 0o4000 | 0o2000000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "aarch64", target_arch = "arm"))
+    ))]
+    {
+        0o400000 | 0o4000 | 0o2000000
+    }
+    #[cfg(target_os = "macos")]
+    {
+        0x0100 | 0x0004 | 0x1000000
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        0x0100 | 0x0004 | 0x100000
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+    {
+        0
+    }
+}
+
+fn open_regular_file_no_follow(path: &Path) -> io::Result<File> {
     let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
+    opts.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.custom_flags(unix_safe_open_flags());
     }
-    let mut f: File = opts.open(&tmp_path)?;
-    let write_res = f.write_all(data).and_then(|_| f.sync_all());
-    drop(f);
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(VaultError::Io(e));
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    if let Err(e) = protect_path_owner_only(&tmp_path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
+    opts.open(path)
+}
+
+fn verify_optional_regular_owner_only(path: &Path, label: &str) -> Result<bool, VaultError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) {
+                return Err(VaultError::Crypto(format!(
+                    "{label} '{}' must not be a symlink or reparse point",
+                    path.display()
+                )));
+            }
+            if !meta.is_file() {
+                return Err(VaultError::Crypto(format!(
+                    "{label} '{}' must be a regular file",
+                    path.display()
+                )));
+            }
+            verify_owner_only_file(path)?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(VaultError::Io(e)),
     }
-    std::fs::rename(&tmp_path, target)?;
-    protect_path_owner_only(target)?;
-    Ok(())
+}
+
+fn read_bounded_owner_only_file(
+    path: &Path,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    let file = open_regular_file_no_follow(path)?;
+    let opened_meta = file.metadata()?;
+    if is_symlink_or_reparse(&opened_meta) {
+        return Err(VaultError::Crypto(format!(
+            "{label} '{}' must not be a symlink or reparse point",
+            path.display()
+        )));
+    }
+    if !opened_meta.is_file() {
+        return Err(VaultError::Crypto(format!(
+            "{label} '{}' must be a regular file",
+            path.display()
+        )));
+    }
+    if opened_meta.len() > max_bytes as u64 {
+        return Err(VaultError::Crypto(format!(
+            "{label} '{}' exceeds maximum size of {max_bytes} bytes",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = opened_meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(VaultError::Crypto(format!(
+                "{label} '{}' has insecure permissions (mode {mode:o})",
+                path.display()
+            )));
+        }
+        let path_meta = std::fs::symlink_metadata(path)?;
+        if is_symlink_or_reparse(&path_meta)
+            || path_meta.dev() != opened_meta.dev()
+            || path_meta.ino() != opened_meta.ino()
+        {
+            return Err(VaultError::Crypto(format!(
+                "{label} '{}' changed identity during open",
+                path.display()
+            )));
+        }
+    }
+    verify_owner_only_file(path)?;
+    let _ = wardline_platform::flock::file_identity(&file)?;
+
+    let mut raw = Zeroizing::new(Vec::new());
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut raw)?;
+    if raw.len() > max_bytes {
+        return Err(VaultError::Crypto(format!(
+            "{label} '{}' exceeds maximum size of {max_bytes} bytes",
+            path.display()
+        )));
+    }
+    Ok(raw)
+}
+
+fn acquire_vault_lock(dir: &Path) -> Result<ExclusiveFileLock, VaultError> {
+    let lock_path = dir.join(VAULT_LOCK_FILE);
+    for attempt in 0..4 {
+        match std::fs::symlink_metadata(&lock_path) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) {
+                    return Err(VaultError::Crypto(format!(
+                        "vault lock file '{}' must not be a symlink or reparse point",
+                        lock_path.display()
+                    )));
+                }
+                if !meta.is_file() {
+                    return Err(VaultError::Crypto(format!(
+                        "vault lock file '{}' must be a regular file",
+                        lock_path.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(VaultError::Io(e)),
+        }
+
+        let mut create_opts = OpenOptions::new();
+        create_opts.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            create_opts.mode(0o600).custom_flags(unix_safe_open_flags());
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            create_opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+
+        let (file, created_new) = match create_opts.open(&lock_path) {
+            Ok(f) => (f, true),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                let mut open_opts = OpenOptions::new();
+                open_opts.read(true).write(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    open_opts.custom_flags(unix_safe_open_flags());
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+                    open_opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+                }
+                match open_opts.open(&lock_path) {
+                    Ok(f) => (f, false),
+                    Err(open_err) if open_err.kind() == io::ErrorKind::NotFound && attempt < 3 => {
+                        continue;
+                    }
+                    Err(open_err) => return Err(VaultError::Io(open_err)),
+                }
+            }
+            Err(e) => return Err(VaultError::Io(e)),
+        };
+
+        let meta = file.metadata()?;
+        if is_symlink_or_reparse(&meta) {
+            return Err(VaultError::Crypto(format!(
+                "vault lock file '{}' must not be a symlink or reparse point",
+                lock_path.display()
+            )));
+        }
+        if !meta.is_file() {
+            return Err(VaultError::Crypto(format!(
+                "vault lock file '{}' must be a regular file",
+                lock_path.display()
+            )));
+        }
+
+        if created_new {
+            protect_path_owner_only(&lock_path)?;
+        }
+
+        let guard = ExclusiveFileLock::acquire_exclusive(file)?;
+        verify_owner_only_file(&lock_path)?;
+        return Ok(guard);
+    }
+
+    Err(VaultError::Crypto(format!(
+        "failed to acquire vault lock file '{}'",
+        lock_path.display()
+    )))
+}
+
+fn write_owner_only_atomic(target: &Path, data: &[u8]) -> Result<(), VaultError> {
+    write_secret_file_owner_only(target, data).map_err(Into::into)
 }
 
 fn write_staged_file(dir: &Path, file_name: &str, data: &[u8]) -> Result<PathBuf, VaultError> {
     let path = dir.join(file_name);
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {
+            return Err(VaultError::Io(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("staged vault file '{}' already exists", path.display()),
+            )));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(VaultError::Io(e)),
     }
-    let mut f = opts.open(&path)?;
-    let write_res = f.write_all(data).and_then(|_| f.sync_all());
-    drop(f);
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&path);
-        return Err(VaultError::Io(e));
-    }
-    protect_path_owner_only(&path)?;
+    write_secret_file_owner_only(&path, data)?;
     Ok(path)
+}
+
+fn validate_staged_filename(name: &str, expected_prefix: &str) -> Result<(), VaultError> {
+    if !name.starts_with(expected_prefix)
+        || name.len() <= expected_prefix.len()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || name.contains(':')
+        || name.contains('\0')
+    {
+        return Err(VaultError::Crypto(format!(
+            "invalid rotation journal staged filename '{name}'"
+        )));
+    }
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => Err(VaultError::Crypto(format!(
+            "invalid rotation journal staged filename '{name}'"
+        ))),
+    }
 }
 
 fn recover_pending_rotation(dir: &Path) -> Result<(), VaultError> {
     let journal_path = dir.join(".rotate.pending");
-    if !journal_path.exists() {
+    if !verify_optional_regular_owner_only(&journal_path, "rotation journal")? {
         return Ok(());
     }
-    let raw = std::fs::read(&journal_path)?;
+    let raw = read_bounded_owner_only_file(&journal_path, MAX_JOURNAL_BYTES, "rotation journal")?;
     let Ok(journal) = serde_json::from_slice::<RotationJournal>(&raw) else {
         let _ = std::fs::remove_file(&journal_path);
         return Ok(());
     };
+    validate_staged_filename(&journal.staged_key_file, ".vault.key.next.")?;
+    validate_staged_filename(&journal.staged_db_file, ".vault.enc.next.")?;
+
     let staged_key = dir.join(&journal.staged_key_file);
     let staged_db = dir.join(&journal.staged_db_file);
     let key_path = dir.join("vault.key");
     let db_path = dir.join("vault.enc");
 
+    let staged_key_exists = verify_optional_regular_owner_only(&staged_key, "staged vault key")?;
+    let staged_db_exists = verify_optional_regular_owner_only(&staged_db, "staged vault db")?;
+    let _ = verify_optional_regular_owner_only(&key_path, "vault key")?;
+    let _ = verify_optional_regular_owner_only(&db_path, "vault db")?;
+
     // If both staged files exist, complete the rotation atomically (key then db);
     // if only staged_db remains (crash after key rename), finish renaming staged_db;
     // otherwise clean up any leftover staged files.
-    if staged_key.exists() && staged_db.exists() {
+    if staged_key_exists && staged_db_exists {
         std::fs::rename(&staged_key, &key_path)?;
         protect_path_owner_only(&key_path)?;
         std::fs::rename(&staged_db, &db_path)?;
         protect_path_owner_only(&db_path)?;
-    } else if !staged_key.exists() && staged_db.exists() {
+    } else if !staged_key_exists && staged_db_exists {
         std::fs::rename(&staged_db, &db_path)?;
         protect_path_owner_only(&db_path)?;
     } else {
-        let _ = std::fs::remove_file(&staged_key);
-        let _ = std::fs::remove_file(&staged_db);
+        if staged_key_exists {
+            let _ = std::fs::remove_file(&staged_key);
+        }
+        if staged_db_exists {
+            let _ = std::fs::remove_file(&staged_db);
+        }
     }
     let _ = std::fs::remove_file(&journal_path);
     Ok(())
@@ -176,56 +425,134 @@ impl VaultStore {
     pub fn open(dir: &Path) -> Result<Self, VaultError> {
         std::fs::create_dir_all(dir)?;
         protect_path_owner_only(dir)?;
+        let _flock = acquire_vault_lock(dir)?;
         recover_pending_rotation(dir)?;
 
         let key_path = dir.join("vault.key");
-        let master_key = if key_path.exists() {
-            let dpapi_blob = std::fs::read(&key_path)?;
+        let (master_key, disk_hash) = if verify_optional_regular_owner_only(&key_path, "vault key")?
+        {
+            let dpapi_blob =
+                read_bounded_owner_only_file(&key_path, MAX_VAULT_KEY_BYTES, "vault key")?;
+            let hash = *blake3::hash(&dpapi_blob).as_bytes();
             let unsealed = dpapi_unprotect(&dpapi_blob, MASTER_ENTROPY)?;
             if unsealed.as_bytes().len() != 32 {
                 return Err(VaultError::Crypto("invalid master key length".into()));
             }
-            unsealed
+            (unsealed, hash)
         } else {
             let mut raw = vec![0u8; 32];
             OsRng.fill_bytes(&mut raw);
             let sk = SecretBytes::new(raw);
             let sealed = dpapi_protect(sk.as_bytes(), MASTER_ENTROPY)?;
-            write_owner_only_atomic(dir, &key_path, &sealed)?;
-            sk
+            let hash = *blake3::hash(&sealed).as_bytes();
+            write_owner_only_atomic(&key_path, &sealed)?;
+            (sk, hash)
         };
 
         let db_path = dir.join("vault.enc");
-        if !db_path.exists() {
+        if !verify_optional_regular_owner_only(&db_path, "vault db")? {
             let init = VaultFile {
                 version: 2,
                 entries: BTreeMap::new(),
             };
             let encoded =
                 serde_json::to_vec_pretty(&init).map_err(|e| VaultError::Crypto(e.to_string()))?;
-            write_owner_only_atomic(dir, &db_path, &encoded)?;
+            write_owner_only_atomic(&db_path, &encoded)?;
         }
 
         Ok(Self {
             dir: dir.to_path_buf(),
-            master_key: RwLock::new(master_key),
+            master_key: RwLock::new(MasterKeyState {
+                key: master_key,
+                disk_hash,
+            }),
             io_lock: Mutex::new(()),
             scrub_cache: Mutex::new(None),
         })
+    }
+
+    fn key_path(&self) -> PathBuf {
+        self.dir.join("vault.key")
     }
 
     fn db_path(&self) -> PathBuf {
         self.dir.join("vault.enc")
     }
 
+    fn lock_io(&self) -> Result<MutexGuard<'_, ()>, VaultError> {
+        self.io_lock
+            .lock()
+            .map_err(|_| VaultError::Crypto("vault io lock poisoned".into()))
+    }
+
+    fn recover_if_pending_locked(&self) -> Result<(), VaultError> {
+        if self.dir.join(".rotate.pending").symlink_metadata().is_ok() {
+            recover_pending_rotation(&self.dir)?;
+        }
+        Ok(())
+    }
+
+    /// Checks whether `vault.key` on disk changed (e.g. rotated by another process) and reloads
+    /// the in-memory master key + invalidates `scrub_cache` when out of date.
+    /// Caller MUST hold `io_lock` and `.vault.lock` (single canonical lock order).
+    fn sync_master_key_locked(&self) -> Result<[u8; 32], VaultError> {
+        self.recover_if_pending_locked()?;
+        let dpapi_blob =
+            read_bounded_owner_only_file(&self.key_path(), MAX_VAULT_KEY_BYTES, "vault key")?;
+        let disk_hash = *blake3::hash(&dpapi_blob).as_bytes();
+        {
+            let mk = self
+                .master_key
+                .read()
+                .map_err(|_| VaultError::Crypto("vault master_key lock poisoned".into()))?;
+            if mk.disk_hash == disk_hash {
+                return Ok(disk_hash);
+            }
+        }
+        let unsealed = dpapi_unprotect(&dpapi_blob, MASTER_ENTROPY)?;
+        if unsealed.as_bytes().len() != 32 {
+            return Err(VaultError::Crypto("invalid master key length".into()));
+        }
+        {
+            let mut guard = self
+                .master_key
+                .write()
+                .map_err(|_| VaultError::Crypto("vault master_key lock poisoned".into()))?;
+            guard.key = unsealed;
+            guard.disk_hash = disk_hash;
+        }
+        self.clear_scrub_cache();
+        Ok(disk_hash)
+    }
+
+    fn reload_master_key_from_disk_locked(&self) -> Result<(), VaultError> {
+        let dpapi_blob =
+            read_bounded_owner_only_file(&self.key_path(), MAX_VAULT_KEY_BYTES, "vault key")?;
+        let disk_hash = *blake3::hash(&dpapi_blob).as_bytes();
+        let unsealed = dpapi_unprotect(&dpapi_blob, MASTER_ENTROPY)?;
+        if unsealed.as_bytes().len() != 32 {
+            return Err(VaultError::Crypto("invalid master key length".into()));
+        }
+        {
+            let mut guard = self
+                .master_key
+                .write()
+                .map_err(|_| VaultError::Crypto("vault master_key lock poisoned".into()))?;
+            guard.key = unsealed;
+            guard.disk_hash = disk_hash;
+        }
+        self.clear_scrub_cache();
+        Ok(())
+    }
+
     fn load_file(&self) -> Result<VaultFile, VaultError> {
-        let bytes = std::fs::read(self.db_path())?;
+        let bytes = read_bounded_owner_only_file(&self.db_path(), MAX_VAULT_DB_BYTES, "vault db")?;
         serde_json::from_slice(&bytes).map_err(|e| VaultError::Crypto(e.to_string()))
     }
 
     fn save_file(&self, vf: &VaultFile) -> Result<(), VaultError> {
         let json = serde_json::to_vec_pretty(vf).map_err(|e| VaultError::Crypto(e.to_string()))?;
-        write_owner_only_atomic(&self.dir, &self.db_path(), &json)
+        write_owner_only_atomic(&self.db_path(), &json)
     }
 
     fn entry_aad_v1(grant_id: &str) -> Vec<u8> {
@@ -294,7 +621,7 @@ impl VaultStore {
             .master_key
             .read()
             .map_err(|_| VaultError::Crypto("vault master_key lock poisoned".into()))?;
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(mk.as_bytes()));
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(mk.key.as_bytes()));
         let aad = if entry.aad_version >= 2 {
             Self::entry_aad_v2(&entry.grant)
         } else {
@@ -320,28 +647,31 @@ impl VaultStore {
                 "credential secret must not be empty".into(),
             ));
         }
-        let mk = self
-            .master_key
-            .read()
-            .map_err(|_| VaultError::Crypto("vault master_key lock poisoned".into()))?;
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(mk.as_bytes()));
+        // Single canonical lock order: io_lock -> .vault.lock -> master_key
+        let _io_guard = self.lock_io()?;
+        let _flock = acquire_vault_lock(&self.dir)?;
+        self.sync_master_key_locked()?;
+
         let mut nonce_bytes = [0u8; 12];
         OsRng.fill_bytes(&mut nonce_bytes);
         let aad = Self::entry_aad_v2(&grant);
-        let ct = cipher
-            .encrypt(
-                Nonce::from_slice(&nonce_bytes),
-                Payload {
-                    msg: secret_plain,
-                    aad: &aad,
-                },
-            )
-            .map_err(|e| VaultError::Crypto(e.to_string()))?;
+        let ct = {
+            let mk = self
+                .master_key
+                .read()
+                .map_err(|_| VaultError::Crypto("vault master_key lock poisoned".into()))?;
+            let cipher = ChaCha20Poly1305::new(Key::from_slice(mk.key.as_bytes()));
+            cipher
+                .encrypt(
+                    Nonce::from_slice(&nonce_bytes),
+                    Payload {
+                        msg: secret_plain,
+                        aad: &aad,
+                    },
+                )
+                .map_err(|e| VaultError::Crypto(e.to_string()))?
+        };
 
-        let _io_guard = self
-            .io_lock
-            .lock()
-            .map_err(|_| VaultError::Crypto("vault io lock poisoned".into()))?;
         let mut vf = self.load_file()?;
         vf.version = 2;
         let id = grant.grant_id.clone();
@@ -360,10 +690,9 @@ impl VaultStore {
     }
 
     pub fn revoke_secret(&self, grant_id: &str) -> Result<bool, VaultError> {
-        let _io_guard = self
-            .io_lock
-            .lock()
-            .map_err(|_| VaultError::Crypto("vault io lock poisoned".into()))?;
+        let _io_guard = self.lock_io()?;
+        let _flock = acquire_vault_lock(&self.dir)?;
+        self.recover_if_pending_locked()?;
         let mut vf = self.load_file()?;
         let removed = vf.entries.remove(grant_id).is_some();
         if removed {
@@ -380,10 +709,9 @@ impl VaultStore {
     }
 
     pub fn unseal_secret(&self, grant_id: &str) -> Result<(SecretGrant, SecretBytes), VaultError> {
-        let _io_guard = self
-            .io_lock
-            .lock()
-            .map_err(|_| VaultError::Crypto("vault io lock poisoned".into()))?;
+        let _io_guard = self.lock_io()?;
+        let _flock = acquire_vault_lock(&self.dir)?;
+        self.sync_master_key_locked()?;
         let vf = self.load_file()?;
         let entry = vf
             .entries
@@ -393,26 +721,24 @@ impl VaultStore {
     }
 
     pub fn list_grants(&self) -> Result<Vec<SecretGrant>, VaultError> {
-        let _io_guard = self
-            .io_lock
-            .lock()
-            .map_err(|_| VaultError::Crypto("vault io lock poisoned".into()))?;
+        let _io_guard = self.lock_io()?;
+        let _flock = acquire_vault_lock(&self.dir)?;
+        self.recover_if_pending_locked()?;
         let vf = self.load_file()?;
         Ok(vf.entries.into_values().map(|e| e.grant).collect())
     }
 
     pub fn all_secrets_for_scrubbing(&self) -> Result<Vec<(String, SecretBytes)>, VaultError> {
-        let _io_guard = self
-            .io_lock
-            .lock()
-            .map_err(|_| VaultError::Crypto("vault io lock poisoned".into()))?;
-        let meta = std::fs::metadata(self.db_path())?;
-        let file_len = meta.len();
-        let modified = meta.modified().ok();
+        let _io_guard = self.lock_io()?;
+        let _flock = acquire_vault_lock(&self.dir)?;
+        let key_hash = self.sync_master_key_locked()?;
+        let db_bytes =
+            read_bounded_owner_only_file(&self.db_path(), MAX_VAULT_DB_BYTES, "vault db")?;
+        let db_hash = *blake3::hash(&db_bytes).as_bytes();
 
         if let Ok(cache) = self.scrub_cache.lock() {
-            if let Some((cached_len, cached_mod, ref entries)) = *cache {
-                if cached_len == file_len && cached_mod == modified {
+            if let Some((cached_key_hash, cached_db_hash, ref entries)) = *cache {
+                if cached_key_hash == key_hash && cached_db_hash == db_hash {
                     return Ok(entries
                         .iter()
                         .map(|(gid, sb)| (gid.clone(), SecretBytes::new(sb.as_bytes().to_vec())))
@@ -421,19 +747,21 @@ impl VaultStore {
             }
         }
 
-        let vf = self.load_file()?;
-        let mut fresh = Vec::with_capacity(vf.entries.len());
+        let vf: VaultFile =
+            serde_json::from_slice(&db_bytes).map_err(|e| VaultError::Crypto(e.to_string()))?;
+        let mut fresh_raw = Vec::with_capacity(vf.entries.len());
         for (grant_id, entry) in &vf.entries {
             let (_, secret) = self.decrypt_entry(grant_id, entry)?;
-            fresh.push((grant_id.clone(), secret));
+            fresh_raw.push((grant_id.clone(), secret));
         }
+        let fresh = expand_secret_scrub_variants(fresh_raw);
 
         let result = fresh
             .iter()
             .map(|(gid, sb)| (gid.clone(), SecretBytes::new(sb.as_bytes().to_vec())))
             .collect();
         if let Ok(mut cache) = self.scrub_cache.lock() {
-            *cache = Some((file_len, modified, fresh));
+            *cache = Some((key_hash, db_hash, fresh));
         }
         Ok(result)
     }
@@ -443,24 +771,22 @@ impl VaultStore {
         grant: SecretGrant,
         secret_file: &Path,
     ) -> Result<(), VaultError> {
-        verify_owner_only_file(secret_file)?;
-        let mut raw = std::fs::read(secret_file)?;
+        let mut raw =
+            read_bounded_owner_only_file(secret_file, MAX_SECRET_FILE_BYTES, "secret file")?;
         while matches!(raw.last(), Some(b'\n' | b'\r')) {
             raw.pop();
         }
-        let res = self.store_secret(grant, &raw);
-        raw.zeroize();
-        res
+        self.store_secret(grant, &raw)
     }
 
     /// Generates a fresh 256-bit master key, seals it under host custody, re-encrypts all vault
     /// entries with v2 full-scope AEAD AAD and fresh nonces, and commits crash-safely via a
     /// recoverable rotation journal.
     pub fn rotate_master_key(&self) -> Result<usize, VaultError> {
-        let _io_guard = self
-            .io_lock
-            .lock()
-            .map_err(|_| VaultError::Crypto("vault io lock poisoned".into()))?;
+        let _io_guard = self.lock_io()?;
+        let _flock = acquire_vault_lock(&self.dir)?;
+        self.sync_master_key_locked()?;
+
         let old_vf = self.load_file()?;
         let mut decrypted = Vec::with_capacity(old_vf.entries.len());
         for (grant_id, entry) in &old_vf.entries {
@@ -471,6 +797,7 @@ impl VaultStore {
         OsRng.fill_bytes(&mut raw_new);
         let new_mk = SecretBytes::new(raw_new);
         let sealed = dpapi_protect(new_mk.as_bytes(), MASTER_ENTROPY)?;
+        let new_disk_hash = *blake3::hash(&sealed).as_bytes();
         let new_cipher = ChaCha20Poly1305::new(Key::from_slice(new_mk.as_bytes()));
 
         let mut new_entries = BTreeMap::new();
@@ -526,22 +853,51 @@ impl VaultStore {
         let journal_bytes =
             serde_json::to_vec(&journal).map_err(|e| VaultError::Crypto(e.to_string()))?;
         let journal_path = self.dir.join(".rotate.pending");
-        write_owner_only_atomic(&self.dir, &journal_path, &journal_bytes)?;
+        if let Err(e) = write_owner_only_atomic(&journal_path, &journal_bytes) {
+            let _ = std::fs::remove_file(&staged_key);
+            let _ = std::fs::remove_file(&staged_db);
+            return Err(e);
+        }
 
-        let key_path = self.dir.join("vault.key");
+        let key_path = self.key_path();
         let db_path = self.db_path();
-        std::fs::rename(&staged_key, &key_path)?;
-        protect_path_owner_only(&key_path)?;
-        std::fs::rename(&staged_db, &db_path)?;
-        protect_path_owner_only(&db_path)?;
-        let _ = std::fs::remove_file(&journal_path);
+        if let Err(e) = verify_optional_regular_owner_only(&key_path, "vault key")
+            .and_then(|_| verify_optional_regular_owner_only(&db_path, "vault db"))
+        {
+            let _ = std::fs::remove_file(&journal_path);
+            let _ = std::fs::remove_file(&staged_key);
+            let _ = std::fs::remove_file(&staged_db);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&staged_key, &key_path) {
+            let _ = std::fs::remove_file(&journal_path);
+            let _ = std::fs::remove_file(&staged_key);
+            let _ = std::fs::remove_file(&staged_db);
+            return Err(VaultError::Io(e));
+        }
+
+        // `vault.key` has now switched on disk; if any subsequent step fails, immediately reload
+        // `self.master_key` from disk and clear `scrub_cache` so in-memory state matches disk.
+        let finish_res: Result<(), VaultError> = (|| {
+            protect_path_owner_only(&key_path)?;
+            std::fs::rename(&staged_db, &db_path)?;
+            protect_path_owner_only(&db_path)?;
+            let _ = std::fs::remove_file(&journal_path);
+            Ok(())
+        })();
+        if let Err(err) = finish_res {
+            let _ = self.reload_master_key_from_disk_locked();
+            self.clear_scrub_cache();
+            return Err(err);
+        }
 
         {
             let mut guard = self
                 .master_key
                 .write()
                 .map_err(|_| VaultError::Crypto("vault master_key lock poisoned".into()))?;
-            *guard = new_mk;
+            guard.key = new_mk;
+            guard.disk_hash = new_disk_hash;
         }
         self.clear_scrub_cache();
         Ok(count)
@@ -682,9 +1038,9 @@ mod tests {
             staged_key_file: ".vault.key.next.sim".into(),
             staged_db_file: ".vault.enc.next.sim".into(),
         };
-        std::fs::write(
-            dir.join(".rotate.pending"),
-            serde_json::to_vec(&journal).unwrap(),
+        write_owner_only_atomic(
+            &dir.join(".rotate.pending"),
+            &serde_json::to_vec(&journal).unwrap(),
         )
         .unwrap();
 

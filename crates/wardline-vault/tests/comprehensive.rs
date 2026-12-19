@@ -383,9 +383,18 @@ fn revoke_secret_deletes_entry_and_clears_scrub_cache() {
         .store_secret(sample_grant("s2"), b"secret_two_value")
         .expect("store s2");
 
-    // Populate scrub cache.
+    // Populate scrub cache (includes raw secrets + automatically derived encoded variants).
     let cached = store.all_secrets_for_scrubbing().expect("scrub load");
-    assert_eq!(cached.len(), 2);
+    assert!(cached
+        .iter()
+        .any(|(gid, sb)| gid == "s1" && sb.as_bytes() == b"secret_one_value"));
+    assert!(cached
+        .iter()
+        .any(|(gid, sb)| gid == "s2" && sb.as_bytes() == b"secret_two_value"));
+    let s1_b64 = B64.encode(b"secret_one_value");
+    assert!(cached
+        .iter()
+        .any(|(gid, sb)| gid == "s1" && sb.as_bytes() == s1_b64.as_bytes()));
 
     // Revoke s1 -> returns true, second revoke returns false.
     assert!(store.revoke_secret("s1").expect("revoke s1"));
@@ -395,13 +404,14 @@ fn revoke_secret_deletes_entry_and_clears_scrub_cache() {
         Err(VaultError::NotFound(_))
     ));
 
-    // Scrub cache MUST no longer contain s1.
+    // Scrub cache MUST no longer contain s1 (neither raw nor encoded variants).
     let after = store
         .all_secrets_for_scrubbing()
         .expect("scrub after revoke");
-    assert_eq!(after.len(), 1);
-    assert_eq!(after[0].0, "s2");
-    assert_eq!(after[0].1.as_bytes(), b"secret_two_value");
+    assert!(after.iter().all(|(gid, _)| gid == "s2"));
+    assert!(after
+        .iter()
+        .any(|(gid, sb)| gid == "s2" && sb.as_bytes() == b"secret_two_value"));
 }
 
 #[test]
@@ -413,7 +423,9 @@ fn clear_scrub_cache_forces_fresh_disk_reload() {
         .expect("store");
 
     let first = store.all_secrets_for_scrubbing().expect("first load");
-    assert_eq!(first.len(), 1);
+    assert!(first
+        .iter()
+        .any(|(gid, sb)| gid == "s1" && sb.as_bytes() == b"secret_cached"));
 
     store.clear_scrub_cache();
 
@@ -486,20 +498,23 @@ fn rotate_recovery_cleans_corrupt_or_orphaned_pending_journal() {
     }
 
     // Case 1: corrupt JSON in `.rotate.pending` is removed without losing existing secrets.
-    fs::write(dir.path.join(".rotate.pending"), b"{corrupt json").expect("write corrupt journal");
+    let pending_path = dir.path.join(".rotate.pending");
+    fs::write(&pending_path, b"{corrupt json").expect("write corrupt journal");
+    protect_path_owner_only(&pending_path).expect("protect corrupt journal");
     let reopened = VaultStore::open(&dir.path).expect("recover corrupt journal");
-    assert!(!dir.path.join(".rotate.pending").exists());
+    assert!(!pending_path.exists());
     let (_, sec) = reopened.unseal_secret("keep").expect("secret intact");
     assert_eq!(sec.as_bytes(), b"keep_me_safe");
 
     // Case 2: journal references nonexistent staged files -> cleaned up safely.
     fs::write(
-        dir.path.join(".rotate.pending"),
-        br#"{"staged_key_file":".missing.key","staged_db_file":".missing.enc"}"#,
+        &pending_path,
+        br#"{"staged_key_file":".vault.key.next.missing","staged_db_file":".vault.enc.next.missing"}"#,
     )
     .expect("write orphan journal");
+    protect_path_owner_only(&pending_path).expect("protect orphan journal");
     let reopened2 = VaultStore::open(&dir.path).expect("recover orphan journal");
-    assert!(!dir.path.join(".rotate.pending").exists());
+    assert!(!pending_path.exists());
     assert_eq!(
         reopened2
             .unseal_secret("keep")
@@ -559,16 +574,20 @@ fn rotate_recovery_completes_half_committed_staged_db_journal() {
             }
         }
     });
+    let staged_db_path = dir.path.join(".vault.enc.next.half");
     fs::write(
-        dir.path.join(".vault.enc.next.half"),
+        &staged_db_path,
         serde_json::to_vec_pretty(&staged_doc).expect("serialize"),
     )
     .expect("write staged db");
+    protect_path_owner_only(&staged_db_path).expect("protect staged db");
+    let journal_path = dir.path.join(".rotate.pending");
     fs::write(
-        dir.path.join(".rotate.pending"),
+        &journal_path,
         br#"{"staged_key_file":".vault.key.next.already_moved","staged_db_file":".vault.enc.next.half"}"#,
     )
     .expect("write journal");
+    protect_path_owner_only(&journal_path).expect("protect journal");
 
     let recovered = VaultStore::open(&dir.path).expect("recover half-committed rotation");
     assert!(!dir.path.join(".rotate.pending").exists());
@@ -763,5 +782,247 @@ fn scrubber_multiple_adjacent_occurrences_with_no_separator() {
     assert_eq!(
         out,
         "[WARDLINE_REDACTED:k][WARDLINE_REDACTED:k][WARDLINE_REDACTED:k]"
+    );
+}
+
+// =========================================================================
+// 7. Session 3 Hardening Regressions (S3B-H2, H3, H4, M4, L3, L4)
+// =========================================================================
+
+#[test]
+fn s3b_h2_concurrent_store_and_rotate_never_deadlocks() {
+    use std::sync::Arc;
+    use std::thread;
+
+    let dir = TempDirGuard::new("s3b-h2-deadlock");
+    let store = Arc::new(VaultStore::open(&dir.path).expect("open vault"));
+    store
+        .store_secret(sample_grant("seed"), b"seed_secret_value_00")
+        .expect("store seed");
+
+    let s_writer = Arc::clone(&store);
+    let writer = thread::spawn(move || {
+        for i in 0..12 {
+            s_writer
+                .store_secret(
+                    sample_grant(&format!("k_{i}")),
+                    format!("concurrent_secret_val_{i:02}").as_bytes(),
+                )
+                .expect("concurrent store_secret");
+        }
+    });
+
+    let s_rotator = Arc::clone(&store);
+    let rotator = thread::spawn(move || {
+        for _ in 0..6 {
+            let _ = s_rotator
+                .rotate_master_key()
+                .expect("concurrent rotate_master_key");
+        }
+    });
+
+    writer.join().expect("writer thread completed");
+    rotator.join().expect("rotator thread completed");
+
+    for i in 0..12 {
+        let (_, sec) = store
+            .unseal_secret(&format!("k_{i}"))
+            .expect("unseal after concurrent store/rotate");
+        assert_eq!(
+            sec.as_bytes(),
+            format!("concurrent_secret_val_{i:02}").as_bytes()
+        );
+    }
+}
+
+#[test]
+fn s3b_h3_live_vault_instance_reloads_master_key_after_external_rotation() {
+    let dir = TempDirGuard::new("s3b-h3-live-reload");
+    let daemon_vault = VaultStore::open(&dir.path).expect("open daemon vault");
+    let cli_vault = VaultStore::open(&dir.path).expect("open cli vault");
+
+    daemon_vault
+        .store_secret(sample_grant("live_tok"), b"live_secret_before_rotate")
+        .expect("daemon store");
+    let pre = daemon_vault
+        .all_secrets_for_scrubbing()
+        .expect("daemon scrub pre");
+    assert!(pre
+        .iter()
+        .any(|(gid, sb)| gid == "live_tok" && sb.as_bytes() == b"live_secret_before_rotate"));
+
+    // Simulate separate CLI process rotating the master key while daemon stays open.
+    assert_eq!(cli_vault.rotate_master_key().expect("cli rotate"), 1);
+
+    // Live daemon MUST reload master_key seamlessly for unseal, scrub, and store.
+    let (_, unsealed) = daemon_vault
+        .unseal_secret("live_tok")
+        .expect("daemon unseal after external rotate");
+    assert_eq!(unsealed.as_bytes(), b"live_secret_before_rotate");
+
+    let post = daemon_vault
+        .all_secrets_for_scrubbing()
+        .expect("daemon scrub post");
+    assert!(post
+        .iter()
+        .any(|(gid, sb)| gid == "live_tok" && sb.as_bytes() == b"live_secret_before_rotate"));
+
+    daemon_vault
+        .store_secret(sample_grant("after_rot"), b"stored_with_reloaded_key")
+        .expect("daemon store after external rotate");
+    let (_, cli_read) = cli_vault
+        .unseal_secret("after_rot")
+        .expect("cli reads daemon write");
+    assert_eq!(cli_read.as_bytes(), b"stored_with_reloaded_key");
+}
+
+#[test]
+fn s3b_h4_rejects_forged_rotation_journal_traversal_and_bad_prefixes() {
+    let parent = TempDirGuard::new("s3b-h4-journal");
+    let vault_dir = parent.path.join("vault");
+    let victim = parent.path.join("victim.txt");
+    fs::write(&victim, b"do_not_touch_me").expect("write victim");
+
+    {
+        let store = VaultStore::open(&vault_dir).expect("open vault");
+        store
+            .store_secret(sample_grant("safe"), b"vault_safe_secret")
+            .expect("store");
+    }
+
+    let pending = vault_dir.join(".rotate.pending");
+    let forged_journals = [
+        r#"{"staged_key_file":"../victim.txt","staged_db_file":".vault.enc.next.ok"}"#,
+        r#"{"staged_key_file":".vault.key.next.ok","staged_db_file":"../victim.txt"}"#,
+        r#"{"staged_key_file":".vault.key.next.ok/sub","staged_db_file":".vault.enc.next.ok"}"#,
+        r#"{"staged_key_file":".vault.key.next.ok:ads","staged_db_file":".vault.enc.next.ok"}"#,
+        r#"{"staged_key_file":".missing.key","staged_db_file":".missing.enc"}"#,
+    ];
+
+    for payload in forged_journals {
+        fs::write(&pending, payload).expect("write forged journal");
+        protect_path_owner_only(&pending).expect("protect forged journal");
+        let err = VaultStore::open(&vault_dir).unwrap_err();
+        assert!(
+            matches!(err, VaultError::Crypto(_)),
+            "forged journal `{payload}` was not rejected: {err:?}"
+        );
+        assert_eq!(
+            fs::read(&victim).expect("victim intact"),
+            b"do_not_touch_me"
+        );
+    }
+
+    let _ = fs::remove_file(&pending);
+    let reopened = VaultStore::open(&vault_dir).expect("reopen after clearing forged journal");
+    assert_eq!(
+        reopened.unseal_secret("safe").expect("unseal").1.as_bytes(),
+        b"vault_safe_secret"
+    );
+}
+
+#[test]
+fn s3b_m4_blake3_scrub_cache_invalidates_on_same_length_same_tick_update() {
+    let dir = TempDirGuard::new("s3b-m4-cache");
+    let reader_vault = VaultStore::open(&dir.path).expect("open reader vault");
+    let writer_vault = VaultStore::open(&dir.path).expect("open writer vault");
+
+    let secret_v1 = ["tok_", "same_", "length_", "AAA1"].concat();
+    let secret_v2 = ["tok_", "same_", "length_", "BBB2"].concat();
+    assert_eq!(secret_v1.len(), secret_v2.len());
+
+    writer_vault
+        .store_secret(sample_grant("rot_tok"), secret_v1.as_bytes())
+        .expect("store v1");
+    let first = reader_vault
+        .all_secrets_for_scrubbing()
+        .expect("populate scrub cache");
+    assert!(first
+        .iter()
+        .any(|(gid, sb)| gid == "rot_tok" && sb.as_bytes() == secret_v1.as_bytes()));
+
+    // Overwrite with an exact same-length secret in the same filesystem mtime tick via another
+    // VaultStore handle (so reader_vault's cache was NOT cleared directly).
+    writer_vault
+        .store_secret(sample_grant("rot_tok"), secret_v2.as_bytes())
+        .expect("store v2");
+
+    let second = reader_vault
+        .all_secrets_for_scrubbing()
+        .expect("reload scrub cache via blake3 change");
+    assert!(second
+        .iter()
+        .any(|(gid, sb)| gid == "rot_tok" && sb.as_bytes() == secret_v2.as_bytes()));
+    assert!(!second
+        .iter()
+        .any(|(_, sb)| sb.as_bytes() == secret_v1.as_bytes()));
+}
+
+#[test]
+fn s3b_l3_store_secret_from_file_enforces_size_cap_and_rejects_symlinks() {
+    let dir = TempDirGuard::new("s3b-l3-from-file");
+    let store = VaultStore::open(&dir.path).expect("open vault");
+
+    let oversized = dir.path.join("huge_secret.txt");
+    fs::write(&oversized, vec![b'X'; 1024 * 1024 + 16]).expect("write oversized secret");
+    protect_path_owner_only(&oversized).expect("protect oversized secret");
+    let err = store
+        .store_secret_from_file(sample_grant("too_big"), &oversized)
+        .unwrap_err();
+    assert!(
+        matches!(err, VaultError::Crypto(ref m) if m.contains("exceeds maximum size")),
+        "expected size cap error, got {err:?}"
+    );
+
+    let real = dir.path.join("real_secret.txt");
+    fs::write(&real, b"valid_file_secret_99").expect("write real secret");
+    protect_path_owner_only(&real).expect("protect real secret");
+    let link = dir.path.join("link_secret.txt");
+    #[cfg(unix)]
+    let link_created = std::os::unix::fs::symlink(&real, &link).is_ok();
+    #[cfg(windows)]
+    let link_created = std::os::windows::fs::symlink_file(&real, &link).is_ok();
+    if link_created {
+        assert!(
+            store
+                .store_secret_from_file(sample_grant("sym_tok"), &link)
+                .is_err(),
+            "symlink secret file must be rejected"
+        );
+    }
+}
+
+#[test]
+fn s3b_l4_all_secrets_for_scrubbing_auto_redacts_base64_and_url_encoded_leaks() {
+    use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+
+    let dir = TempDirGuard::new("s3b-l4-variants");
+    let store = VaultStore::open(&dir.path).expect("open vault");
+    let raw = b">?~???+a/b=c!";
+    store
+        .store_secret(sample_grant("enc_tok"), raw)
+        .expect("store secret");
+
+    let pairs = store
+        .all_secrets_for_scrubbing()
+        .expect("load expanded scrub pairs");
+    let mut scrubber = StreamingScrubber::from_secret_bytes(pairs);
+
+    let std_pad = B64.encode(raw);
+    let std_nopad = STANDARD_NO_PAD.encode(raw);
+    let url_pad = URL_SAFE.encode(raw);
+    let url_nopad = URL_SAFE_NO_PAD.encode(raw);
+    let pct_upper = "%3E%3F~%3F%3F%3F%2Ba%2Fb%3Dc%21";
+    let pct_lower = "%3e%3f~%3f%3f%3f%2ba%2fb%3dc%21";
+
+    let leak_stream = format!(
+        "r={}|sp={std_pad}|sn={std_nopad}|up={url_pad}|un={url_nopad}|pu={pct_upper}|pl={pct_lower}",
+        String::from_utf8_lossy(raw)
+    );
+    let out =
+        String::from_utf8(scrub_in_chunks(&mut scrubber, leak_stream.as_bytes(), 3)).expect("utf8");
+    assert_eq!(
+        out,
+        "r=[WARDLINE_REDACTED:enc_tok]|sp=[WARDLINE_REDACTED:enc_tok]|sn=[WARDLINE_REDACTED:enc_tok]|up=[WARDLINE_REDACTED:enc_tok]|un=[WARDLINE_REDACTED:enc_tok]|pu=[WARDLINE_REDACTED:enc_tok]|pl=[WARDLINE_REDACTED:enc_tok]"
     );
 }

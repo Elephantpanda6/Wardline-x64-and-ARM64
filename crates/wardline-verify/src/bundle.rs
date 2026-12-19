@@ -2,9 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{anyhow, bail, Result};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
@@ -15,12 +13,13 @@ use wardline_log::{
     compute_frame_record_hash, verify_and_read_log_frames, AuditEvent, AuditFrame, InclusionProof,
     MerkleTree,
 };
+use wardline_platform::acl::write_secret_file_owner_only;
+
+use crate::{is_symlink_or_reparse, read_bounded_regular_file};
 
 pub const INCIDENT_BUNDLE_FORMAT_VERSION: u32 = 1;
 pub const MAX_BUNDLE_FILE_BYTES: usize = 64 * 1024 * 1024;
 const BUNDLE_SIGNING_DOMAIN: &[u8] = b"wardline.incident.bundle.v1\0";
-
-static TMP_BUNDLE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IncidentProofEntry {
@@ -67,6 +66,8 @@ pub struct BundleVerifyReport {
     pub frozen: bool,
     pub policy_digest_blake3_hex: Option<String>,
     pub signer_pubkey_hex: String,
+    #[serde(default)]
+    pub signer_pinned: bool,
 }
 
 fn is_high_interest_incident(event: &AuditEvent) -> bool {
@@ -83,20 +84,6 @@ fn is_high_interest_incident(event: &AuditEvent) -> bool {
             lower == "deny" || lower.contains("violation")
         }
         _ => false,
-    }
-}
-
-fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        meta.file_type().is_symlink()
-            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-    }
-    #[cfg(not(windows))]
-    {
-        meta.file_type().is_symlink()
     }
 }
 
@@ -148,6 +135,9 @@ pub fn create_signed_incident_bundle(
         None => None,
     };
     let (report, frames) = verify_and_read_log_frames(log_path, seal_pubkey.as_ref())?;
+    if frames.is_empty() {
+        bail!("cannot create incident bundle from empty audit log (0 frames)");
+    }
     if frames.len() as u64 != report.total_frames {
         bail!(
             "WAL frame count mismatch during bundle creation (verified={}, read={})",
@@ -175,7 +165,7 @@ pub fn create_signed_incident_bundle(
         let inclusion_proof = tree.prove(leaf_index).ok_or_else(|| {
             anyhow!("failed to build Merkle inclusion proof for leaf {leaf_index}")
         })?;
-        if !inclusion_proof.verify_inclusion(&frame.record_hash, &root) {
+        if !inclusion_proof.verify_inclusion_for_size(&frame.record_hash, &root, frames.len()) {
             bail!("Merkle inclusion self-check failed for leaf {leaf_index}");
         }
         let (event_type, _, decision, _) = event_metadata(&frame.event);
@@ -261,6 +251,7 @@ pub fn verify_signed_incident_bundle(
     let verifying_key = VerifyingKey::from_bytes(&signer_pk_bytes)
         .map_err(|_| anyhow!("invalid Ed25519 signer_pubkey_hex"))?;
 
+    let signer_pinned = expected_signer_pubkey_hex.is_some();
     if let Some(expected_hex) = expected_signer_pubkey_hex {
         let expected_pk_bytes = decode_hex_array::<32>(expected_hex, "expected_signer_pubkey_hex")?;
         if signer_pk_bytes != expected_pk_bytes {
@@ -305,6 +296,10 @@ pub fn verify_signed_incident_bundle(
         }
     }
 
+    if bundle.payload.frames.is_empty() || bundle.payload.total_frames == 0 {
+        bail!("incident bundle must contain at least one audit frame");
+    }
+
     let frame_count = bundle.payload.frames.len() as u64;
     if frame_count != bundle.payload.total_frames {
         bail!(
@@ -322,6 +317,7 @@ pub fn verify_signed_incident_bundle(
 
     let mut expected_prev = [0u8; 32];
     let mut saw_freeze = false;
+    let mut actual_sealed_count = 0u64;
     let mut expected_incident_leaves = BTreeSet::new();
 
     for (idx, frame) in bundle.payload.frames.iter().enumerate() {
@@ -357,6 +353,16 @@ pub fn verify_signed_incident_bundle(
                 frame.seq
             );
         }
+        if let Some(ref sig_bytes) = frame.seal_signature {
+            if sig_bytes.len() != 64 {
+                bail!(
+                    "incident bundle frame seq {} has malformed seal_signature length {} (expected 64)",
+                    frame.seq,
+                    sig_bytes.len()
+                );
+            }
+            actual_sealed_count += 1;
+        }
         if matches!(frame.event, AuditEvent::PanicFreeze { .. }) {
             saw_freeze = true;
         }
@@ -364,6 +370,13 @@ pub fn verify_signed_incident_bundle(
             expected_incident_leaves.insert(idx);
         }
         expected_prev = frame.record_hash;
+    }
+
+    if bundle.payload.verified_seals > actual_sealed_count {
+        bail!(
+            "incident bundle verified_seals ({}) exceeds sealed frame count ({actual_sealed_count})",
+            bundle.payload.verified_seals
+        );
     }
 
     let declared_head = decode_hex_array::<32>(&bundle.payload.head_hash_hex, "head_hash_hex")?;
@@ -439,10 +452,11 @@ pub fn verify_signed_incident_bundle(
                 entry.decision
             );
         }
-        if !entry
-            .inclusion_proof
-            .verify_inclusion(&frame.record_hash, &actual_root)
-        {
+        if !entry.inclusion_proof.verify_inclusion_for_size(
+            &frame.record_hash,
+            &actual_root,
+            bundle.payload.frames.len(),
+        ) {
             bail!(
                 "incident proof Merkle inclusion verification failed for seq {} (leaf {})",
                 entry.seq,
@@ -465,14 +479,14 @@ pub fn verify_signed_incident_bundle(
         frozen: bundle.payload.frozen,
         policy_digest_blake3_hex: bundle.payload.policy_digest_blake3_hex.clone(),
         signer_pubkey_hex: hex::encode(signer_pk_bytes),
+        signer_pinned,
     })
 }
 
 /// Serializes a [`SignedIncidentBundle`] atomically to pretty JSON on disk.
 ///
-/// Refuses to overwrite symlinks, Windows reparse points, or directories. Writes to an
-/// exclusively created (`create_new(true)`) owner-only sibling temporary file, fsyncs it,
-/// and atomically renames it into place.
+/// Refuses to overwrite symlinks, Windows reparse points, or directories. Delegates atomic
+/// owner-only temp-file creation, fsync, and replacement to `write_secret_file_owner_only`.
 pub fn write_signed_incident_bundle(path: &Path, bundle: &SignedIncidentBundle) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -493,15 +507,9 @@ pub fn write_signed_incident_bundle(path: &Path, bundle: &SignedIncidentBundle) 
         Err(e) => return Err(e.into()),
     }
 
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| anyhow!("incident bundle path '{}' has no filename", path.display()))?
-        .to_string_lossy();
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
+    if path.file_name().is_none() {
+        bail!("incident bundle path '{}' has no filename", path.display());
+    }
 
     let json = serde_json::to_vec_pretty(bundle)?;
     if json.len() > MAX_BUNDLE_FILE_BYTES {
@@ -512,107 +520,14 @@ pub fn write_signed_incident_bundle(path: &Path, bundle: &SignedIncidentBundle) 
         );
     }
 
-    let mut allocated = None;
-    for _ in 0..32 {
-        let seq = TMP_BUNDLE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        match opts.open(&candidate) {
-            Ok(file) => {
-                allocated = Some((candidate, file));
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e.into()),
-        }
-    }
-
-    let (tmp_path, mut tmp_file) = allocated.ok_or_else(|| {
-        anyhow!(
-            "failed to allocate unique temporary file in '{}' for incident bundle",
-            parent.display()
-        )
-    })?;
-
-    let write_res: Result<()> = (|| {
-        tmp_file.write_all(&json)?;
-        tmp_file.sync_all()?;
-        Ok(())
-    })();
-    drop(tmp_file);
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err.into());
-    }
+    write_secret_file_owner_only(path, &json)?;
     Ok(())
 }
 
 /// Reads and deserializes a [`SignedIncidentBundle`] from disk with fail-closed symlink/reparse,
-/// regular-file, and bounded-size (`MAX_BUNDLE_FILE_BYTES`) checks.
+/// no-follow open, `file_identity` TOCTOU, regular-file, and bounded-size checks.
 pub fn read_signed_incident_bundle(path: &Path) -> Result<SignedIncidentBundle> {
-    let meta = fs::symlink_metadata(path)?;
-    if is_symlink_or_reparse(&meta) {
-        bail!(
-            "refusing to read incident bundle from symlink or reparse point '{}'",
-            path.display()
-        );
-    }
-    if !meta.is_file() {
-        bail!(
-            "refusing to read incident bundle from non-regular file '{}'",
-            path.display()
-        );
-    }
-    if meta.len() > MAX_BUNDLE_FILE_BYTES as u64 {
-        bail!(
-            "incident bundle '{}' size {} exceeds maximum allowed {} bytes",
-            path.display(),
-            meta.len(),
-            MAX_BUNDLE_FILE_BYTES
-        );
-    }
-
-    let file = fs::File::open(path)?;
-    let opened_meta = file.metadata()?;
-    if is_symlink_or_reparse(&opened_meta) || !opened_meta.is_file() {
-        bail!(
-            "refusing to read incident bundle from non-regular file '{}'",
-            path.display()
-        );
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if meta.dev() != opened_meta.dev() || meta.ino() != opened_meta.ino() {
-            bail!(
-                "incident bundle '{}' changed identity during open (TOCTOU rejected)",
-                path.display()
-            );
-        }
-    }
-
-    let mut raw = Vec::new();
-    file.take((MAX_BUNDLE_FILE_BYTES + 1) as u64)
-        .read_to_end(&mut raw)?;
-    if raw.len() > MAX_BUNDLE_FILE_BYTES {
-        bail!(
-            "incident bundle '{}' exceeds maximum allowed {} bytes",
-            path.display(),
-            MAX_BUNDLE_FILE_BYTES
-        );
-    }
-
+    let raw = read_bounded_regular_file(path, MAX_BUNDLE_FILE_BYTES, "incident bundle")?;
     let bundle: SignedIncidentBundle = serde_json::from_slice(&raw)?;
     Ok(bundle)
 }

@@ -1244,6 +1244,7 @@ dependencies = [
  "thiserror",
  "uuid",
  "wardline-core",
+ "wardline-platform",
 ]
 
 [[package]]
@@ -1455,6 +1456,7 @@ name = "wardline-vault"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "blake3",
  "chacha20poly1305",
  "rand",
  "serde",
@@ -1478,6 +1480,7 @@ dependencies = [
  "serde_json",
  "wardline-core",
  "wardline-log",
+ "wardline-platform",
 ]
 
 [[package]]

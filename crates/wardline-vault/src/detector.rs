@@ -141,6 +141,25 @@ impl SecretKind {
     }
 }
 
+const ALL_SECRET_KIND_TAGS: [&[u8]; 12] = [
+    SecretKind::AwsAccessKeyId.as_str().as_bytes(),
+    SecretKind::GitHubToken.as_str().as_bytes(),
+    SecretKind::StripeSecretKey.as_str().as_bytes(),
+    SecretKind::AnthropicApiKey.as_str().as_bytes(),
+    SecretKind::OpenAiApiKey.as_str().as_bytes(),
+    SecretKind::SlackToken.as_str().as_bytes(),
+    SecretKind::GoogleApiKey.as_str().as_bytes(),
+    SecretKind::NpmToken.as_str().as_bytes(),
+    SecretKind::PyPiToken.as_str().as_bytes(),
+    SecretKind::PemPrivateKey.as_str().as_bytes(),
+    SecretKind::JwtToken.as_str().as_bytes(),
+    SecretKind::HighEntropyAssignment.as_str().as_bytes(),
+];
+
+fn is_valid_pattern_redacted_tag(tag: &[u8]) -> bool {
+    ALL_SECRET_KIND_TAGS.contains(&tag)
+}
+
 impl fmt::Display for SecretKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
@@ -211,7 +230,10 @@ pub fn scan_bytes(input: &[u8]) -> Vec<SecretFinding> {
     scan_structured_patterns(input, &mut candidates);
     scan_high_entropy_assignments(input, &mut candidates);
 
-    candidates.retain(|c| !contained_in_any(&protected, c.start, c.end));
+    candidates.retain(|c| {
+        !(c.kind == SecretKind::HighEntropyAssignment
+            && exact_match_in_any(&protected, c.start, c.end))
+    });
     if candidates.is_empty() {
         return Vec::new();
     }
@@ -292,6 +314,50 @@ fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     {
         meta.file_type().is_symlink()
     }
+}
+
+#[cfg(unix)]
+const fn unix_safe_open_flags() -> i32 {
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        0o100000 | 0o4000 | 0o2000000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "aarch64", target_arch = "arm"))
+    ))]
+    {
+        0o400000 | 0o4000 | 0o2000000
+    }
+    #[cfg(target_os = "macos")]
+    {
+        0x0100 | 0x0004 | 0x1000000
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        0x0100 | 0x0004 | 0x100000
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+    {
+        0
+    }
+}
+
+fn open_regular_file_no_follow(path: &Path) -> io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(unix_safe_open_flags());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    opts.open(path)
 }
 
 /// Safely walks `root` without following symlinks or reparse points, bounds directory depth and
@@ -410,7 +476,7 @@ pub fn scan_workspace_dir(
                 continue;
             }
 
-            let file = match fs::File::open(&path) {
+            let file = match open_regular_file_no_follow(&path) {
                 Ok(f) => f,
                 Err(_) => {
                     report.files_skipped += 1;
@@ -431,12 +497,30 @@ pub fn scan_workspace_dir(
                 report.files_skipped += 1;
                 continue;
             }
+            let opened_id = match wardline_platform::flock::file_identity(&file) {
+                Ok(id) => id,
+                Err(_) => {
+                    report.files_skipped += 1;
+                    continue;
+                }
+            };
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                if meta.dev() != opened_meta.dev() || meta.ino() != opened_meta.ino() {
+                if (meta.dev(), meta.ino()) != opened_id {
                     report.files_skipped += 1;
                     continue;
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = opened_id;
+                match fs::symlink_metadata(&path) {
+                    Ok(post_meta) if !is_symlink_or_reparse(&post_meta) && post_meta.is_file() => {}
+                    _ => {
+                        report.files_skipped += 1;
+                        continue;
+                    }
                 }
             }
             let initial_cap = usize::try_from(opened_meta.len())
@@ -617,9 +701,8 @@ fn make_redacted_preview(kind: SecretKind, secret_bytes: &[u8]) -> String {
     format!("{prefix}...")
 }
 
-fn contained_in_any(spans: &[(usize, usize)], start: usize, end: usize) -> bool {
-    let idx = spans.partition_point(|&(_, s_end)| s_end < end);
-    idx < spans.len() && spans[idx].0 <= start && end <= spans[idx].1
+fn exact_match_in_any(spans: &[(usize, usize)], start: usize, end: usize) -> bool {
+    spans.binary_search(&(start, end)).is_ok()
 }
 
 fn collect_protected_spans(input: &[u8]) -> Vec<(usize, usize)> {
@@ -637,7 +720,11 @@ fn collect_protected_spans(input: &[u8]) -> Vec<(usize, usize)> {
                     while j < limit && is_marker_tag_byte(input[j]) {
                         j += 1;
                     }
-                    if j > body_start && j < len && input[j] == b']' {
+                    if j > body_start
+                        && j < len
+                        && input[j] == b']'
+                        && is_valid_pattern_redacted_tag(&input[body_start..j])
+                    {
                         spans.push((i, j + 1));
                         i = j + 1;
                         continue;
@@ -1278,4 +1365,77 @@ fn normalize_rel_path(rel: &Path) -> String {
         }
     }
     parts.join("/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    #[test]
+    fn open_regular_file_no_follow_rejects_symlinks_without_following() {
+        let dir = std::env::temp_dir().join(format!("wardline_det_nofollow_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let target = dir.join("target.txt");
+        fs::write(&target, b"hello").expect("write target");
+        let link = dir.join("link.txt");
+
+        #[cfg(unix)]
+        let created = std::os::unix::fs::symlink(&target, &link).is_ok();
+        #[cfg(windows)]
+        let created = std::os::windows::fs::symlink_file(&target, &link).is_ok();
+
+        if created {
+            match open_regular_file_no_follow(&link) {
+                Err(_) => {
+                    // On Unix, O_NOFOLLOW fails with ELOOP immediately.
+                }
+                Ok(file) => {
+                    // On Windows, FILE_FLAG_OPEN_REPARSE_POINT opens the reparse point itself,
+                    // so post-open metadata MUST identify it as a symlink/reparse point.
+                    let meta = file.metadata().expect("metadata on open reparse point");
+                    assert!(
+                        is_symlink_or_reparse(&meta),
+                        "expected reparse point attribute on opened symlink"
+                    );
+                }
+            }
+        }
+
+        let reg = open_regular_file_no_follow(&target).expect("regular file opens cleanly");
+        let reg_meta = reg.metadata().expect("regular file metadata");
+        assert!(!is_symlink_or_reparse(&reg_meta));
+        assert!(reg_meta.is_file());
+        assert!(wardline_platform::flock::file_identity(&reg).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_file_no_follow_does_not_hang_on_unix_fifo() {
+        let dir = std::env::temp_dir().join(format!("wardline_det_fifo_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let fifo = dir.join("stall.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("invoke mkfifo");
+        assert!(status.success(), "mkfifo failed");
+
+        // Must return immediately due to O_NONBLOCK and never hang waiting for a writer.
+        if let Ok(file) = open_regular_file_no_follow(&fifo) {
+            let meta = file.metadata().expect("fifo metadata");
+            assert!(
+                !meta.is_file(),
+                "FIFO must not be reported as a regular file"
+            );
+        }
+
+        let report = scan_workspace_dir(&dir, 10, 4096).expect("scan dir with fifo");
+        assert_eq!(report.files_scanned, 0);
+        assert!(report.files_skipped >= 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

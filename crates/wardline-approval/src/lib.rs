@@ -4,7 +4,7 @@ pub mod store;
 
 pub use store::{
     compute_action_digest, compute_bound_action_digest, ApprovalStatus, ApprovalStore,
-    ApprovalTicket,
+    ApprovalTicket, MAX_PENDING_TICKETS, MAX_TOTAL_TICKETS, TERMINAL_RETENTION_SECS,
 };
 
 use thiserror::Error;

@@ -265,6 +265,24 @@ fn matches_filters(frame: &AuditFrame, opts: &TailOptions) -> bool {
     true
 }
 
+fn sanitize_terminal_field(s: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') => {
+                let _ = write!(out, "\\u{{{:04x}}}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn format_frame_line(frame: &AuditFrame, opts: &TailOptions) -> Result<String, LogError> {
     if opts.raw {
         return serde_json::to_string(frame).map_err(|e| LogError::Encoding(e.to_string()));
@@ -272,12 +290,12 @@ fn format_frame_line(frame: &AuditFrame, opts: &TailOptions) -> Result<String, L
     let (kind, act, dec, sess) = event_metadata(&frame.event);
     let hash_hex = hex::encode(frame.record_hash);
     let short_hash = &hash_hex[..12];
-    let sess_str = sess.unwrap_or("-");
-    let act_str = act.unwrap_or(kind);
-    let dec_str = dec.unwrap_or("-");
+    let sess_str = sanitize_terminal_field(sess.unwrap_or("-"));
+    let act_str = sanitize_terminal_field(act.unwrap_or(kind));
+    let dec_str = sanitize_terminal_field(dec.unwrap_or("-"));
 
     if opts.color {
-        let dec_colored = match dec_str {
+        let dec_colored = match dec_str.as_str() {
             "deny" | "freeze" => format!("\x1b[31m{dec_str}\x1b[0m"),
             "require_approval" => format!("\x1b[33m{dec_str}\x1b[0m"),
             "allow" | "commit" | "mint" => format!("\x1b[32m{dec_str}\x1b[0m"),
@@ -325,6 +343,8 @@ pub fn tail_audit_log<W: Write>(
     let mut frozen = false;
     let mut frames_read = 0u64;
     let mut frames_emitted = 0u64;
+    let mut verified_seals = 0u64;
+    let mut last_frame_sealed = false;
     let mut polls = 0usize;
 
     loop {
@@ -400,6 +420,7 @@ pub fn tail_audit_log<W: Write>(
                             "BLAKE3 record digest mismatch while tailing".into(),
                         ));
                     }
+                    last_frame_sealed = false;
                     if let Some(ref verifying_key) = vk {
                         if let Some(sig_bytes) = &frame.seal_signature {
                             let sig_arr: [u8; 64] = sig_bytes
@@ -411,6 +432,8 @@ pub fn tail_audit_log<W: Write>(
                             verifying_key
                                 .verify_strict(&msg, &sig)
                                 .map_err(|_| LogError::InvalidSeal(frame.seq))?;
+                            verified_seals += 1;
+                            last_frame_sealed = true;
                         } else if matches!(
                             frame.event,
                             AuditEvent::Checkpoint
@@ -437,9 +460,18 @@ pub fn tail_audit_log<W: Write>(
             }
         }
 
+        if vk.is_some() && !opts.follow {
+            if frames_read == 0 || verified_seals == 0 {
+                return Err(LogError::InvalidSeal(0));
+            }
+            if !last_frame_sealed {
+                return Err(LogError::InvalidSeal(last_seq.unwrap_or(0)));
+            }
+        }
+
         if polls == 1 {
             if opts.lines > 0 {
-                let mut ring = VecDeque::with_capacity(opts.lines);
+                let mut ring = VecDeque::with_capacity(opts.lines.min(newly_verified.len()));
                 for frame in newly_verified
                     .into_iter()
                     .filter(|f| matches_filters(f, opts))
@@ -469,6 +501,10 @@ pub fn tail_audit_log<W: Write>(
             break;
         }
         std::thread::sleep(Duration::from_millis(opts.interval_ms.max(10)));
+    }
+
+    if vk.is_some() && opts.follow && frames_read > 0 && verified_seals == 0 {
+        return Err(LogError::InvalidSeal(0));
     }
 
     Ok(TailSummary {

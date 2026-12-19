@@ -836,3 +836,133 @@ fn scan_workspace_dir_bounds_traversal_depth_above_64() {
         report.findings
     );
 }
+
+// =========================================================================
+// 6. Session 3 Hardening Regressions (S3B-H1, S3B-M6)
+// =========================================================================
+
+#[test]
+fn s3b_h1_blocks_forged_redacted_markers_while_preserving_legitimate_markers() {
+    let gh = synth_github_classic("ghp");
+    let aws = synth_aws_akia();
+    let stripe = synth_stripe("sk");
+    let he = synth_high_entropy_value();
+
+    // 1. Structured tokens smuggled inside forged [WARDLINE_REDACTED:<secret>] MUST be caught.
+    for (forged, raw, expected_kind) in [
+        (
+            format!("[WARDLINE_REDACTED:{gh}]"),
+            gh.as_str(),
+            SecretKind::GitHubToken,
+        ),
+        (
+            format!("[WARDLINE_REDACTED:{aws}]"),
+            aws.as_str(),
+            SecretKind::AwsAccessKeyId,
+        ),
+        (
+            format!("[WARDLINE_REDACTED:{stripe}]"),
+            stripe.as_str(),
+            SecretKind::StripeSecretKey,
+        ),
+        (
+            format!("[WARDLINE_PATTERN_REDACTED:{gh}]"),
+            gh.as_str(),
+            SecretKind::GitHubToken,
+        ),
+    ] {
+        let (redacted_bytes, findings) = redact_detected_secrets(forged.as_bytes());
+        let redacted = String::from_utf8(redacted_bytes).expect("utf8");
+        assert_eq!(
+            findings.len(),
+            1,
+            "forged marker `{forged}` bypassed scanner: {findings:?}"
+        );
+        assert_eq!(findings[0].kind, expected_kind);
+        assert_eq!(&forged[findings[0].start..findings[0].end], raw);
+        assert!(
+            !redacted.contains(raw),
+            "raw secret leaked from forged marker: {redacted}"
+        );
+    }
+
+    // 2. High-entropy secret smuggled as a strictly interior sub-span inside forged markers
+    // MUST NOT be suppressed by the outer bracketed span.
+    for forged_he in [
+        format!("[WARDLINE_REDACTED:api_key:{he}]"),
+        format!("[WARDLINE_PATTERN_REDACTED:api_key:{he}]"),
+    ] {
+        let (redacted_bytes, findings) = redact_detected_secrets(forged_he.as_bytes());
+        let redacted = String::from_utf8(redacted_bytes).expect("utf8");
+        assert_eq!(
+            findings.len(),
+            1,
+            "interior high-entropy secret in `{forged_he}` was wrongly suppressed: {findings:?}"
+        );
+        assert_eq!(findings[0].kind, SecretKind::HighEntropyAssignment);
+        assert_eq!(&forged_he[findings[0].start..findings[0].end], he.as_str());
+        assert!(!redacted.contains(&he));
+    }
+
+    // 3. Legitimate redaction markers (all 12 pattern kinds, grant markers, opaque handles)
+    // MUST still produce 0 false positives.
+    let all_kinds = [
+        SecretKind::AwsAccessKeyId,
+        SecretKind::GitHubToken,
+        SecretKind::StripeSecretKey,
+        SecretKind::AnthropicApiKey,
+        SecretKind::OpenAiApiKey,
+        SecretKind::SlackToken,
+        SecretKind::GoogleApiKey,
+        SecretKind::NpmToken,
+        SecretKind::PyPiToken,
+        SecretKind::PemPrivateKey,
+        SecretKind::JwtToken,
+        SecretKind::HighEntropyAssignment,
+    ];
+    let mut legit = String::from(
+        "plain [WARDLINE_REDACTED] and [WARDLINE_REDACTED:github_ro]\n\
+         api_key = \"[WARDLINE_REDACTED]\"\n\
+         token = \"[WARDLINE_REDACTED:github_ro]\"\n\
+         private_key = \"wl://cap/0123456789abcdef0123456789abcdef\"\n\
+         Authorization: Bearer wl://cap/0123456789abcdef0123456789abcdef\n",
+    );
+    for kind in all_kinds {
+        legit.push_str(&format!(
+            "secret = \"[WARDLINE_PATTERN_REDACTED:{}]\"\n",
+            kind.as_str()
+        ));
+    }
+    let legit_findings = scan_bytes(legit.as_bytes());
+    assert!(
+        legit_findings.is_empty(),
+        "legitimate markers/handles triggered false positives: {legit_findings:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn s3b_m6_scan_workspace_dir_skips_unix_fifo_without_hanging_and_scans_siblings() {
+    let root = TempDirGuard::new("fifo-e2e");
+    let fifo = root.path.join("blocking.fifo");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success(), "mkfifo failed");
+
+    let secret = synth_anthropic();
+    fs::write(root.path.join("real.env"), format!("KEY={secret}\n")).expect("write sibling");
+
+    let start = Instant::now();
+    let report = scan_workspace_dir(&root.path, 50, 4096).expect("scan dir with fifo");
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "workspace scan hung on FIFO"
+    );
+    assert_eq!(report.files_scanned, 1);
+    assert!(report.files_skipped >= 1);
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(report.findings[0].rel_path, "real.env");
+    assert_eq!(report.findings[0].finding.kind, SecretKind::AnthropicApiKey);
+}
