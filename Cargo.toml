@@ -62,7 +62,7 @@ rustls-native-certs = "0.8"
 rustls-pki-types = "1"
 clap_complete = "4"
 libc = "0.2"
-windows-sys = { version = "0.59", features = [
+windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
