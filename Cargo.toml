@@ -49,7 +49,7 @@ ed25519-dalek = { version = "3", features = ["zeroize"] }
 sha2 = "0.10"
 chacha20poly1305 = "0.10"
 zeroize = { version = "1", features = ["derive"] }
-rand = "0.8"
+rand = "0.10"
 redb = "2"
 clap = { version = "4", features = ["derive", "env"] }
 hex = "0.4"
